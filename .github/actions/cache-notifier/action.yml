@@ -1,0 +1,26 @@
+name: Cache Rust notifier
+description: Cache Cargo dependencies and build outputs for a compatible toolchain and target
+inputs:
+  arch:
+    required: true
+    description: Target architecture
+runs:
+  using: composite
+  steps:
+    - name: Identify native toolchain
+      id: toolchain
+      shell: bash
+      run: |
+        set -eo pipefail
+        key=$({ rustc -Vv; cargo -V; printf '%s\n' "$ImageOS:$ImageVersion" "$RUSTFLAGS" "$CARGO_ENCODED_RUSTFLAGS" "$CARGO_INCREMENTAL"; } | sha256sum | cut -d' ' -f1)
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          packages/electron/native/notifier/target
+        key: notifier-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-${{ steps.toolchain.outputs.key }}-${{ hashFiles('packages/electron/native/notifier/Cargo.toml', 'packages/electron/native/notifier/Cargo.lock') }}-${{ hashFiles('packages/electron/native/notifier/src/**') }}
+        restore-keys: |
+          notifier-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-${{ steps.toolchain.outputs.key }}-${{ hashFiles('packages/electron/native/notifier/Cargo.toml', 'packages/electron/native/notifier/Cargo.lock') }}-

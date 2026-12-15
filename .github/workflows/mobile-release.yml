@@ -32,6 +32,10 @@ on:
         type: boolean
   workflow_call:
     inputs:
+      shared_web:
+        description: Reuse the caller's verified shared web artifact.
+        type: boolean
+        default: false
       ref:
         description: Commit to build. Leave empty for the caller's commit.
         required: false
@@ -162,6 +166,11 @@ jobs:
             --workspace @openchamber/ui \
             --include-workspace-root
 
+      - name: Restore shared web assets
+        id: shared_web
+        if: inputs.shared_web && hashFiles('.github/actions/restore-shared-web/action.yml') != ''
+        uses: ./.github/actions/restore-shared-web
+
       - name: Prepare Android keystore
         shell: bash
         env:
@@ -176,6 +185,7 @@ jobs:
 
       - name: Build signed Android release
         env:
+          OPENCHAMBER_REUSE_WEB_ASSETS: ${{ steps.shared_web.outcome == 'success' && '1' || '0' }}
           OPENCHAMBER_ANDROID_VERSION_CODE: ${{ needs.resolve-version.outputs.build_number }}
           OPENCHAMBER_ANDROID_VERSION_NAME: ${{ needs.resolve-version.outputs.version_name }}
           OPENCHAMBER_ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/openchamber-release.keystore
@@ -183,7 +193,11 @@ jobs:
           OPENCHAMBER_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           OPENCHAMBER_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          bun run mobile:sync
+          if [ "$OPENCHAMBER_REUSE_WEB_ASSETS" = 1 ]; then
+            bun run --cwd packages/mobile sync:assets
+          else
+            bun run mobile:sync
+          fi
           ./packages/mobile/android/gradlew -p packages/mobile/android bundleRelease assembleRelease
 
       - name: Upload Android artifacts

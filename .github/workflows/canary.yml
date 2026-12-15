@@ -83,6 +83,14 @@ jobs:
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
 
+  shared-web:
+    needs: prepare
+    if: ${{ needs.prepare.outputs.build == 'true' }}
+    uses: ./.github/workflows/build-shared-web.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+      app_version: ${{ needs.prepare.outputs.version }}
+
   build-macos:
     needs: prepare
     if: ${{ needs.prepare.outputs.build == 'true' }}
@@ -227,7 +235,7 @@ jobs:
           retention-days: 3
 
   build-windows:
-    needs: prepare
+    needs: [prepare, shared-web]
     if: ${{ needs.prepare.outputs.build == 'true' }}
     name: Build Windows (${{ matrix.arch }})
     # windows-latest resolves to a runner with Visual Studio 18, which this
@@ -282,7 +290,20 @@ jobs:
           restore-keys: |
             opencode-server-${{ runner.os }}-${{ matrix.arch }}-
 
+      - name: Restore shared web assets
+        id: shared_web
+        if: hashFiles('.github/actions/restore-shared-web/action.yml') != ''
+        uses: ./.github/actions/restore-shared-web
+
+      - name: Cache Rust notifier
+        if: hashFiles('.github/actions/cache-notifier/action.yml') != ''
+        uses: ./.github/actions/cache-notifier
+        with:
+          arch: ${{ matrix.arch }}
+
       - name: Build web assets
+        env:
+          OPENCHAMBER_REUSE_WEB_ASSETS: ${{ steps.shared_web.outcome == 'success' && '1' || '0' }}
         working-directory: packages/electron
         run: bun run build:web-assets
 
@@ -337,7 +358,7 @@ jobs:
           retention-days: 3
 
   build-linux:
-    needs: prepare
+    needs: [prepare, shared-web]
     if: ${{ needs.prepare.outputs.build == 'true' }}
     name: Build Linux (${{ matrix.arch }})
     strategy:
@@ -419,11 +440,23 @@ jobs:
           restore-keys: |
             opencode-server-${{ runner.os }}-${{ matrix.arch }}-
 
+      - name: Restore shared web assets
+        id: shared_web
+        if: hashFiles('.github/actions/restore-shared-web/action.yml') != ''
+        uses: ./.github/actions/restore-shared-web
+
+      - name: Cache Rust notifier
+        if: hashFiles('.github/actions/cache-notifier/action.yml') != ''
+        uses: ./.github/actions/cache-notifier
+        with:
+          arch: ${{ matrix.arch }}
+
       - name: Build Canary AppImage, .deb and .rpm
         working-directory: packages/electron
         env:
           OPENCHAMBER_TARGET_ARCH: ${{ matrix.arch }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          OPENCHAMBER_REUSE_WEB_ASSETS: ${{ steps.shared_web.outcome == 'success' && '1' || '0' }}
         run: |
           set -euo pipefail
           bun run build:web-assets
@@ -541,7 +574,7 @@ jobs:
   # Android APK goes into the canary pre-release with the desktop files, and
   # iOS goes to TestFlight. Both report the Canary version to the update check.
   build-android:
-    needs: prepare
+    needs: [prepare, shared-web]
     if: ${{ needs.prepare.outputs.build == 'true' }}
     permissions:
       contents: write
@@ -551,6 +584,7 @@ jobs:
       app_version: ${{ needs.prepare.outputs.version }}
       version_name: ${{ needs.prepare.outputs.version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
+      shared_web: true
       build_android: true
       build_ios: false
       retention_days: '3'

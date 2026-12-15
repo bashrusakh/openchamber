@@ -80,11 +80,22 @@ const copyDir = async (src, dst) => {
 
 const bunExe = resolveBun();
 
-console.log('[electron] building @openchamber/sdk dist...');
-run(bunExe, ['run', 'build'], sdkDir);
+if (process.env.OPENCHAMBER_REUSE_WEB_ASSETS === '1') {
+  for (const dir of [path.join(sdkDir, 'dist'), path.join(webDir, 'build', 'server'), webDistDir]) {
+    const stat = await fs.stat(dir);
+    if (!stat.isDirectory() || (await fs.readdir(dir)).length === 0) {
+      throw new Error('Missing prebuilt assets: ' + dir);
+    }
+  }
+  // The web OpenCode bundle must match the build host, not the artifact producer.
+  run(bunExe, ['run', 'prepare:opencode-server'], webDir);
+} else {
+  console.log('[electron] building @openchamber/sdk dist...');
+  run(bunExe, ['run', 'build'], sdkDir);
 
-console.log('[electron] building web UI dist...');
-run(bunExe, ['run', 'build'], webDir);
+  console.log('[electron] building web UI dist...');
+  run(bunExe, ['run', 'build'], webDir);
+}
 
 console.log('[electron] compacting emitted web server source...');
 await compactWebServer(path.join(webDir, 'build', 'server'));

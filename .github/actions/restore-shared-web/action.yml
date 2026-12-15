@@ -1,0 +1,23 @@
+name: Restore shared web assets
+description: Restore portable build outputs for this commit and app version
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: shared-web
+        path: ${{ runner.temp }}/shared-web
+
+    - name: Verify and extract portable outputs
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(tr -d '\r\n' < "$RUNNER_TEMP/shared-web/source")" = "$(git rev-parse HEAD)"
+        test "$(tr -d '\r\n' < "$RUNNER_TEMP/shared-web/version")" = "$(node -p "require('./packages/web/package.json').version")"
+        (cd "$RUNNER_TEMP/shared-web"; sha256sum -c web.sha256)
+        rm -rf packages/sdk/dist packages/web/build packages/web/dist
+        # Read from stdin so GNU tar does not interpret a Windows drive letter as a remote host.
+        tar -xf - < "$RUNNER_TEMP/shared-web/web.tar"
+        test -s packages/web/dist/index.html
+        test -s packages/web/dist/mobile.html
+        test -s packages/web/build/bin/cli.js

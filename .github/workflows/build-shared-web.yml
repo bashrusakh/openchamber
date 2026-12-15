@@ -1,0 +1,63 @@
+name: Build shared web assets
+on:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+      app_version:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ github.repository == 'openchamber/openchamber' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Set the Canary version
+        if: inputs.app_version != ''
+        env:
+          VERSION: ${{ inputs.app_version }}
+        run: |
+          npm pkg set version="$VERSION" \
+            --workspace @openchamber/electron \
+            --workspace @openchamber/web \
+            --workspace @openchamber/ui \
+            --include-workspace-root
+
+      - name: Build portable web outputs
+        run: |
+          set -euo pipefail
+          bun run --cwd packages/sdk build
+          bun run build:web
+          test -s packages/web/dist/index.html
+          test -s packages/web/dist/mobile.html
+          mkdir -p "$RUNNER_TEMP/shared-web"
+          # The bundled OpenCode server and native dependencies are prepared on each target.
+          tar -cf "$RUNNER_TEMP/shared-web/web.tar" packages/sdk/dist packages/web/build/server packages/web/build/bin packages/web/dist
+          git rev-parse HEAD > "$RUNNER_TEMP/shared-web/source"
+          node -p "require('./packages/web/package.json').version" > "$RUNNER_TEMP/shared-web/version"
+          (cd "$RUNNER_TEMP/shared-web"; sha256sum web.tar > web.sha256)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shared-web
+          path: ${{ runner.temp }}/shared-web/
+          if-no-files-found: error
+          overwrite: true
