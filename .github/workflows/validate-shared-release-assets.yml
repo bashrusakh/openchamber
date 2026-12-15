@@ -1,0 +1,123 @@
+name: Validate shared release assets
+on:
+  push:
+    branches: [test/ci-reuse-production]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+  CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+  TEST_VERSION: 2.10.2-canary.20261215.1
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate workflow syntax
+        run: |
+          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -ignore 'label "blacksmith-' .github/workflows/build-shared-web.yml .github/workflows/release.yml .github/workflows/canary.yml .github/workflows/mobile-release.yml
+          node --check packages/electron/scripts/build-web-assets.mjs
+  shared:
+    uses: ./.github/workflows/build-shared-web.yml
+    with:
+      ref: ${{ github.sha }}
+      app_version: 2.10.2-canary.20261215.1
+  desktop:
+    name: Desktop ${{ matrix.os }} ${{ matrix.arch }}
+    needs: shared
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: x64
+            runner: ubuntu-24.04
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - os: win
+            arch: x64
+            runner: windows-2022
+          - os: win
+            arch: arm64
+            runner: windows-2022
+    env:
+      OPENCHAMBER_DESKTOP_CHANNEL: canary
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '26'
+      - run: bun install --frozen-lockfile
+      - name: Set Canary version
+        shell: bash
+        run: |
+          npm pkg set version="$TEST_VERSION" --workspace @openchamber/electron --workspace @openchamber/web --workspace @openchamber/ui --include-workspace-root
+      - uses: ./.github/actions/restore-shared-web
+      - uses: ./.github/actions/cache-notifier
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Install RPM tooling
+        if: matrix.os == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y rpm
+      - name: Prepare web assets
+        working-directory: packages/electron
+        env:
+          OPENCHAMBER_REUSE_WEB_ASSETS: '1'
+        run: bun run build:web-assets
+      - name: Prepare native resources, package and verify
+        shell: bash
+        working-directory: packages/electron
+        env:
+          OPENCHAMBER_TARGET_ARCH: ${{ matrix.arch }}
+          ELECTRON_BUILDER_ARCH: ${{ matrix.arch }}
+          TARGET_OS: ${{ matrix.os }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          bun run prepare:opencode-server
+          bun run verify:opencode-server
+          bun run prepare:ripgrep
+          bun run build:notifier
+          bun run bundle:main
+          bun run rebuild:native
+          node ./scripts/package.mjs "--$TARGET_OS" "--$TARGET_ARCH" --publish=never
+          bun run verify:opencode-server:packaged
+          if [ "$TARGET_OS" = linux ]; then bun run verify:linux-appimage; fi
+  android:
+    name: Android debug APK from shared assets
+    needs: shared
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '26'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: bun install
+      - name: Set mobile Canary version
+        run: npm pkg set version="$TEST_VERSION" --workspace @openchamber/web --workspace @openchamber/ui --include-workspace-root
+      - uses: ./.github/actions/restore-shared-web
+      - name: Sync and package Android
+        run: |
+          bun run --cwd packages/mobile sync:assets
+          cmp packages/mobile/dist/index.html packages/web/dist/mobile.html
+          ./packages/mobile/android/gradlew -p packages/mobile/android assembleDebug
+          test -s packages/mobile/android/app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-debug
+          path: packages/mobile/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
