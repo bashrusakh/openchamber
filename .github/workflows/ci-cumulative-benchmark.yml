@@ -1,0 +1,264 @@
+name: Cumulative CI optimization benchmark
+on:
+  push:
+    branches: [test/ci-cumulative]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cumulative-ci-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BUN_VERSION: '1.4.5'
+  DOCKER_CACHE: ghcr.io/bashrusakh/openchamber-ci-cache:benchmark-${{ github.run_id }}
+  CARGO_INCREMENTAL: '0'
+jobs:
+  seed-packages:
+    if: github.repository == 'bashrusakh/openchamber'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Populate package download cache
+        run: |
+          set -euo pipefail
+          export BUN_INSTALL_CACHE_DIR="$RUNNER_TEMP/oc-bun-cache"
+          /usr/bin/time -f 'BUN_SEED_SECONDS=%e' bun install --frozen-lockfile
+          du -sb "$BUN_INSTALL_CACHE_DIR"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/oc-bun-cache
+          key: oc-cumulative-bun-${{ github.run_id }}-${{ github.run_attempt }}
+  seed-docker:
+    if: github.repository == 'bashrusakh/openchamber'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Populate isolated registry cache (no application image publication)
+        run: |
+          set -euo pipefail
+          /usr/bin/time -f 'DOCKER_SEED_SECONDS=%e' docker buildx build \
+            --platform linux/amd64 --progress plain --load -t oc-benchmark:seed \
+            --cache-to "type=registry,ref=$DOCKER_CACHE,mode=max" .
+          docker run --rm --entrypoint bun oc-benchmark:seed --version
+  seed-native:
+    if: github.repository == 'bashrusakh/openchamber'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      identity: ${{ steps.identity.outputs.key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Identify native toolchain
+        id: identity
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          echo "key=$({ rustc -Vv; cargo -V; uname -m; cc --version; echo "$ImageOS:$ImageVersion"; } | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Build actual Rust notifier
+        run: |
+          set -euo pipefail
+          /usr/bin/time -f 'NATIVE_SEED_SECONDS=%e' node packages/electron/scripts/build-notifier.mjs
+          test -x packages/electron/resources/notifier/openchamber-notifier
+          du -sh packages/electron/native/notifier/target
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            packages/electron/native/notifier/target
+          key: oc-cumulative-native-${{ steps.identity.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+  producer:
+    name: Producer L${{ matrix.level }} R${{ matrix.sample }}
+    needs: [seed-packages, seed-docker]
+    if: ${{ !cancelled() && needs.seed-packages.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        level: [0, 1, 2, 3, 4]
+        sample: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Restore Bun download cache
+        if: matrix.level >= 1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/oc-bun-cache
+          key: oc-cumulative-bun-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - name: Install and build shared web outputs
+        run: |
+          set -euo pipefail
+          export BUN_INSTALL_CACHE_DIR="$RUNNER_TEMP/oc-bun-cache"
+          /usr/bin/time -f 'PRODUCER_INSTALL_SECONDS=%e' bun install --frozen-lockfile
+          /usr/bin/time -f 'PRODUCER_WEB_SECONDS=%e' bun run build:web
+          test -z "$(git status --porcelain -- bun.lock package.json)"
+      - name: Archive shared outputs for downstream consumer
+        if: matrix.level >= 3
+        run: |
+          set -euo pipefail
+          test -d packages/sdk/dist
+          test -d packages/web/build/server
+          test -d packages/web/dist
+          /usr/bin/time -f 'SHARED_PACK_SECONDS=%e' tar -cf "$RUNNER_TEMP/shared-web.tar" packages/sdk/dist packages/web/build packages/web/dist
+          (cd "$RUNNER_TEMP"; sha256sum shared-web.tar > shared-web.sha256)
+          stat -c 'SHARED_BYTES=%s' "$RUNNER_TEMP/shared-web.tar"
+      - name: Upload shared outputs
+        if: matrix.level >= 3
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shared-web-L${{ matrix.level }}-R${{ matrix.sample }}
+          path: |
+            ${{ runner.temp }}/shared-web.tar
+            ${{ runner.temp }}/shared-web.sha256
+          retention-days: 1
+          if-no-files-found: error
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        if: matrix.level >= 2
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build Docker image (isolated builder, clean git snapshot)
+        env:
+          LEVEL: ${{ matrix.level }}
+          SEED: ${{ needs.seed-docker.result }}
+        run: |
+          set -euo pipefail
+          # Never let host build output affect the Docker input.
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          git archive HEAD | tar -xf - -C "$dir"
+          args=()
+          if (( LEVEL >= 2 )); then
+            test "$SEED" = success
+            args+=(--cache-from "type=registry,ref=$DOCKER_CACHE")
+          fi
+          /usr/bin/time -f 'DOCKER_BUILD_SECONDS=%e' docker buildx build \
+            --platform linux/amd64 --progress plain --load -t oc-benchmark:local "${args[@]}" "$dir" 2>&1 | tee "$RUNNER_TEMP/docker-build.log"
+          if (( LEVEL >= 2 )); then grep -q 'CACHED' "$RUNNER_TEMP/docker-build.log"; fi
+          docker run --rm --entrypoint bun oc-benchmark:local --version
+          docker run --rm --entrypoint node oc-benchmark:local --version
+          docker run --rm --entrypoint sh oc-benchmark:local -c 'test -d packages/web/dist && test -d packages/web/build && test -d packages/sdk/dist'
+  consumer:
+    name: Consumer L${{ matrix.level }} R${{ matrix.sample }}
+    needs: [producer, seed-native, seed-packages]
+    if: ${{ !cancelled() && needs.seed-packages.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        level: [0, 1, 2, 3, 4]
+        sample: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Restore Bun download cache
+        if: matrix.level >= 1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/oc-bun-cache
+          key: oc-cumulative-bun-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          export BUN_INSTALL_CACHE_DIR="$RUNNER_TEMP/oc-bun-cache"
+          /usr/bin/time -f 'CONSUMER_INSTALL_SECONDS=%e' bun install --frozen-lockfile
+      - name: Download shared outputs
+        if: matrix.level >= 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: shared-web-L${{ matrix.level }}-R${{ matrix.sample }}
+          path: ${{ runner.temp }}/shared-web
+      - name: Stage shared assets or rebuild them as upstream does
+        env:
+          LEVEL: ${{ matrix.level }}
+        run: |
+          set -euo pipefail
+          if (( LEVEL >= 3 )); then
+            (cd "$RUNNER_TEMP/shared-web"; sha256sum -c shared-web.sha256)
+            rm -rf packages/sdk/dist packages/web/build packages/web/dist
+            /usr/bin/time -f 'SHARED_UNPACK_SECONDS=%e' tar -xf "$RUNNER_TEMP/shared-web/shared-web.tar"
+            export OPENCHAMBER_REUSE_WEB_ASSETS=1
+          fi
+          /usr/bin/time -f 'CONSUMER_WEB_SECONDS=%e' bun run --cwd packages/electron build:web-assets
+          test -s packages/electron/resources/web-dist/index.html
+          test -d packages/web/build/server
+          /usr/bin/time -f 'BUNDLE_MAIN_SECONDS=%e' bun run --cwd packages/electron bundle:main
+      - name: Verify native toolchain identity
+        if: matrix.level >= 4
+        env:
+          EXPECTED: ${{ needs.seed-native.outputs.identity }}
+        run: |
+          set -euo pipefail
+          actual=$({ rustc -Vv; cargo -V; uname -m; cc --version; echo "$ImageOS:$ImageVersion"; } | sha256sum | cut -d' ' -f1)
+          test "$actual" = "$EXPECTED"
+      - name: Restore native compiler cache
+        if: matrix.level >= 4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            packages/electron/native/notifier/target
+          key: oc-cumulative-native-${{ needs.seed-native.outputs.identity }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - name: Build actual Rust notifier and validate executable
+        run: |
+          set -euo pipefail
+          /usr/bin/time -f 'NATIVE_BUILD_SECONDS=%e' node packages/electron/scripts/build-notifier.mjs
+          test -x packages/electron/resources/notifier/openchamber-notifier
+          file packages/electron/resources/notifier/openchamber-notifier
+          sha256sum packages/electron/resources/notifier/openchamber-notifier
+          test -z "$(git status --porcelain -- bun.lock package.json)"
