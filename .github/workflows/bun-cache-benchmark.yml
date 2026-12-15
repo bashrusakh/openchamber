@@ -1,0 +1,86 @@
+name: Bun package cache benchmark
+on:
+  push:
+    branches: [test/ci-bun-cache]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: bun-cache-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  cold:
+    if: github.repository == 'bashrusakh/openchamber'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.4.5'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Cold install and baseline build
+        run: |
+          set -euo pipefail
+          export BUN_INSTALL_CACHE_DIR="$RUNNER_TEMP/oc-bun-cache"
+          test ! -e "$BUN_INSTALL_CACHE_DIR"
+          bun --version
+          node --version
+          /usr/bin/time -f 'COLD_INSTALL_SECONDS=%e' bun install --frozen-lockfile
+          du -sb "$BUN_INSTALL_CACHE_DIR" | awk '{print "PACKAGE_CACHE_BYTES=" $1}'
+          test -z "$(git status --porcelain -- bun.lock package.json)"
+          /usr/bin/time -f 'COLD_WEB_BUILD_SECONDS=%e' bun run build:web
+      - name: Save only downloaded Bun packages
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/oc-bun-cache
+          key: oc-bun-bench-${{ runner.os }}-${{ runner.arch }}-1.4.5-${{ hashFiles('bun.lock', 'bun-patches/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+  compare:
+    if: github.repository == 'bashrusakh/openchamber'
+    needs: cold
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [cold-1, warm-1, cold-2, warm-2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.4.5'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Restore package archive on independent runner
+        if: startsWith(matrix.sample, 'warm')
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/oc-bun-cache
+          key: oc-bun-bench-${{ runner.os }}-${{ runner.arch }}-1.4.5-${{ hashFiles('bun.lock', 'bun-patches/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - name: Measure complete locked install and web build
+        env:
+          SAMPLE: ${{ matrix.sample }}
+          HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          export BUN_INSTALL_CACHE_DIR="$RUNNER_TEMP/oc-bun-cache"
+          if [[ "$SAMPLE" == warm-* ]]; then
+            test "$HIT" = true
+            test -n "$(find "$BUN_INSTALL_CACHE_DIR" -type f -print -quit)"
+          else
+            test ! -e "$BUN_INSTALL_CACHE_DIR"
+          fi
+          /usr/bin/time -f "INSTALL_SECONDS sample=$SAMPLE elapsed=%e" bun install --frozen-lockfile
+          test -z "$(git status --porcelain -- bun.lock package.json)"
+          /usr/bin/time -f "WEB_BUILD_SECONDS sample=$SAMPLE elapsed=%e" bun run build:web
