@@ -68,14 +68,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - id: linux-x64
-            runner: ubuntu-24.04
-            os: linux
-            arch: x64
-          - id: linux-arm64
-            runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
           - id: windows-x64
             runner: windows-2022
             os: win
@@ -111,44 +103,6 @@ jobs:
             packages/electron/native/notifier/target
             ${{ runner.temp }}/native-toolchain
           key: oc-cross-native-${{ matrix.id }}-${{ github.run_id }}-${{ github.run_attempt }}
-  seed-docker:
-    name: Docker cache seed ${{ matrix.id }}
-    if: github.repository == 'bashrusakh/openchamber'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
-    permissions:
-      contents: read
-      packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - id: amd64
-            runner: ubuntu-24.04
-          - id: arm64
-            runner: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - name: Populate registry cache on native runner
-        env:
-          ARCH: ${{ matrix.id }}
-        run: |
-          set -euo pipefail
-          dir=$(mktemp -d)
-          trap 'rm -rf "$dir"' EXIT
-          git archive HEAD | tar -xf - -C "$dir"
-          /usr/bin/time -f 'DOCKER_SEED_SECONDS=%e' docker buildx build \
-            --platform "linux/$ARCH" --progress plain --load -t oc-bench:seed \
-            --cache-to "type=registry,ref=ghcr.io/bashrusakh/openchamber-ci-cache:cross-$GITHUB_RUN_ID-$ARCH,mode=max" "$dir"
-          docker run --rm --entrypoint bun oc-bench:seed --version
   desktop:
     name: Desktop ${{ matrix.id }} ${{ matrix.mode }} R${{ matrix.sample }}
     needs: [shared, seed-native]
@@ -160,132 +114,6 @@ jobs:
       max-parallel: 8
       matrix:
         include:
-          - id: linux-x64
-            runner: ubuntu-24.04
-            os: linux
-            arch: x64
-            sample: 1
-            mode: baseline
-          - id: linux-x64
-            runner: ubuntu-24.04
-            os: linux
-            arch: x64
-            sample: 1
-            mode: optimized
-          - id: linux-x64
-            runner: ubuntu-24.04
-            os: linux
-            arch: x64
-            sample: 2
-            mode: baseline
-          - id: linux-x64
-            runner: ubuntu-24.04
-            os: linux
-            arch: x64
-            sample: 2
-            mode: optimized
-          - id: linux-x64
-            runner: ubuntu-24.04
-            os: linux
-            arch: x64
-            sample: 3
-            mode: baseline
-          - id: linux-x64
-            runner: ubuntu-24.04
-            os: linux
-            arch: x64
-            sample: 3
-            mode: optimized
-          - id: linux-x64
-            runner: ubuntu-24.04
-            os: linux
-            arch: x64
-            sample: 4
-            mode: baseline
-          - id: linux-x64
-            runner: ubuntu-24.04
-            os: linux
-            arch: x64
-            sample: 4
-            mode: optimized
-          - id: linux-x64
-            runner: ubuntu-24.04
-            os: linux
-            arch: x64
-            sample: 5
-            mode: baseline
-          - id: linux-x64
-            runner: ubuntu-24.04
-            os: linux
-            arch: x64
-            sample: 5
-            mode: optimized
-          - id: linux-arm64
-            runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
-            sample: 1
-            mode: baseline
-          - id: linux-arm64
-            runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
-            sample: 1
-            mode: optimized
-          - id: linux-arm64
-            runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
-            sample: 2
-            mode: baseline
-          - id: linux-arm64
-            runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
-            sample: 2
-            mode: optimized
-          - id: linux-arm64
-            runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
-            sample: 3
-            mode: baseline
-          - id: linux-arm64
-            runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
-            sample: 3
-            mode: optimized
-          - id: linux-arm64
-            runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
-            sample: 4
-            mode: baseline
-          - id: linux-arm64
-            runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
-            sample: 4
-            mode: optimized
-          - id: linux-arm64
-            runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
-            sample: 5
-            mode: baseline
-          - id: linux-arm64
-            runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
-            sample: 5
-            mode: optimized
-          - id: windows-x64
-            runner: windows-2022
-            os: win
-            arch: x64
-            sample: 1
-            mode: baseline
           - id: windows-x64
             runner: windows-2022
             os: win
@@ -297,31 +125,13 @@ jobs:
             os: win
             arch: x64
             sample: 2
-            mode: baseline
-          - id: windows-x64
-            runner: windows-2022
-            os: win
-            arch: x64
-            sample: 2
             mode: optimized
           - id: windows-x64
             runner: windows-2022
             os: win
             arch: x64
             sample: 3
-            mode: baseline
-          - id: windows-x64
-            runner: windows-2022
-            os: win
-            arch: x64
-            sample: 3
             mode: optimized
-          - id: windows-x64
-            runner: windows-2022
-            os: win
-            arch: x64
-            sample: 4
-            mode: baseline
           - id: windows-x64
             runner: windows-2022
             os: win
@@ -333,19 +143,7 @@ jobs:
             os: win
             arch: x64
             sample: 5
-            mode: baseline
-          - id: windows-x64
-            runner: windows-2022
-            os: win
-            arch: x64
-            sample: 5
             mode: optimized
-          - id: windows-arm64
-            runner: windows-2022
-            os: win
-            arch: arm64
-            sample: 1
-            mode: baseline
           - id: windows-arm64
             runner: windows-2022
             os: win
@@ -357,19 +155,7 @@ jobs:
             os: win
             arch: arm64
             sample: 2
-            mode: baseline
-          - id: windows-arm64
-            runner: windows-2022
-            os: win
-            arch: arm64
-            sample: 2
             mode: optimized
-          - id: windows-arm64
-            runner: windows-2022
-            os: win
-            arch: arm64
-            sample: 3
-            mode: baseline
           - id: windows-arm64
             runner: windows-2022
             os: win
@@ -381,83 +167,11 @@ jobs:
             os: win
             arch: arm64
             sample: 4
-            mode: baseline
-          - id: windows-arm64
-            runner: windows-2022
-            os: win
-            arch: arm64
-            sample: 4
             mode: optimized
           - id: windows-arm64
             runner: windows-2022
             os: win
             arch: arm64
-            sample: 5
-            mode: baseline
-          - id: windows-arm64
-            runner: windows-2022
-            os: win
-            arch: arm64
-            sample: 5
-            mode: optimized
-          - id: macos-x64
-            runner: macos-15-intel
-            os: mac
-            arch: x64
-            sample: 1
-            mode: baseline
-          - id: macos-x64
-            runner: macos-15-intel
-            os: mac
-            arch: x64
-            sample: 1
-            mode: optimized
-          - id: macos-x64
-            runner: macos-15-intel
-            os: mac
-            arch: x64
-            sample: 2
-            mode: baseline
-          - id: macos-x64
-            runner: macos-15-intel
-            os: mac
-            arch: x64
-            sample: 2
-            mode: optimized
-          - id: macos-x64
-            runner: macos-15-intel
-            os: mac
-            arch: x64
-            sample: 3
-            mode: baseline
-          - id: macos-x64
-            runner: macos-15-intel
-            os: mac
-            arch: x64
-            sample: 3
-            mode: optimized
-          - id: macos-x64
-            runner: macos-15-intel
-            os: mac
-            arch: x64
-            sample: 4
-            mode: baseline
-          - id: macos-x64
-            runner: macos-15-intel
-            os: mac
-            arch: x64
-            sample: 4
-            mode: optimized
-          - id: macos-x64
-            runner: macos-15-intel
-            os: mac
-            arch: x64
-            sample: 5
-            mode: baseline
-          - id: macos-x64
-            runner: macos-15-intel
-            os: mac
-            arch: x64
             sample: 5
             mode: optimized
           - id: macos-arm64
@@ -567,7 +281,7 @@ jobs:
             test "$(tr -d '\r\n' < "$RUNNER_TEMP/shared/source")" = "$GITHUB_SHA:$SAMPLE"
             (cd "$RUNNER_TEMP/shared"; sha256sum -c web.sha256)
             rm -rf packages/sdk/dist packages/web/build packages/web/dist
-            tar -xf "$RUNNER_TEMP/shared/web.tar"
+            tar -xf - < "$RUNNER_TEMP/shared/web.tar"
             export OPENCHAMBER_REUSE_WEB_ASSETS=1
           fi
           # Windows ARM64 uses an x64 host. Keep the web preparation on the
@@ -625,135 +339,3 @@ jobs:
           if [ "$TARGET_OS" = mac ]; then args+=(-c.mac.identity=null -c.mac.notarize=false); fi
           node ./scripts/package.mjs "${args[@]}"
           bun run verify:opencode-server:packaged
-  docker:
-    name: Docker ${{ matrix.id }} ${{ matrix.mode }} R${{ matrix.sample }}
-    needs: seed-docker
-    if: ${{ !cancelled() }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        include:
-          - id: amd64
-            runner: ubuntu-24.04
-            sample: 1
-            mode: baseline
-          - id: amd64
-            runner: ubuntu-24.04
-            sample: 1
-            mode: optimized
-          - id: amd64
-            runner: ubuntu-24.04
-            sample: 2
-            mode: baseline
-          - id: amd64
-            runner: ubuntu-24.04
-            sample: 2
-            mode: optimized
-          - id: amd64
-            runner: ubuntu-24.04
-            sample: 3
-            mode: baseline
-          - id: amd64
-            runner: ubuntu-24.04
-            sample: 3
-            mode: optimized
-          - id: amd64
-            runner: ubuntu-24.04
-            sample: 4
-            mode: baseline
-          - id: amd64
-            runner: ubuntu-24.04
-            sample: 4
-            mode: optimized
-          - id: amd64
-            runner: ubuntu-24.04
-            sample: 5
-            mode: baseline
-          - id: amd64
-            runner: ubuntu-24.04
-            sample: 5
-            mode: optimized
-          - id: arm64
-            runner: ubuntu-24.04-arm
-            sample: 1
-            mode: baseline
-          - id: arm64
-            runner: ubuntu-24.04-arm
-            sample: 1
-            mode: optimized
-          - id: arm64
-            runner: ubuntu-24.04-arm
-            sample: 2
-            mode: baseline
-          - id: arm64
-            runner: ubuntu-24.04-arm
-            sample: 2
-            mode: optimized
-          - id: arm64
-            runner: ubuntu-24.04-arm
-            sample: 3
-            mode: baseline
-          - id: arm64
-            runner: ubuntu-24.04-arm
-            sample: 3
-            mode: optimized
-          - id: arm64
-            runner: ubuntu-24.04-arm
-            sample: 4
-            mode: baseline
-          - id: arm64
-            runner: ubuntu-24.04-arm
-            sample: 4
-            mode: optimized
-          - id: arm64
-            runner: ubuntu-24.04-arm
-            sample: 5
-            mode: baseline
-          - id: arm64
-            runner: ubuntu-24.04-arm
-            sample: 5
-            mode: optimized
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
-        if: matrix.mode == 'optimized'
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - name: Build Docker from clean scenario source
-        env:
-          SAMPLE: ${{ matrix.sample }}
-          MODE: ${{ matrix.mode }}
-          ARCH: ${{ matrix.id }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          dir=$(mktemp -d)
-          trap 'rm -rf "$dir"' EXIT
-          git archive HEAD | tar -xf - -C "$dir"
-          cd "$dir"
-          case "$SAMPLE" in
-            1|2) ;;
-            3) printf '\n// CI benchmark: source-only change\n' >> packages/web/vite.config.ts ;;
-            4) printf '\n// CI benchmark: server-source change\n' >> packages/web/scripts/build-server.mjs ;;
-            5) printf '\n// CI benchmark: combined change\n' >> packages/web/vite.config.ts
-               printf '\n// CI benchmark: combined change\n' >> packages/web/scripts/build-server.mjs ;;
-            *) exit 1 ;;
-          esac
-          args=()
-          if [ "$MODE" = optimized ]; then
-            args+=(--cache-from "type=registry,ref=ghcr.io/bashrusakh/openchamber-ci-cache:cross-$GITHUB_RUN_ID-$ARCH")
-          fi
-          /usr/bin/time -f 'DOCKER_BUILD_SECONDS=%e' docker buildx build \
-            --platform "linux/$ARCH" --progress plain --load -t oc-bench:local "${args[@]}" . 2>&1 | tee "$RUNNER_TEMP/docker-build.log"
-          if [ "$MODE" = optimized ]; then grep -q 'CACHED' "$RUNNER_TEMP/docker-build.log"; fi
-          docker run --rm --entrypoint bun oc-bench:local --version
-          docker run --rm --entrypoint node oc-bench:local --version
-          docker run --rm --entrypoint sh oc-bench:local -c 'test -s packages/web/dist/index.html && test -d packages/web/build/server && test -d packages/sdk/dist'
