@@ -67,13 +67,15 @@ jobs:
           RELEASE=$(gh release view --json tagName --jq '.tagName' | sed 's/^v//')
           test -n "$RELEASE"
           NEXT=$(node -p "const [a, b, c] = '$RELEASE'.split('.').map(Number); [a, b, c + 1].join('.')")
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "version=${NEXT}-canary.$(date -u +%Y%m%d).${RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-          # The mobile apps: TestFlight takes only a numeric version, so the
-          # night is told apart by the build number, minutes since the epoch
-          # like any mobile build (mobile-release.yml).
-          echo "release=$NEXT" >> "$GITHUB_OUTPUT"
-          echo "build_number=$(( $(date -u +%s) / 60 ))" >> "$GITHUB_OUTPUT"
+          {
+            echo "sha=$SHA"
+            echo "version=${NEXT}-canary.$(date -u +%Y%m%d).${RUN_NUMBER}"
+            # The mobile apps: TestFlight takes only a numeric version, so the
+            # night is told apart by the build number, minutes since the epoch
+            # like any mobile build (mobile-release.yml).
+            echo "release=$NEXT"
+            echo "build_number=$(( $(date -u +%s) / 60 ))"
+          } >> "$GITHUB_OUTPUT"
           # A manual run too: the same commit again would offer an update with
           # nothing in it. `force` rebuilds it anyway.
           if [ "$FORCE" != "true" ] && [ "$SHA" = "$PUBLISHED" ]; then
@@ -156,8 +158,8 @@ jobs:
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
-          echo "$APPLE_CERTIFICATE" | base64 --decode > $RUNNER_TEMP/certificate.p12
-          security import $RUNNER_TEMP/certificate.p12 \
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" \
             -P "$APPLE_CERTIFICATE_PASSWORD" \
             -A -t cert -f pkcs12 \
             -k "$KEYCHAIN_PATH"
