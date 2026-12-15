@@ -102,6 +102,7 @@ const createSharedProjectConfigRuntime = (initialTask) => {
 };
 
 const createRuntimeDeps = (projectConfigRuntime) => ({
+  isFolderUnreachable: async () => false,
   projectConfigRuntime,
   listProjects: vi.fn(async () => [{ id: 'p1', path: '/repo' }]),
   buildOpenCodeUrl: () => 'http://127.0.0.1:9999/',
@@ -286,7 +287,7 @@ describe('issue 2710: daily scheduled task double execution at the configured ti
     let completionWrites = 0;
     projectConfigRuntime.updateScheduledTaskState = vi.fn(async (pid, tid, patch) => {
       // syncTaskSchedule + claim path may write; fail the post-run completion write.
-      if (patch?.lastStatus === 'success' || patch?.lastStatus === 'error') {
+      if (patch?.lastStatus === 'sent' || patch?.lastStatus === 'error') {
         completionWrites += 1;
         throw new Error('timeout acquiring project config lock for p1');
       }
@@ -320,7 +321,7 @@ describe('issue 2710: daily scheduled task double execution at the configured ti
 
     const originalUpdate = projectConfigRuntime.updateScheduledTaskState;
     projectConfigRuntime.updateScheduledTaskState = vi.fn(async (pid, tid, patch) => {
-      if (patch?.lastStatus === 'success' || patch?.lastStatus === 'error') {
+      if (patch?.lastStatus === 'sent' || patch?.lastStatus === 'error') {
         throw new Error('timeout acquiring project config lock for p1');
       }
       return originalUpdate(pid, tid, patch);
@@ -331,7 +332,7 @@ describe('issue 2710: daily scheduled task double execution at the configured ti
     expect(manual.sessionID).toBeTruthy();
     expect(manual.reason).toBe('completion-state-failed');
     expect(manual.persistError).toMatch(/timeout acquiring project config lock/);
-    expect(manual.task?.state?.lastStatus).toBe('success');
+    expect(manual.task?.state?.lastStatus).toBe('sent');
     expect(runtime.getStatus().runningScheduledTasksCount).toBe(0);
 
     runtime.stop();
@@ -540,10 +541,43 @@ describe('issue 2710: daily scheduled task double execution at the configured ti
     // Completion records state but leaves the task paused with no next run.
     const tasks = await projectConfigRuntime.listScheduledTasks('p1');
     expect(tasks[0].enabled).toBe(false);
-    expect(tasks[0].state.lastStatus).toBe('success');
+    expect(tasks[0].state.lastStatus).toBe('sent');
     expect(tasks[0].state.lastSessionId).toBe('sess-1');
     expect(tasks[0].state.nextRunAt).toBeUndefined();
 
     runtime.stop();
+  });
+});
+
+// https://github.com/openchamber/openchamber/issues/8196: Node timers stop
+// counting while the machine sleeps, so the wall clock jumps ahead of them.
+describe('issue 8196: a task armed before the machine slept runs on time after waking', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    opencode.sessionCreates.length = 0;
+    installOpenCodeFetch();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['once', { kind: 'once', date: '2026-01-02', time: '10:00' }],
+    ['daily', { kind: 'daily', times: ['10:00'] }],
+  ])('runs a %s 10:00 task at 10:00 after sleeping from 18:46 to 09:42', async (_kind, schedule) => {
+    vi.setSystemTime(UTC(2026, 0, 1, 18, 45, 0));
+    const { runtimes } = await startInstances(1, makeTask(schedule));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+
+    vi.setSystemTime(UTC(2026, 0, 2, 9, 42, 0));
+    await vi.advanceTimersByTimeAsync(18 * MINUTE + 3_000);
+
+    expect(opencode.sessionCreates).toHaveLength(1);
+    expect(opencode.sessionCreates[0]).toBeGreaterThanOrEqual(UTC(2026, 0, 2, 10, 0, 0));
+    expect(opencode.sessionCreates[0]).toBeLessThanOrEqual(UTC(2026, 0, 2, 10, 0, 3));
+
+    runtimes.forEach((runtime) => runtime.stop());
   });
 });

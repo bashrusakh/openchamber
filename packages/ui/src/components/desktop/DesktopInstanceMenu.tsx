@@ -12,6 +12,7 @@ import { useKeybinds } from '@/hooks/useKeybind';
 import { isDesktopLocalOriginActive, isDesktopShell, type UpdateInfo } from '@/lib/desktop';
 import { desktopHostsGet, redactSensitiveUrl } from '@/lib/desktopHosts';
 import {
+  getLocalDesktopOrigin,
   LOCAL_HOST_ID,
   resolveCurrentDesktopHost,
   withLocalDesktopHost,
@@ -27,10 +28,6 @@ type Props = {
   className?: string;
 };
 
-/**
- * The instance switcher. Instances only exist in the desktop app; everywhere
- * else there is nothing to switch, so nothing renders.
- */
 export function DesktopInstanceMenu({ className }: Props): React.ReactNode {
   const [isDesktopApp] = React.useState(() => isDesktopShell());
   if (!isDesktopApp) {
@@ -51,36 +48,29 @@ function DesktopInstanceMenuContent({ className }: Props): React.ReactNode {
   const [remoteUpdateError, setRemoteUpdateError] = React.useState<string | null>(null);
 
   const refreshCurrentInstanceLabel = React.useCallback(async () => {
-    try {
-      if (isDesktopLocalOriginActive()) {
-        setCurrentInstanceLabel('Local');
-        setCurrentInstanceIsLocal(true);
-        return;
-      }
-      setCurrentInstanceIsLocal(false);
-
-      // Same resolution the host switcher's own header uses, so the button and
-      // the panel it opens can never disagree about which instance this is.
-      const cfg = await desktopHostsGet();
-      const resolved = resolveCurrentDesktopHost(withLocalDesktopHost(cfg.hosts, cfg.localOrigin));
-
-      if (resolved.id === LOCAL_HOST_ID) {
-        setCurrentInstanceLabel('Local');
-        setCurrentInstanceIsLocal(true);
-        return;
-      }
-
-      setCurrentInstanceLabel(redactSensitiveUrl(resolved.label.trim() || 'Instance'));
-    } catch {
+    if (isDesktopLocalOriginActive()) {
       setCurrentInstanceLabel('Local');
       setCurrentInstanceIsLocal(true);
+      return;
     }
+
+    const hosts = await desktopHostsGet()
+      .then((cfg) => withLocalDesktopHost(cfg.hosts, cfg.localOrigin))
+      .catch(() => withLocalDesktopHost([], getLocalDesktopOrigin()));
+    const resolved = resolveCurrentDesktopHost(hosts);
+
+    if (resolved.id === LOCAL_HOST_ID) {
+      setCurrentInstanceLabel('Local');
+      setCurrentInstanceIsLocal(true);
+      return;
+    }
+
+    setCurrentInstanceIsLocal(false);
+    setCurrentInstanceLabel(redactSensitiveUrl(resolved.label.trim() || 'Instance'));
   }, []);
 
   React.useEffect(() => {
     void refreshCurrentInstanceLabel();
-    // Switching instances does not remount the sidebar, so without this the
-    // button would keep naming the instance the window left behind.
     return subscribeRuntimeEndpointChanged(() => {
       void refreshCurrentInstanceLabel();
     });
@@ -96,7 +86,6 @@ function DesktopInstanceMenuContent({ className }: Props): React.ReactNode {
     setRemoteUpdateChecking(true);
     setRemoteUpdateError(null);
     try {
-      // Status-only poll: must not count as usage on the remote server's install id.
       const params = new URLSearchParams({ appType: 'web', instanceMode: 'remote', reportUsage: 'false' });
       const response = await runtimeFetch(`/api/openchamber/update-check?${params.toString()}`, {
         method: 'GET',
@@ -105,8 +94,6 @@ function DesktopInstanceMenuContent({ className }: Props): React.ReactNode {
       if (!response.ok) {
         throw new Error(`Server responded with ${response.status}`);
       }
-      // The shared parse keeps installBlocked, so the dialog never offers a
-      // command that cannot update this server.
       setRemoteUpdateInfo(parseUpdateCheckResponse(await response.json()));
     } catch (error) {
       setRemoteUpdateInfo(null);
@@ -177,8 +164,6 @@ function DesktopInstanceMenuContent({ className }: Props): React.ReactNode {
         setOpen(false);
         return;
       }
-      // The trigger lives in the sidebar footer; a collapsed sidebar has to
-      // come back first, or the menu would anchor to a zero-width column.
       const ui = useUIStore.getState();
       if (!ui.isSidebarOpen) {
         ui.setSidebarOpen(true);

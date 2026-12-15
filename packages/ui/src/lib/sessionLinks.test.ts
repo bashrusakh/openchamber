@@ -1,20 +1,39 @@
 import { describe, expect, test } from 'bun:test';
 
-import { buildMessageLink, isSessionDeepLink, parseSessionLink } from './sessionLinks';
+import { bareSessionId, buildSessionTargetLink, isSessionDeepLink, parseSessionLink } from './sessionLinks';
 
-describe('buildMessageLink', () => {
+describe('bareSessionId', () => {
+    test('reads an id alone, with whitespace around it', () => {
+        expect(bareSessionId('ses_a1-B')).toBe('ses_a1-B');
+        expect(bareSessionId('  ses_a\r\n')).toBe('ses_a');
+    });
+
+    test('refuses anything more than the id', () => {
+        for (const text of ['', 'ses_', '/ses_a', 'see ses_a', 'ses_a ses_b', '`ses_a`', `ses_${'a'.repeat(125)}`, 'openchamber://session/ses_a']) {
+            expect(bareSessionId(text)).toBeNull();
+        }
+    });
+});
+
+describe('buildSessionTargetLink', () => {
     test('builds the native deep link', () => {
-        expect(buildMessageLink('ses_a', 'msg_1', { kind: 'deep-link' })).toBe('openchamber://session/ses_a?message=msg_1');
+        expect(buildSessionTargetLink('ses_a', 'msg_1', { kind: 'deep-link' })).toBe('openchamber://session/ses_a?message=msg_1');
     });
 
     test('builds the web link on this page, keeping its path', () => {
-        expect(buildMessageLink('ses_a', 'msg_1', { kind: 'web', origin: 'https://chamber.example', pathname: '/oc/' }))
+        expect(buildSessionTargetLink('ses_a', 'msg_1', { kind: 'web', origin: 'https://chamber.example', pathname: '/oc/' }))
             .toBe('https://chamber.example/oc/?session=ses_a&message=msg_1');
     });
 
+    test('builds a whole-session link in either form', () => {
+        expect(buildSessionTargetLink('ses_a', null, { kind: 'deep-link' })).toBe('openchamber://session/ses_a');
+        expect(buildSessionTargetLink('ses_a', null, { kind: 'web', origin: 'https://chamber.example', pathname: '/oc/' }))
+            .toBe('https://chamber.example/oc/?session=ses_a');
+    });
+
     test('refuses identifiers outside the link alphabet', () => {
-        expect(buildMessageLink('ses a', 'msg_1', { kind: 'deep-link' })).toBeNull();
-        expect(buildMessageLink('ses_a', 'msg"]', { kind: 'deep-link' })).toBeNull();
+        expect(buildSessionTargetLink('ses a', 'msg_1', { kind: 'deep-link' })).toBeNull();
+        expect(buildSessionTargetLink('ses_a', 'msg"]', { kind: 'deep-link' })).toBeNull();
     });
 });
 

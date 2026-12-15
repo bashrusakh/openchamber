@@ -1,23 +1,15 @@
-/**
- * Settings → Web search state: the providers OpenCode offers, the `websearch`
- * config choice, and how each provider's optional key is supplied.
- *
- * OpenCode owns all three. The store reads them on demand (the page asks, and
- * `catalogRefresh` re-reads after `websearch.updated`, `config.updated` or a
- * credential change once the page has asked at least once). A failed read
- * never replaces a good snapshot of the same scope with an empty one.
- */
 
 import { create } from 'zustand';
 import { z } from 'zod';
 import { opencodeClient } from '@/lib/opencode/client';
 import {
   listWebSearchProviders,
-  readWebSearchAccess,
-  readWebSearchSelection,
+  readWebSearchAccounts,
+  loadWebSearchSelection,
   removeWebSearchKey,
-  saveWebSearchKey,
+  saveWebSearchCredential,
   webSearchSelectionToConfig,
+  type WebSearchConnectAnswer,
   type WebSearchProvider,
   type WebSearchProviderAccess,
   type WebSearchSelection,
@@ -25,18 +17,17 @@ import {
 import { reportSettingsSaveState } from '@/lib/persistence';
 import { runtimeFetch } from '@/lib/runtime-fetch';
 import { getRuntimeKey } from '@/lib/runtime-switch';
+import { isVSCodeRuntime } from '@/lib/desktop';
+import { settingsTarget } from '@/lib/settings/machine-target';
+import { nodeIdOfLocation } from '@/lib/locations/location';
 
 export type WebSearchSnapshot = {
   scope: string;
+  directory: string | null;
   providers: WebSearchProvider[];
   selection: WebSearchSelection;
-  /** `null` when the integration list could not be read: key status unknown, not "no key". */
   access: Record<string, WebSearchProviderAccess> | null;
-  /**
-   * The project config whose `websearch` overrides what Settings writes, so a
-   * choice here would snap back. `null` when none, or when the check failed
-   * (unknown is treated as "not overridden" so the page stays usable).
-   */
+  connectable: WebSearchProvider[];
   projectOverride: string | null;
 };
 
@@ -44,42 +35,43 @@ type WebSearchState =
   | { kind: 'idle' }
   | { kind: 'loading'; scope: string }
   | { kind: 'ready'; snapshot: WebSearchSnapshot }
-  | { kind: 'failed'; scope: string };
+  | { kind: 'failed'; scope: string; needsUpdate: boolean };
 
 type WebSearchStore = {
   state: WebSearchState;
   load: () => Promise<void>;
-  /** Resolves `false` when the write failed; the previous choice is restored. */
   setSelection: (selection: WebSearchSelection) => Promise<boolean>;
-  saveKey: (providerId: string, key: string) => Promise<boolean>;
+  saveKey: (providerId: string, input: { key: string; answer: WebSearchConnectAnswer }) => Promise<boolean>;
   removeKey: (providerId: string) => Promise<boolean>;
 };
 
-const currentDirectory = (): string | null => opencodeClient.getDirectory()?.trim() || null;
+const currentDirectory = (): string | null => isVSCodeRuntime() ? opencodeClient.getDirectory() ?? null : settingsTarget('opencode').routeDirectory;
 
-export const getWebSearchScopeKey = (): string => JSON.stringify([getRuntimeKey(), currentDirectory()]);
+export const getWebSearchScopeKey = (): string => JSON.stringify([getRuntimeKey(), currentDirectory(), isVSCodeRuntime() || settingsTarget('opencode').available]);
 
-// Only the newest read may commit, and a choice written while a read was in
-// flight wins over the config that read saw.
 let readGeneration = 0;
 let selectionRevision = 0;
 let selectionWritesInFlight = 0;
 
 const errorBodySchema = z.object({ error: z.string() });
 const sourceBodySchema = z.object({ projectPath: z.string().min(1).nullable() });
+class MachineUpdateRequired extends Error {}
+const remoteChoiceSchema = sourceBodySchema.extend({ selection: z.union([z.literal(false), z.string().min(1), z.null()]) });
 
-const readProjectOverride = async (directory: string | null): Promise<string | null> => {
-  try {
-    const response = await runtimeFetch('/api/config/websearch', {
-      headers: { Accept: 'application/json' },
-      query: directory ? { directory } : undefined,
-    });
-    if (!response.ok) return null;
-    return sourceBodySchema.safeParse(await response.json()).data?.projectPath ?? null;
-  } catch (error) {
-    console.warn('[web-search] failed to read where the choice is set', error);
-    return null;
-  }
+const readChoice = async (directory: string | null) => {
+  const remote = nodeIdOfLocation(directory) !== null;
+  const machineOnly = !isVSCodeRuntime() && settingsTarget('opencode').directory === null;
+  const response = await runtimeFetch('/api/config/websearch', {
+    query: { directory: directory || undefined, scope: machineOnly ? 'machine' : undefined, view: remote ? 'selection' : undefined },
+  });
+  if (!response.ok) throw new Error(`Web search settings returned HTTP ${response.status}`);
+  const body = await response.json();
+  if (!remote && !machineOnly) return { projectOverride: sourceBodySchema.parse(body).projectPath, selection: await loadWebSearchSelection(directory) };
+  if (sourceBodySchema.safeParse(body).success && !Object.hasOwn(body, 'selection')) throw new MachineUpdateRequired();
+  const { selection, projectPath } = remoteChoiceSchema.parse(body);
+  const choice: WebSearchSelection = selection === null ? { kind: 'default' } : selection === false ? { kind: 'off' }
+    : selection === 'random' ? { kind: 'random' } : { kind: 'provider', id: selection };
+  return { projectOverride: projectPath, selection: choice };
 };
 
 const readSelectionError = async (response: Response): Promise<string> => {
@@ -100,32 +92,43 @@ export const useWebSearchStore = create<WebSearchStore>()((set, get) => ({
     if (!hasSnapshot) set({ state: { kind: 'loading', scope } });
 
     try {
-      const overridePromise = readProjectOverride(directory);
-      const [providers, config] = await Promise.all([
+      const [providers, choice] = await Promise.all([
         listWebSearchProviders(directory),
-        opencodeClient.getConfig(directory),
+        readChoice(directory),
       ]);
-      const projectOverride = await overridePromise;
-      const access = await readWebSearchAccess(directory, providers.map((provider) => provider.id)).catch(() => null);
+      const accounts = await readWebSearchAccounts(directory, providers.map((provider) => provider.id)).catch(() => null);
       if (generation !== readGeneration || getWebSearchScopeKey() !== scope) return;
       const current = get().state;
       const localChoiceIsNewer = selectionRevision !== revisionAtStart || selectionWritesInFlight > 0;
       const selection = localChoiceIsNewer && current.kind === 'ready' && current.snapshot.scope === scope
         ? current.snapshot.selection
-        : readWebSearchSelection(config);
-      set({ state: { kind: 'ready', snapshot: { scope, providers, selection, access, projectOverride } } });
+        : choice.selection;
+      set({
+        state: {
+          kind: 'ready',
+          snapshot: {
+             scope,
+            directory,
+            providers,
+            selection,
+            access: accounts?.access ?? null,
+            connectable: accounts?.connectable ?? [],
+            projectOverride: choice.projectOverride,
+          },
+        },
+      });
     } catch (error) {
       if (generation !== readGeneration || getWebSearchScopeKey() !== scope) return;
       console.warn('[web-search] failed to read providers', error);
       const current = get().state;
       if (current.kind === 'ready' && current.snapshot.scope === scope) return;
-      set({ state: { kind: 'failed', scope } });
+      set({ state: { kind: 'failed', scope, needsUpdate: error instanceof MachineUpdateRequired } });
     }
   },
 
   setSelection: async (selection) => {
     const current = get().state;
-    if (current.kind !== 'ready' || current.snapshot.projectOverride) return false;
+    if (current.kind !== 'ready' || current.snapshot.scope !== getWebSearchScopeKey() || current.snapshot.projectOverride) return false;
     const previous = current.snapshot.selection;
     selectionRevision += 1;
     const revision = selectionRevision;
@@ -136,7 +139,11 @@ export const useWebSearchStore = create<WebSearchStore>()((set, get) => ({
     selectionWritesInFlight += 1;
     try {
       const response = await runtimeFetch('/api/config/websearch', {
-        method: 'PUT',
+         method: 'PUT',
+        query: {
+          directory: current.snapshot.directory || undefined,
+          scope: !isVSCodeRuntime() && settingsTarget('opencode').directory === null ? 'machine' : undefined,
+        },
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ selection: webSearchSelectionToConfig(selection) }),
       });
@@ -153,13 +160,10 @@ export const useWebSearchStore = create<WebSearchStore>()((set, get) => ({
 
     if (!failed) {
       reportSettingsSaveState('saved');
-      // OpenCode reads its config fresh on the next request; drop the copy
-      // cached for the page's read.
       opencodeClient.clearConfigCache();
       return true;
     }
     reportSettingsSaveState('error');
-    // Roll back only if no newer choice was made meanwhile.
     const latest = get().state;
     if (revision === selectionRevision && latest.kind === 'ready' && latest.snapshot.scope === current.snapshot.scope) {
       set({ state: { kind: 'ready', snapshot: { ...latest.snapshot, selection: previous } } });
@@ -167,26 +171,28 @@ export const useWebSearchStore = create<WebSearchStore>()((set, get) => ({
     return false;
   },
 
-  saveKey: async (providerId, key) => {
+  saveKey: async (providerId, input) => {
+    const current = get().state;
+    if (current.kind !== 'ready' || current.snapshot.scope !== getWebSearchScopeKey()) return false;
+    const connect = current.snapshot.access?.[providerId]?.connect;
+    if (!connect) return false;
     try {
-      await saveWebSearchKey(providerId, key);
+      await saveWebSearchCredential(current.snapshot.directory, providerId, connect, input);
     } catch (error) {
       console.warn('[web-search] failed to save the key', error);
       return false;
     }
-    // OpenCode announces the credential change; reading now shows it without
-    // waiting for the event's debounce.
     void get().load();
     return true;
   },
 
   removeKey: async (providerId) => {
     const current = get().state;
-    if (current.kind !== 'ready') return false;
+    if (current.kind !== 'ready' || current.snapshot.scope !== getWebSearchScopeKey()) return false;
     const status = current.snapshot.access?.[providerId]?.key;
     if (status?.kind !== 'stored') return false;
     try {
-      await removeWebSearchKey(status.ids);
+      await removeWebSearchKey(current.snapshot.directory, status.ids);
     } catch (error) {
       console.warn('[web-search] failed to remove the key', error);
       void get().load();
@@ -197,7 +203,6 @@ export const useWebSearchStore = create<WebSearchStore>()((set, get) => ({
   },
 }));
 
-/** Re-read after a catalog event, but only once something asked for the data. */
 export const refreshWebSearchIfLoaded = async (): Promise<void> => {
   if (useWebSearchStore.getState().state.kind === 'idle') return;
   await useWebSearchStore.getState().load();

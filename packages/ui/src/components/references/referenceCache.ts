@@ -1,38 +1,37 @@
-/**
- * What the reference picker has already fetched, shared across opens.
- *
- * Switching the picker's tab or filter, or opening it again, shows the list
- * it showed last time at once; a list older than `FRESH_MS` is refreshed in
- * the background and replaced when the answer arrives. A failed refresh keeps
- * what was shown and reports the error next to it: a failure never reads as
- * an empty list.
- *
- * Keys carry everything that changes the answer (runtime, account, project,
- * kind, filter, search text). What a key holds can still go out of date on
- * the host: `revalidateReferences` makes the lists and values on screen check
- * their age again, for a surface that stays mounted while nobody looks at it.
- */
 
 import * as React from 'react';
 
+import type { RepositoryReferencesAcrossSkip } from '@/lib/api/types';
+import { afterDelay } from '@/lib/timing/afterDelay';
+
 const FRESH_MS = 60_000;
 
+export type ListSkip = { directory: string; reason: RepositoryReferencesAcrossSkip };
+
+const mergeSkipped = (shown: readonly ListSkip[], next: readonly ListSkip[]): ListSkip[] => {
+    const known = new Set(shown.map((skip) => skip.directory));
+    return [...shown, ...next.filter((skip) => !known.has(skip.directory))];
+};
+
 export type ListPage<T> =
-    | { kind: 'page'; items: T[]; cursor: string | null; hasMore: boolean }
-    /** The source answered but cannot list: not connected, or no repo. */
+    | { kind: 'page'; items: T[]; cursor: string | null; hasMore: boolean; skipped?: ListSkip[] }
     | { kind: 'unavailable'; reason: 'disconnected' | 'no-repo' };
 
 export type CachedList<T> = {
-    /** `loading` only until the first answer; a refresh keeps the last one. */
     status: 'loading' | 'ready' | 'unavailable' | 'error';
     unavailable: 'disconnected' | 'no-repo' | null;
     items: T[];
     hasMore: boolean;
     refreshing: boolean;
     loadingMore: boolean;
-    /** The last failure, first page or a later one; cleared by the next success. */
     error: string | null;
+    skipped: ListSkip[];
+    pageReads: PageRead[];
 };
+
+export type ReadStamp = { at: number; forced: boolean };
+
+export type PageRead = { start: number; read: ReadStamp };
 
 export type CachedValue<T> =
     | { status: 'idle' }
@@ -45,18 +44,21 @@ type PageFetcher<T> = (cursor: string | null) => Promise<ListPage<T>>;
 type ListRecord<T> = CachedList<T> & {
     cursor: string | null;
     fetchedAt: number;
-    /** Bumped when the first page is asked again; older answers are dropped. */
     generation: number;
     fetchPage: PageFetcher<T>;
 };
 
-type ValueRecord<T> = { state: CachedValue<T>; fetchedAt: number };
+type ValueRecord<T> = { state: CachedValue<T>; fetchedAt: number; forced: boolean; failures?: number; retryDue?: boolean };
+
+const RETRY_FIRST_MS = 5_000;
+const RETRY_LAST_MS = 300_000;
+
+const retryPauseAfter = (failuresInARow: number): number => Math.min(RETRY_FIRST_MS * 2 ** (failuresInARow - 1), RETRY_LAST_MS);
 
 type Listener = () => void;
 
 type Settled<R> = { ok: true; value: R } | { ok: false; message: string };
 
-/** A request's outcome as data, so every caller handles failure the same way. */
 const settle = async <R,>(request: Promise<R>): Promise<Settled<R>> => {
     try {
         return { ok: true, value: await request };
@@ -65,14 +67,9 @@ const settle = async <R,>(request: Promise<R>): Promise<Settled<R>> => {
     }
 };
 
-/**
- * A bounded map of keyed records with per-key listeners. A key someone is
- * subscribed to is never evicted, so the bound is a soft target.
- */
 class KeyedStore<R> {
     private readonly records = new Map<string, R>();
     private readonly listeners = new Map<string, Set<Listener>>();
-    /** Counts every write, so a reader can tell whether anything changed since it last looked. */
     version = 0;
 
     constructor(private readonly limit: number) {}
@@ -82,7 +79,6 @@ class KeyedStore<R> {
     }
 
     set(key: string, record: R): void {
-        // Re-inserting keeps the map in least-recently-written order.
         this.records.delete(key);
         this.records.set(key, record);
         this.version += 1;
@@ -104,8 +100,13 @@ class KeyedStore<R> {
     }
 
     clear(): void {
-        const keys = [...this.records.keys()];
-        this.records.clear();
+        this.forget(() => true);
+    }
+
+    forget(picked: (key: string) => boolean): void {
+        const keys = [...this.records.keys()].filter(picked);
+        if (keys.length === 0) return;
+        for (const key of keys) this.records.delete(key);
         this.version += 1;
         for (const key of keys) {
             for (const listener of this.listeners.get(key) ?? []) listener();
@@ -122,7 +123,6 @@ class KeyedStore<R> {
 }
 
 export type ListCache<T> = {
-    /** Show what `key` has and fetch it when missing or stale; settles when that fetch does, or at once when none starts. */
     ensure: (key: string, fetchPage: PageFetcher<T>, options?: { force?: boolean }) => Promise<void>;
     loadMore: (key: string) => void;
     read: (key: string) => CachedList<T> | null;
@@ -130,8 +130,29 @@ export type ListCache<T> = {
     clear: () => void;
 };
 
-/** `now` is the clock freshness is measured on; tests pass their own. */
-export function createListCache<T>(limit = 40, now: () => number = Date.now): ListCache<T> {
+type ItemKey<T> = (item: T) => string;
+
+const mergeFirstPage = <T,>(
+    shown: Pick<CachedList<T>, 'items' | 'pageReads'>,
+    fresh: T[],
+    read: ReadStamp,
+    keyOf: ItemKey<T>,
+): Pick<CachedList<T>, 'items' | 'pageReads'> => {
+    const freshKeys = new Set(fresh.map(keyOf));
+    const items = [...fresh];
+    const pageReads: PageRead[] = [{ start: 0, read }];
+    let page = -1;
+    shown.items.forEach((item, index) => {
+        while (page + 1 < shown.pageReads.length && shown.pageReads[page + 1].start <= index) page += 1;
+        if (freshKeys.has(keyOf(item))) return;
+        const stamp = shown.pageReads[page]?.read ?? read;
+        if (pageReads[pageReads.length - 1].read !== stamp) pageReads.push({ start: items.length, read: stamp });
+        items.push(item);
+    });
+    return { items, pageReads };
+};
+
+export function createListCache<T>(keyOf: ItemKey<T>, limit = 40, now: () => number = Date.now): ListCache<T> {
     const store = new KeyedStore<ListRecord<T>>(limit);
 
     const update = (key: string, record: ListRecord<T>, patch: Partial<ListRecord<T>>) => {
@@ -140,13 +161,14 @@ export function createListCache<T>(limit = 40, now: () => number = Date.now): Li
 
     const ensure: ListCache<T>['ensure'] = (key, fetchPage, options) => {
         const existing = store.get(key);
-        if (existing && (existing.refreshing || (!options?.force && now() - existing.fetchedAt < FRESH_MS))) {
+        if (existing && !options?.force && (existing.refreshing || now() - existing.fetchedAt < FRESH_MS)) {
             if (existing.fetchPage !== fetchPage) update(key, existing, { fetchPage });
             return Promise.resolve();
         }
-        const generation = (existing?.generation ?? 0) + 1;
+        const keepsPages = !options?.force && existing?.status === 'ready' && existing.pageReads.length > 1;
+        const generation = (existing?.generation ?? 0) + (keepsPages ? 0 : 1);
         store.set(key, existing
-            ? { ...existing, refreshing: true, loadingMore: false, generation, fetchPage }
+            ? { ...existing, refreshing: true, loadingMore: keepsPages && existing.loadingMore, generation, fetchPage }
             : {
                 status: 'loading',
                 unavailable: null,
@@ -155,6 +177,8 @@ export function createListCache<T>(limit = 40, now: () => number = Date.now): Li
                 refreshing: true,
                 loadingMore: false,
                 error: null,
+                skipped: [],
+                pageReads: [],
                 cursor: null,
                 fetchedAt: 0,
                 generation,
@@ -181,19 +205,34 @@ export function createListCache<T>(limit = 40, now: () => number = Date.now): Li
                     hasMore: false,
                     refreshing: false,
                     error: null,
+                    skipped: [],
+                    pageReads: [],
                     fetchedAt: now(),
+                });
+                return;
+            }
+            const at = now();
+            if (keepsPages && current.status === 'ready') {
+                update(key, current, {
+                    ...mergeFirstPage(current, page.items, { at, forced: false }, keyOf),
+                    skipped: page.skipped ?? [],
+                    refreshing: false,
+                    error: null,
+                    fetchedAt: at,
                 });
                 return;
             }
             update(key, current, {
                 status: 'ready',
+                skipped: page.skipped ?? [],
                 unavailable: null,
                 items: page.items,
                 cursor: page.cursor,
                 hasMore: page.hasMore,
                 refreshing: false,
                 error: null,
-                fetchedAt: now(),
+                pageReads: [{ start: 0, read: { at, forced: Boolean(options?.force) } }],
+                fetchedAt: at,
             });
         });
     };
@@ -215,12 +254,15 @@ export function createListCache<T>(limit = 40, now: () => number = Date.now): Li
                 update(key, current, { loadingMore: false, hasMore: false });
                 return;
             }
+            const shownKeys = new Set(current.items.map(keyOf));
             update(key, current, {
-                items: [...current.items, ...page.items],
+                items: [...current.items, ...page.items.filter((item) => !shownKeys.has(keyOf(item)))],
+                pageReads: [...current.pageReads, { start: current.items.length, read: { at: now(), forced: false } }],
                 cursor: page.cursor,
                 hasMore: page.hasMore,
                 loadingMore: false,
                 error: null,
+                skipped: mergeSkipped(current.skipped, page.skipped ?? []),
             });
         });
     };
@@ -235,26 +277,19 @@ export function createListCache<T>(limit = 40, now: () => number = Date.now): Li
 }
 
 export type ValueCache<T> = {
-    /**
-     * The value for `key`, fetched once and again when stale; one request at
-     * a time. `force` asks again even when fresh, after any request already
-     * running, so an answer from before a change never wins over one after it.
-     */
     ensure: (key: string, fetch: () => Promise<T>, options?: { force?: boolean }) => Promise<T>;
-    /**
-     * Every key of `keys` that is missing or stale, asked together: one
-     * `fetch` per `batchSize` of them. `fetch` answers each key it was given;
-     * a key it leaves out ends as an error, like a failed request.
-     */
     ensureMany: (keys: string[], fetch: (keys: string[]) => Promise<ReadonlyMap<string, T>>, batchSize: number) => void;
     read: (key: string) => CachedValue<T> | null;
+    readOf: (key: string) => ReadStamp | null;
     subscribe: (key: string, listener: Listener) => () => void;
-    /** Changes on every write; a snapshot for readers of several keys at once. */
     version: () => number;
+    forget: (picked: (key: string) => boolean) => void;
     clear: () => void;
 };
 
-export function createValueCache<T>(limit = 40, now: () => number = Date.now): ValueCache<T> {
+type Wake = (delay: number, wake: () => void) => void;
+
+export function createValueCache<T>(limit = 40, now: () => number = Date.now, wakeAfter: Wake = afterDelay): ValueCache<T> {
     const store = new KeyedStore<ValueRecord<T>>(limit);
     const inflight = new Map<string, Promise<T>>();
 
@@ -263,42 +298,57 @@ export function createValueCache<T>(limit = 40, now: () => number = Date.now): V
         return existing?.state.status === 'ready' && now() - existing.fetchedAt < FRESH_MS;
     };
 
-    /** Track `key` as asked by `request`, keeping a stale value visible meanwhile. */
-    const track = (key: string, request: Promise<Settled<T>>): Promise<T> => {
-        if (store.get(key)?.state.status !== 'ready') {
-            store.set(key, { state: { status: 'loading' }, fetchedAt: 0 });
+    const isPausing = (key: string) => {
+        const existing = store.get(key);
+        return existing?.state.status === 'error' && !existing.retryDue && now() - existing.fetchedAt < retryPauseAfter(existing.failures ?? 1);
+    };
+
+    const pauseAfterFailure = (key: string, failed: ValueRecord<T>) => {
+        wakeAfter(retryPauseAfter(failed.failures ?? 1), () => {
+            if (store.get(key) === failed) store.set(key, { ...failed, retryDue: true });
+        });
+    };
+
+    const track = (key: string, request: Promise<Settled<T>>, options: { forced?: boolean; paced?: boolean } = {}): Promise<T> => {
+        const existing = store.get(key);
+        if (existing?.state.status !== 'ready') {
+            store.set(key, { state: { status: 'loading' }, fetchedAt: 0, forced: false, failures: existing?.failures });
         }
-        const promise = request.then((outcome) => {
+        const promise: Promise<T> = request.then((outcome) => {
+            if (inflight.get(key) !== promise) {
+                if (!outcome.ok) throw new Error(outcome.message);
+                return outcome.value;
+            }
             inflight.delete(key);
             if (!outcome.ok) {
-                store.set(key, { state: { status: 'error', error: outcome.message }, fetchedAt: 0 });
+                const failures = options.paced ? (store.get(key)?.failures ?? 0) + 1 : undefined;
+                const failed: ValueRecord<T> = { state: { status: 'error', error: outcome.message }, fetchedAt: now(), forced: false, failures };
+                store.set(key, failed);
+                if (options.paced) pauseAfterFailure(key, failed);
                 throw new Error(outcome.message);
             }
-            store.set(key, { state: { status: 'ready', value: outcome.value }, fetchedAt: now() });
+            store.set(key, { state: { status: 'ready', value: outcome.value }, fetchedAt: now(), forced: Boolean(options.forced) });
             return outcome.value;
         });
         inflight.set(key, promise);
         return promise;
     };
 
-    const ensure: ValueCache<T>['ensure'] = (key, fetch, options) => {
+    const ensure: ValueCache<T>['ensure'] = (key, load, options) => {
         const existing = store.get(key);
         const running = inflight.get(key);
-        if (options?.force) {
-            const after = running ? running.then(() => undefined, () => undefined) : Promise.resolve();
-            return track(key, settle(after.then(fetch)));
-        }
+        if (options?.force) return track(key, settle(load()), { forced: true });
         if (existing?.state.status === 'ready' && isFresh(key)) {
             return Promise.resolve(existing.state.value);
         }
-        return running ?? track(key, settle(fetch()));
+        return running ?? track(key, settle(load()));
     };
 
-    const ensureMany: ValueCache<T>['ensureMany'] = (keys, fetch, batchSize) => {
-        const wanted = [...new Set(keys)].filter((key) => !isFresh(key) && !inflight.has(key));
+    const ensureMany: ValueCache<T>['ensureMany'] = (keys, load, batchSize) => {
+        const wanted = [...new Set(keys)].filter((key) => !isFresh(key) && !isPausing(key) && !inflight.has(key));
         for (let start = 0; start < wanted.length; start += batchSize) {
             const batch = wanted.slice(start, start + batchSize);
-            const answer = settle(fetch(batch));
+            const answer = settle(load(batch));
             for (const key of batch) {
                 const one = answer.then((outcome): Settled<T> => {
                     if (!outcome.ok) return outcome;
@@ -307,8 +357,7 @@ export function createValueCache<T>(limit = 40, now: () => number = Date.now): V
                     }
                     return { ok: false, message: 'Not in the answer' };
                 });
-                // Nobody awaits a batch key; its failure lives in the store.
-                track(key, one).catch(() => undefined);
+                track(key, one, { paced: true }).catch(() => undefined);
             }
         }
     };
@@ -317,8 +366,16 @@ export function createValueCache<T>(limit = 40, now: () => number = Date.now): V
         ensure,
         ensureMany,
         read: (key) => store.get(key)?.state ?? null,
+        readOf: (key) => {
+            const record = store.get(key);
+            return record?.state.status === 'ready' ? { at: record.fetchedAt, forced: record.forced } : null;
+        },
         subscribe: (key, listener) => store.subscribe(key, listener),
         version: () => store.version,
+        forget: (picked) => {
+            for (const key of inflight.keys()) if (picked(key)) inflight.delete(key);
+            store.forget(picked);
+        },
         clear: () => {
             inflight.clear();
             store.clear();
@@ -338,21 +395,15 @@ const subscribeRevalidation = (listener: Listener) => {
     };
 };
 
-/** Lists and values on screen older than `FRESH_MS` are read again; fresh ones stay as they are. */
 export function revalidateReferences(): void {
     revalidation += 1;
     for (const listener of revalidationListeners) listener();
 }
 
-/** Changes on every `revalidateReferences`; an effect that fetches lists it among its dependencies. */
 export function useReferenceRevalidation(): number {
     return React.useSyncExternalStore(subscribeRevalidation, () => revalidation, () => revalidation);
 }
 
-/**
- * The cached list for `key`, refreshed when stale. A null key shows nothing
- * and fetches nothing.
- */
 export function useCachedList<T>(
     cache: ListCache<T>,
     key: string | null,
@@ -372,24 +423,18 @@ export function useCachedList<T>(
     const loadMore = React.useCallback(() => {
         if (key) cache.loadMore(key);
     }, [cache, key]);
-    /** Settles once the list is read again. */
     const retry = React.useCallback(
         () => (key ? cache.ensure(key, fetchPage, { force: true }) : Promise.resolve()),
         [cache, fetchPage, key],
     );
 
     return {
-        ...(snapshot ?? { status: 'loading', unavailable: null, items: [], hasMore: false, refreshing: false, loadingMore: false, error: null }),
+        ...(snapshot ?? { status: 'loading', unavailable: null, items: [], hasMore: false, refreshing: false, loadingMore: false, error: null, skipped: [], pageReads: [] }),
         loadMore,
         retry,
     };
 }
 
-/**
- * The cached value for `key`, fetched on first use. A null key stays idle.
- * With `fetchNow` false it shows what the cache already has and asks nothing,
- * so a caller can wait before asking without hiding a known answer.
- */
 export function useCachedValue<T>(
     cache: ValueCache<T>,
     key: string | null,

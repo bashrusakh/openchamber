@@ -1,12 +1,9 @@
-/**
- * The board's scope pickers, drawn like the draft composer's project picker:
- * a quiet trigger with the project's icon and name, and a searchable list.
- */
 
 import * as React from 'react';
 import { Popover } from '@base-ui/react/popover';
 
 import { ProjectLabel, ProjectPickerSheet } from '@/components/chat/composer/ui/DraftTargetSelectors';
+import { useProjectsInSidebarOrder } from '@/components/session/sidebar/list/useProjectsInSidebarOrder';
 import { Icon } from '@/components/icon/Icon';
 import { toast } from '@/components/ui';
 import { Button } from '@/components/ui/button';
@@ -22,18 +19,23 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { dropdownMenuPopupClass } from '@/components/ui/dropdown-menu.styles';
 import { handleDropdownNavigationKey } from '@/components/ui/dropdown-navigation';
+import { MobileOverlayPanel } from '@/components/ui/MobileOverlayPanel';
+import { MobileSheetRow, MobileSheetSearch } from '@/components/ui/MobileSheetList';
 import { useThemeSystem } from '@/contexts/useThemeSystem';
 import { useRuntimeAPIs } from '@/hooks/useRuntimeAPIs';
-import type { LinearTeamMapping, ProjectEntry } from '@/lib/api/types';
+import type { ProjectEntry, TrackerContainer } from '@/lib/api/types';
 import { useI18n } from '@/lib/i18n';
 import { isIMECompositionEvent } from '@/lib/ime';
+import { repositoryLabel } from '@/lib/nestedRepositories';
 import { rankByQuery } from '@/lib/search/fuzzySearch';
 import { cn, formatDirectoryName } from '@/lib/utils';
-import { useLinearAuthStore } from '@/stores/useLinearAuthStore';
+import { trackerPresentation } from '@/lib/trackers/presentation';
+import { trackerContainerRows } from '@/lib/trackers/containerTree';
+import { useTrackerDescriptor } from '@/lib/trackers/registry';
+import { useTrackerAuthEntry, useTrackerAuthStore } from '@/stores/useTrackerAuthStore';
 
 const projectName = (project: ProjectEntry): string => project.label?.trim() || formatDirectoryName(project.path) || project.path;
 
-/** `toolbar`: the board's scope, beside the search. `inline`: a smaller one inside a sentence. */
 type PickerSize = 'toolbar' | 'inline';
 
 const TRIGGER_CLASS = {
@@ -47,7 +49,6 @@ export const SourceBoardProjectPicker: React.FC<{
     onSelect: (projectId: string) => void;
     ariaLabel: string;
     size: PickerSize;
-    /** The phone shell picks from a bottom sheet: a popup there cannot scroll far enough for a long list. */
     sheet?: boolean;
 }> = ({ projects, selected, onSelect, ariaLabel, size, sheet = false }) => {
     const { t } = useI18n();
@@ -56,9 +57,10 @@ export const SourceBoardProjectPicker: React.FC<{
     const [query, setQuery] = React.useState('');
     const [activeId, setActiveId] = React.useState<string | null>(null);
     const searchRef = React.useRef<HTMLInputElement>(null);
+    const orderedProjects = useProjectsInSidebarOrder(projects, open);
     const ranked = React.useMemo(
-        () => (query ? rankByQuery([...projects], query, (project) => [projectName(project), project.path]) : [...projects]),
-        [projects, query],
+        () => (query ? rankByQuery([...orderedProjects], query, (project) => [projectName(project), project.path]) : [...orderedProjects]),
+        [orderedProjects, query],
     );
     const effectiveActive = activeId && ranked.some((project) => project.id === activeId) ? activeId : ranked[0]?.id ?? null;
 
@@ -86,7 +88,7 @@ export const SourceBoardProjectPicker: React.FC<{
                 <ProjectPickerSheet
                     open={open}
                     onClose={() => setOpen(false)}
-                    projects={projects}
+                    projects={orderedProjects}
                     selectedProjectId={selected.id}
                     onSelectProject={choose}
                     theme={currentTheme}
@@ -168,36 +170,161 @@ export const SourceBoardProjectPicker: React.FC<{
     );
 };
 
-const ALL_TEAMS = '__all__';
+type RepositoryEntry = { value: string; repository: string | null; label: string };
 
-/**
- * Which Linear team the board lists, and which workspace when more than one
- * is connected: workspaces are few and switched rarely, so they share the menu.
- */
-export const SourceBoardTeamPicker: React.FC<{
-    teams: readonly LinearTeamMapping[];
-    selectedTeamId: string | null;
-    onSelectTeam: (teamId: string | null) => void;
-    onWorkspaceSwitched: () => void;
-}> = ({ teams, selectedTeamId, onSelectTeam, onWorkspaceSwitched }) => {
+export const SourceBoardRepositoryPicker: React.FC<{
+    repositories: readonly string[];
+    selected: string | null;
+    root: string;
+    allAvailable: boolean;
+    onSelect: (repository: string | null) => void;
+    sheet?: boolean;
+}> = ({ repositories, selected, root, allAvailable, onSelect, sheet = false }) => {
     const { t } = useI18n();
-    const { linear } = useRuntimeAPIs();
-    const workspaces = useLinearAuthStore((state) => state.status?.workspaces) ?? [];
-    const current = workspaces.find((workspace) => workspace.current) ?? null;
-    const [switching, setSwitching] = React.useState(false);
-    const workspaceName = (workspace: (typeof workspaces)[number]) => workspace.name?.trim() || workspace.urlKey?.trim() || workspace.id;
-    const canSwitch = workspaces.length > 1 && Boolean(current) && Boolean(linear?.authActivate);
-    const teamName = teams.find((team) => team.id === selectedTeamId)?.name ?? t('sourceBoard.team.all');
+    const [open, setOpen] = React.useState(false);
+    const [query, setQuery] = React.useState('');
+    const [activeValue, setActiveValue] = React.useState<string | null>(null);
+    const searchRef = React.useRef<HTMLInputElement>(null);
+    const ariaLabel = t('sourceBoard.repository.label');
+    const searchLabel = t('sourceBoard.repository.search');
+    const allLabel = t('sourceBoard.repository.all');
+    const entries = React.useMemo<RepositoryEntry[]>(() => {
+        const found = query
+            ? rankByQuery([...repositories], query, (repository) => [repositoryLabel(repository, root)])
+            : [...repositories];
+        const repositoryEntries = found.map((repository) => ({ value: `repository:${repository}`, repository, label: repositoryLabel(repository, root) }));
+        return allAvailable && !query ? [{ value: 'all', repository: null, label: allLabel }, ...repositoryEntries] : repositoryEntries;
+    }, [allAvailable, allLabel, query, repositories, root]);
+    const selectedValue = selected === null ? 'all' : `repository:${selected}`;
+    const effectiveActive = activeValue && entries.some((entry) => entry.value === activeValue) ? activeValue : entries[0]?.value ?? null;
+    const choose = (entry: RepositoryEntry) => {
+        onSelect(entry.repository);
+        setOpen(false);
+        setQuery('');
+    };
+    const triggerClass = cn('min-w-0 w-fit justify-start gap-1 normal-case data-[popup-open]:bg-interactive-hover', TRIGGER_CLASS.toolbar);
+    const triggerContent = (
+        <span className="flex min-w-0 items-center gap-1.5">
+            <Icon name="folder-3" className="size-3.5 shrink-0 text-muted-foreground" />
+            <span className="truncate">{selected === null ? allLabel : repositoryLabel(selected, root)}</span>
+            <Icon name="arrow-down-s" className="size-4 shrink-0 opacity-50" />
+        </span>
+    );
 
-    const activate = async (organizationId: string) => {
-        if (!current || organizationId === current.id || switching || !linear?.authActivate) return;
+    if (sheet) {
+        return (
+            <>
+                <Button variant="ghost" size="sm" aria-label={ariaLabel} aria-haspopup="dialog" onClick={() => setOpen(true)} className={triggerClass}>
+                    {triggerContent}
+                </Button>
+                <MobileOverlayPanel
+                    open={open}
+                    title={ariaLabel}
+                    onClose={() => { setOpen(false); setQuery(''); }}
+                    subheader={<MobileSheetSearch value={query} onChange={setQuery} placeholder={searchLabel} />}
+                >
+                    {entries.length === 0 ? (
+                        <div role="status" className="px-3 py-6 text-center typography-meta text-muted-foreground">{t('sourceBoard.repository.noneFound')}</div>
+                    ) : entries.map((entry) => (
+                        <MobileSheetRow key={entry.value} selected={entry.value === selectedValue} onClick={() => choose(entry)}>
+                            {entry.label}
+                        </MobileSheetRow>
+                    ))}
+                </MobileOverlayPanel>
+            </>
+        );
+    }
+
+    return (
+        <Popover.Root
+            open={open}
+            onOpenChange={(next) => {
+                setOpen(next);
+                setQuery('');
+                setActiveValue(next ? selectedValue : null);
+            }}
+            onOpenChangeComplete={(next) => { if (next) searchRef.current?.focus(); }}
+        >
+            <Popover.Trigger render={<Button variant="ghost" size="sm" aria-label={ariaLabel} aria-haspopup="dialog" className={triggerClass} />}>
+                {triggerContent}
+            </Popover.Trigger>
+            <Popover.Portal>
+                <Popover.Positioner side="bottom" align="start" sideOffset={4} className="z-50">
+                    <Popover.Popup role="dialog" aria-label={ariaLabel} className={cn(dropdownMenuPopupClass, 'flex w-72 max-w-[calc(100vw-2rem)] flex-col p-0')} initialFocus={false}>
+                        <Command className="min-h-0 flex-1" shouldFilter={false} value={effectiveActive ?? undefined} onValueChange={setActiveValue}>
+                            <CommandInput
+                                ref={searchRef}
+                                aria-label={searchLabel}
+                                placeholder={searchLabel}
+                                value={query}
+                                onValueChange={setQuery}
+                                onKeyDown={(event) => {
+                                    if (isIMECompositionEvent(event)) {
+                                        event.stopPropagation();
+                                        return;
+                                    }
+                                    handleDropdownNavigationKey(event, (navigationKey) => {
+                                        event.currentTarget.dispatchEvent(new KeyboardEvent('keydown', { key: navigationKey, bubbles: true, cancelable: true }));
+                                    });
+                                }}
+                            />
+                            <CommandList label={ariaLabel}>
+                                {entries.length === 0 ? (
+                                    <div role="status" className="px-3 py-6 text-center typography-ui-label text-muted-foreground">{t('sourceBoard.repository.noneFound')}</div>
+                                ) : entries.map((entry) => (
+                                    <CommandItem key={entry.value} value={entry.value} onSelect={() => choose(entry)} aria-current={entry.value === selectedValue ? true : undefined} className="max-w-full">
+                                        <span className="min-w-0 flex-1 truncate">{entry.label}</span>
+                                        {entry.value === selectedValue ? <Icon name="check" className="size-4 shrink-0 text-muted-foreground" /> : null}
+                                    </CommandItem>
+                                ))}
+                            </CommandList>
+                        </Command>
+                    </Popover.Popup>
+                </Popover.Positioner>
+            </Popover.Portal>
+        </Popover.Root>
+    );
+};
+
+const ALL_CONTAINERS = '__all__';
+const NO_ACCOUNTS: readonly never[] = [];
+
+export const SourceBoardContainerPicker: React.FC<{
+    provider: string;
+    containers: readonly TrackerContainer[];
+    selectedContainerId: string | null;
+    onSelectContainer: (containerId: string | null) => void;
+    onAccountSwitched: () => void;
+}> = ({ provider, containers, selectedContainerId, onSelectContainer, onAccountSwitched }) => {
+    const { t } = useI18n();
+    const { trackers } = useRuntimeAPIs();
+    const descriptor = useTrackerDescriptor(provider);
+    const { icon, copy } = trackerPresentation(provider);
+    const status = useTrackerAuthEntry(provider).status;
+    const accounts = status?.connected ? status.accounts ?? NO_ACCOUNTS : NO_ACCOUNTS;
+    const current = accounts.find((account) => account.current) ?? null;
+    const [switching, setSwitching] = React.useState(false);
+    const accountName = (account: (typeof accounts)[number]) => account.name?.trim() || account.id;
+    const sites = new Set(accounts.map((account) => account.instance).filter((instance): instance is string => Boolean(instance)));
+    const accountLabel = (account: (typeof accounts)[number]) => {
+        if (sites.size < 2 || !account.instance) return accountName(account);
+        const host = URL.canParse(account.instance) ? new URL(account.instance).host : account.instance;
+        return `${accountName(account)} · ${host}`;
+    };
+    const canSwitch = descriptor.capabilities.multipleAccounts && accounts.length > 1 && Boolean(current) && Boolean(trackers);
+    const containerName = containers.find((container) => container.id === selectedContainerId)?.name ?? t(copy.containerAll);
+
+    if (!descriptor.capabilities.projectMapping && !canSwitch) return null;
+
+    const activate = async (accountId: string) => {
+        if (!current || accountId === current.id || switching || !trackers) return;
         setSwitching(true);
         try {
-            useLinearAuthStore.getState().setStatus(await linear.authActivate(organizationId));
-            onWorkspaceSwitched();
-            toast.success(t('settings.integrations.linear.toast.workspaceSwitched'));
+            useTrackerAuthStore.getState().setStatus(provider, await trackers.authActivate(provider, accountId));
+            onAccountSwitched();
+            toast.success(t(copy.accountSwitched));
         } catch (error) {
-            toast.error(t('settings.integrations.linear.toast.workspaceSwitchFailed'), { description: error instanceof Error ? error.message : String(error) });
+            toast.error(t(copy.accountSwitchFailed), { description: error instanceof Error ? error.message : String(error) });
         } finally {
             setSwitching(false);
         }
@@ -209,30 +336,34 @@ export const SourceBoardTeamPicker: React.FC<{
                 <Button
                     variant="ghost"
                     size="sm"
-                    aria-label={t('sourceBoard.team.label')}
+                    aria-label={t(copy.containerLabel)}
                     disabled={switching}
                     className={cn('min-w-0 w-fit shrink-0 justify-start gap-1 normal-case data-[popup-open]:bg-interactive-hover', TRIGGER_CLASS.toolbar)}
                 >
                     <span className="flex min-w-0 items-center gap-1.5">
-                        <Icon name="linear" className="size-3.5 shrink-0" />
-                        {canSwitch && current ? <span className="truncate text-muted-foreground">{workspaceName(current)} /</span> : null}
-                        <span className="truncate">{teamName}</span>
+                        <Icon name={icon} className="size-3.5 shrink-0" />
+                        {canSwitch && current ? <span className="truncate text-muted-foreground">{accountLabel(current)} /</span> : null}
+                        <span className="truncate">{containerName}</span>
                         <Icon name="arrow-down-s" className="size-4 shrink-0 opacity-50" />
                     </span>
                 </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="w-64">
-                <DropdownMenuLabel>{t('sourceBoard.team.label')}</DropdownMenuLabel>
-                <DropdownMenuRadioGroup value={selectedTeamId ?? ALL_TEAMS} onValueChange={(value) => onSelectTeam(value === ALL_TEAMS ? null : String(value))}>
-                    <DropdownMenuRadioItem value={ALL_TEAMS}>{t('sourceBoard.team.all')}</DropdownMenuRadioItem>
-                    {teams.map((team) => <DropdownMenuRadioItem key={team.id} value={team.id}>{team.name}</DropdownMenuRadioItem>)}
+                <DropdownMenuLabel>{t(copy.containerLabel)}</DropdownMenuLabel>
+                <DropdownMenuRadioGroup value={selectedContainerId ?? ALL_CONTAINERS} onValueChange={(value) => onSelectContainer(value === ALL_CONTAINERS ? null : String(value))}>
+                    <DropdownMenuRadioItem value={ALL_CONTAINERS}>{t(copy.containerAll)}</DropdownMenuRadioItem>
+                    {trackerContainerRows(containers).map(({ container, depth }) => (
+                        <DropdownMenuRadioItem key={container.id} value={container.id}>
+                            <span style={depth ? { paddingInlineStart: `${depth * 12}px` } : undefined}>{container.name}</span>
+                        </DropdownMenuRadioItem>
+                    ))}
                 </DropdownMenuRadioGroup>
                 {canSwitch && current ? (
                     <>
                         <DropdownMenuSeparator />
-                        <DropdownMenuLabel>{t('sourceBoard.workspace.label')}</DropdownMenuLabel>
+                        <DropdownMenuLabel>{t(copy.accountLabel)}</DropdownMenuLabel>
                         <DropdownMenuRadioGroup value={current.id} onValueChange={(value) => void activate(String(value))}>
-                            {workspaces.map((workspace) => <DropdownMenuRadioItem key={workspace.id} value={workspace.id}>{workspaceName(workspace)}</DropdownMenuRadioItem>)}
+                            {accounts.map((account) => <DropdownMenuRadioItem key={account.id} value={account.id}>{accountLabel(account)}</DropdownMenuRadioItem>)}
                         </DropdownMenuRadioGroup>
                     </>
                 ) : null}

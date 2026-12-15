@@ -81,6 +81,21 @@ describe('createRuntimeUrlResolver', () => {
     expect(urls.websocket('/api/terminal/ws')).toBe('ws://localhost:5173/api/terminal/ws');
   });
 
+  test('resolves cookie-backed terminal sockets only for the same secure origin and authority', () => {
+    withWindow({
+      location: { origin: 'https://host.example', href: 'https://host.example/app' },
+    }, () => {
+      expect(createRuntimeUrlResolver({ apiBaseUrl: 'https://host.example' }).sameOriginCookieWebSocket('/api/terminal/ws'))
+        .toBe('wss://host.example/api/terminal/ws');
+      expect(createRuntimeUrlResolver({ apiBaseUrl: 'https://other.example' }).sameOriginCookieWebSocket('/api/terminal/ws'))
+        .toBeNull();
+      expect(createRuntimeUrlResolver({ apiBaseUrl: 'http://host.example' }).sameOriginCookieWebSocket('/api/terminal/ws'))
+        .toBeNull();
+      expect(createRuntimeUrlResolver({ apiBaseUrl: 'https://host.example:444' }).sameOriginCookieWebSocket('/api/terminal/ws'))
+        .toBeNull();
+    });
+  });
+
   test('uses injected desktop API base URL for packaged WebSocket URLs', () => {
     withWindow({
       location: { origin: 'openchamber-ui://app', href: 'openchamber-ui://app/index.html' },
@@ -195,6 +210,57 @@ describe('createRuntimeUrlResolver', () => {
     } finally {
       setRuntimeUrlAuthToken(null, null);
     }
+  });
+
+  test('keeps the URL auth token off absolute URLs the runtime does not own', () => {
+    setRuntimeUrlAuthToken('oc_url_secret', Date.now() + 60_000);
+    try {
+      const urls = createRuntimeUrlResolver({ apiBaseUrl: 'https://api.example' });
+
+      expect(urls.authenticatedAsset('https://cdn.example/logo.svg')).toBe('https://cdn.example/logo.svg');
+      expect(urls.assetWithUrlToken('https://cdn.example/logo.svg', 'oc_url_guest')).toBe('https://cdn.example/logo.svg');
+      expect(urls.authenticatedAsset('https://api.example/api/projects/p1/icon')).toBe(
+        'https://api.example/api/projects/p1/icon?oc_url_token=oc_url_secret',
+      );
+      expect(urls.sse('https://cdn.example/events')).toBe('https://cdn.example/events');
+      expect(urls.websocket('wss://cdn.example/ws')).toBe('wss://cdn.example/ws');
+    } finally {
+      setRuntimeUrlAuthToken(null, null);
+    }
+  });
+
+  test('keeps the URL auth token on the runtime realtime origin and off an opaque origin', () => {
+    setRuntimeUrlAuthToken('oc_url_secret', Date.now() + 60_000);
+    try {
+      const urls = createRuntimeUrlResolver({
+        apiBaseUrl: 'https://api.example',
+        realtimeBaseUrl: 'https://realtime.example',
+        currentHref: () => 'openchamber-ui://app/index.html',
+      });
+
+      expect(urls.websocket('wss://realtime.example/api/global/event/ws')).toBe(
+        'wss://realtime.example/api/global/event/ws?oc_url_token=oc_url_secret',
+      );
+      expect(urls.sse('https://realtime.example/api/openchamber/events')).toBe(
+        'https://realtime.example/api/openchamber/events?oc_url_token=oc_url_secret',
+      );
+      expect(urls.authenticatedAsset('file:///tmp/a.png')).toBe('file:///tmp/a.png');
+    } finally {
+      setRuntimeUrlAuthToken(null, null);
+    }
+  });
+
+  test('keeps a query key a URLSearchParams names twice', () => {
+    // Two `label`s narrow a list together; `set` would keep only the last one.
+    const repeated = new URLSearchParams([['label', 'bug'], ['label', 'docs']]);
+    const urls = createRuntimeUrlResolver();
+    expect(urls.api('/api/source-control/github/issues/list', repeated)).toBe(
+      '/api/source-control/github/issues/list?label=bug&label=docs',
+    );
+    const absolute = createRuntimeUrlResolver({ apiBaseUrl: 'https://api.example' });
+    expect(absolute.api('/api/source-control/github/issues/list', repeated)).toBe(
+      'https://api.example/api/source-control/github/issues/list?label=bug&label=docs',
+    );
   });
 
   test('does not put the long-lived client token in URLs', () => {

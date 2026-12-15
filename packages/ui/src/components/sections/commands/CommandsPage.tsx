@@ -1,10 +1,12 @@
 import React from 'react';
+import { captureDraftGuard } from '@/lib/settings/draft-guard';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { toast } from '@/components/ui';
-import { useSettingsDirectory } from '@/hooks/useSettingsDirectory';
+import { useDraftFill } from '@/components/sections/skills/useDraftFill';
+import { hasSettingsCheckout, useSettingsDirectory } from '@/hooks/useSettingsDirectory';
 import { selectCommandsForDirectory, useCommandsStore, type CommandConfig, type CommandScope } from '@/stores/useCommandsStore';
 import { useShallow } from 'zustand/react/shallow';
 import { ModelSelector } from '../agents/ModelSelector';
@@ -31,10 +33,8 @@ import {
 import {
   SettingsSection,
   SettingsFieldRow,
-  SETTINGS_CUSTOM_TRIGGER_CLASS,
 } from '@/components/sections/shared/SettingsSection';
 
-/** Everything the page writes into the command's config file. */
 interface CommandFormState {
   draftName: string;
   draftScope: CommandScope;
@@ -45,6 +45,20 @@ interface CommandFormState {
   subagent: boolean;
   template: string;
 }
+
+const writtenForm = (config: CommandConfig): CommandFormState => {
+  const parsedModel = parseModelSelection(config.model);
+  return {
+    draftName: '',
+    draftScope: 'user',
+    description: config.description || '',
+    agent: config.agent || '',
+    model: parsedModel ? `${parsedModel.providerID}/${parsedModel.modelID}` : '',
+    variant: parsedModel?.variant || '',
+    subagent: config.subagent === true,
+    template: config.template || '',
+  };
+};
 
 export const CommandsPage: React.FC = () => {
   const { t } = useI18n();
@@ -66,8 +80,6 @@ export const CommandsPage: React.FC = () => {
     setSelectedCommand: s.setSelectedCommand,
   })));
 
-  // Settings browses whichever project its own selector points at; the app
-  // stays where it is.
   const settingsDirectory = useSettingsDirectory();
   const commands = useCommandsStore((state) => selectCommandsForDirectory(state, settingsDirectory));
   const selectedCommand = selectedCommandName ? getCommandByName(selectedCommandName, settingsDirectory) : null;
@@ -82,17 +94,19 @@ export const CommandsPage: React.FC = () => {
   const [subagent, setSubagent] = React.useState(false);
   const [template, setTemplate] = React.useState('');
   const [isCreating, setIsCreating] = React.useState(false);
-  // What the command file currently holds; a save writes only the difference.
   const savedRef = React.useRef<CommandFormState | null>(null);
 
   const formIdentity = JSON.stringify([settingsDirectory, selectedCommandName]);
   const formIdentityRef = React.useRef<string | null>(null);
   const writeEchoRef = React.useRef<{ identity: string; form: CommandFormState } | null>(null);
 
+  const draftNeedsFill = useDraftFill<NonNullable<typeof commandDraft>>();
+
   React.useEffect(() => {
     const sameCommand = formIdentityRef.current === formIdentity;
     formIdentityRef.current = formIdentity;
-    if (isNewCommand && commandDraft) {
+    const fillDraft = draftNeedsFill(formIdentity, isNewCommand ? commandDraft : null);
+    if (fillDraft && commandDraft) {
       const draftNameValue = commandDraft.name || '';
       const draftScopeValue = commandDraft.scope || 'user';
       const descriptionValue = commandDraft.description || '';
@@ -131,9 +145,6 @@ export const CommandsPage: React.FC = () => {
       const templateValue = selectedCommand.template || '';
       const pending = writeEchoRef.current;
       const echoes = [savedRef.current, pending?.identity === formIdentity ? pending.form : null];
-      // OpenCode re-reads the file right after our own write, so the store
-      // echoes back what we just saved. Only a genuinely different server
-      // value is allowed to replace what the user has in the form.
       if (
         sameCommand && echoes.some((saved) => saved &&
           saved.description === descriptionValue &&
@@ -163,7 +174,7 @@ export const CommandsPage: React.FC = () => {
         template: templateValue,
       };
     }
-  }, [selectedCommand, isNewCommand, selectedCommandName, commands, commandDraft, formIdentity]);
+  }, [selectedCommand, isNewCommand, selectedCommandName, commands, commandDraft, draftNeedsFill, formIdentity]);
 
   const buildConfig = React.useCallback((commandName: string): CommandConfig => {
     const trimmedAgent = agent.trim();
@@ -186,8 +197,6 @@ export const CommandsPage: React.FC = () => {
     };
   }, [agent, description, draftScope, isNewCommand, model, subagent, template, variant]);
 
-  // An existing command writes itself; a new one only exists once the user
-  // confirms it, so an abandoned draft never reaches disk.
   const save = React.useCallback(async (): Promise<AutosaveResult> => {
     const saved = savedRef.current;
     const commandName = selectedCommandName?.trim();
@@ -207,20 +216,7 @@ export const CommandsPage: React.FC = () => {
     }
 
     const config = buildConfig(commandName);
-    const parsedModel = parseModelSelection(config.model);
-    const pending = {
-      identity: formIdentity,
-      form: {
-        ...saved,
-        description: config.description || '',
-        agent: config.agent || '',
-        model: parsedModel ? `${parsedModel.providerID}/${parsedModel.modelID}` : '',
-        variant: parsedModel?.variant || '',
-        subagent: config.subagent === true,
-        template: config.template || '',
-      },
-    };
-    // The store publishes its reload before updateCommand resolves.
+    const pending = { identity: formIdentity, form: writtenForm(config) };
     writeEchoRef.current = pending;
     try {
       const success = await updateCommand(commandName, config, settingsDirectory);
@@ -255,15 +251,23 @@ export const CommandsPage: React.FC = () => {
     }
 
     setIsCreating(true);
+    const { runtimeActive, draftActive } = captureDraftGuard(commandDraft, () => useCommandsStore.getState().commandDraft);
     try {
-      const success = await createCommand(buildConfig(commandName), settingsDirectory);
+      const config = buildConfig(commandName);
+      const success = await createCommand(config, settingsDirectory);
+      if (!draftActive()) return;
       if (success) {
         setCommandDraft(null);
+        if (useCommandsStore.getState().selectedCommandName === selectedCommandName) {
+          savedRef.current = writtenForm(config);
+          setSelectedCommand(commandName);
+        }
         toast.success(t('settings.commands.page.toast.created'));
       } else {
         toast.error(t('settings.commands.page.toast.createFailed'));
       }
     } catch (error) {
+      if (!runtimeActive()) return;
       console.error('Error creating command:', error);
       toast.error(t('settings.commands.page.toast.saveUnexpectedError'));
     } finally {
@@ -281,7 +285,7 @@ export const CommandsPage: React.FC = () => {
       <div className="flex h-full items-center justify-center">
         <div className="text-center text-muted-foreground">
           <Icon name="terminal-box" className="mx-auto mb-3 h-12 w-12 opacity-50" />
-          <p className="typography-body">{t('settings.commands.page.empty.title')}</p>
+          <p className="typography-ui-label">{t('settings.commands.page.empty.title')}</p>
           <p className="typography-meta mt-1 opacity-75">{t('settings.commands.page.empty.description')}</p>
         </div>
       </div>
@@ -299,7 +303,6 @@ export const CommandsPage: React.FC = () => {
       )}
       <SettingsSection
         title={t('settings.commands.page.section.identity')}
-        divider={false}
         contentClassName="space-y-0"
       >
         {isNewCommand && (
@@ -318,7 +321,9 @@ export const CommandsPage: React.FC = () => {
             </div>
             <Select value={draftScope} onValueChange={(v) => setDraftScope(v as CommandScope)}>
               <SelectTrigger className="w-fit min-w-[100px]">
-                <SelectValue placeholder={t('settings.agents.page.field.scopePlaceholder')} />
+                <SelectValue>
+                  {draftScope === 'project' ? t('settings.common.scope.project') : t('settings.common.scope.global')}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent align="end">
                 <SelectItem value="user">
@@ -327,7 +332,7 @@ export const CommandsPage: React.FC = () => {
                     <span>{t('settings.common.scope.global')}</span>
                   </div>
                 </SelectItem>
-                <SelectItem value="project">
+                <SelectItem value="project" disabled={!hasSettingsCheckout(settingsDirectory)}>
                   <div className="flex items-center gap-2">
                     <Icon name="folder" className="h-3.5 w-3.5" />
                     <span>{t('settings.common.scope.project')}</span>
@@ -361,12 +366,12 @@ export const CommandsPage: React.FC = () => {
           label={t('settings.commands.page.field.overrideAgent')}
         >
           <AgentSelector
+            directory={settingsDirectory}
             agentName={agent}
             onChange={(agentName: string) => {
               setAgent(agentName);
               requestSave();
             }}
-            className={SETTINGS_CUSTOM_TRIGGER_CLASS}
           />
         </SettingsFieldRow>
 
@@ -375,6 +380,7 @@ export const CommandsPage: React.FC = () => {
           label={t('settings.agents.page.field.overrideModel')}
         >
           <ModelSelector
+            directory={settingsDirectory}
             providerId={parseModelIdentifier(model)?.providerId ?? ''}
             modelId={parseModelIdentifier(model)?.modelId ?? ''}
             onChange={(providerId: string, modelId: string) => {
@@ -385,7 +391,6 @@ export const CommandsPage: React.FC = () => {
               }
               requestSave();
             }}
-            className={SETTINGS_CUSTOM_TRIGGER_CLASS}
           />
         </SettingsFieldRow>
 

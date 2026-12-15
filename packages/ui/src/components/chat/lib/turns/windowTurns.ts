@@ -1,4 +1,5 @@
-import { createNoticeTurnSplitter, isSkippedTimelineMessage, isTurnOpeningNotice } from '../timelineRoles';
+import { createReportFolds } from '../runningStep';
+import { createNoticeTurnSplitter, isBackgroundReportEntry, isSkippedTimelineMessage, isTurnOpeningNotice } from '../timelineRoles';
 import type { ChatMessageEntry } from './types';
 
 const resolveMessageRole = (message: ChatMessageEntry): string => {
@@ -6,7 +7,6 @@ const resolveMessageRole = (message: ChatMessageEntry): string => {
     return typeof role === 'string' ? role : '';
 };
 
-/** A user prompt opens a turn, and so does a background report or a compaction (see `isTurnOpeningNotice`). */
 const opensTurn = (message: ChatMessageEntry): boolean =>
     resolveMessageRole(message) === 'user' || isTurnOpeningNotice(message.info);
 
@@ -69,7 +69,7 @@ export const updateTurnWindowModelIncremental = (
             return previousModel;
         }
 
-        if (changedIndex !== nextMessages.length - 1) {
+        if (changedIndex !== nextMessages.length - 1 || isBackgroundReportEntry(nextMessages[changedIndex].info)) {
             return null;
         }
 
@@ -89,7 +89,7 @@ export const updateTurnWindowModelIncremental = (
     }
 
     const nextMessage = nextMessages[nextMessages.length - 1];
-    if (!nextMessage) {
+    if (!nextMessage || isBackgroundReportEntry(nextMessage.info)) {
         return null;
     }
 
@@ -108,8 +108,6 @@ export const updateTurnWindowModelIncremental = (
         return nextModel;
     }
 
-    // A reply after a skipped notice may open a turn at that notice, earlier
-    // in the list; the full pass places it.
     const previousMessage = previousMessages[previousMessages.length - 1];
     if (role === 'assistant' && previousMessage && isSkippedTimelineMessage(previousMessage.info)) {
         return null;
@@ -158,6 +156,7 @@ export const buildTurnWindowModel = (messages: ChatMessageEntry[]): TurnWindowMo
 
     let currentTurnIndex = -1;
     const splitAtNotice = createNoticeTurnSplitter();
+    const foldReport = createReportFolds();
 
     const openTurn = (messageId: string, index: number) => {
         currentTurnIndex = turnIds.length;
@@ -172,13 +171,14 @@ export const buildTurnWindowModel = (messages: ChatMessageEntry[]): TurnWindowMo
     messages.forEach((message, index) => {
         const role = resolveMessageRole(message);
         const messageId = message.info.id;
-        // Same rule as `projectTurnRecords`, so turn ids match the rendered turns.
         const noticeIndex = splitAtNotice(message.info, index);
-        if (noticeIndex >= 0 && currentTurnIndex >= 0) {
+        if (noticeIndex >= 0) {
             openTurn(messages[noticeIndex].info.id, noticeIndex);
         }
 
-        if (opensTurn(message)) {
+        const foldedReport = foldReport(message.info) !== null;
+
+        if (opensTurn(message) && !foldedReport) {
             openTurn(messageId, index);
             return;
         }

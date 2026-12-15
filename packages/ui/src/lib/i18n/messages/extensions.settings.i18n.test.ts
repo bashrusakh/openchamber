@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 
 import { extensionsSettingsI18n } from './extensions.settings.i18n';
 
-const locales = ['en', 'de', 'fr', 'nl', 'es', 'ja', 'pt-BR', 'uk', 'ko', 'pl', 'zh-CN', 'zh-TW', 'tr'] as const;
+const locales = ['en', 'de', 'fr', 'nl', 'es', 'ja', 'pt-BR', 'uk', 'ko', 'pl', 'zh-CN', 'zh-TW', 'tr', 'it', 'gl'] as const;
 
 const requiredKeys = [
   'settings.extensions.builtIn.info',
@@ -12,7 +12,6 @@ const requiredKeys = [
   'settings.extensions.request.noResponse',
   'settings.extensions.request.invalidResponse',
   'settings.page.extensions.title',
-  'settings.page.extensions.description',
   'settings.extensions.section.installed',
   'settings.extensions.empty',
   'settings.extensions.unsupported',
@@ -54,6 +53,11 @@ const requiredKeys = [
   'settings.extensions.toast.removeFailed',
   'settings.extensions.toast.loadFailed',
   'settings.extensions.service.permissions',
+  'settings.extensions.capability.service.providesQuota',
+  'settings.extensions.capability.service.providesQuota.credentials',
+  'settings.extensions.capability.service.providesQuota.none',
+  'settings.extensions.service.providesQuota',
+  'settings.extensions.service.providesQuota.none',
   'settings.extensions.status.needsApproval',
   'settings.extensions.status.unreadable',
   'settings.extensions.toast.installedUnreadable',
@@ -83,10 +87,13 @@ const requiredKeys = [
   'settings.extensions.capability.filesystem.detail',
   'settings.extensions.capability.origins',
   'settings.extensions.capability.origins.detail',
+  'settings.extensions.capability.urlSchemes',
+  'settings.extensions.capability.urlSchemes.detail',
   'settings.extensions.capability.conversation',
   'settings.extensions.capability.conversation.detail',
   'settings.extensions.toast.approved',
   'settings.extensions.toast.approveFailed',
+  'settings.extensions.toast.approvalStale',
   'settings.extensions.service.warning',
   'settings.extensions.service.socket.path',
   'settings.extensions.service.socket.path.aria',
@@ -122,6 +129,8 @@ const requiredKeys = [
   'settings.extensions.toast.updateFailed',
   'settings.extensions.toast.notGit',
   'settings.extensions.toast.swapFailed',
+  'settings.extensions.browse.label',
+  'settings.extensions.browse.hint',
 ] as const;
 
 const allowEnglishLoanword = new Set([

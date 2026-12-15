@@ -1,24 +1,19 @@
-/**
- * Projection of the server's routing state: whether Auto can be offered, the
- * config the settings page edits, the last routing decision per session, and
- * the permissions the safety net is holding. The server is authoritative; this
- * store is refreshed from `/api/routing` and kept current by control-stream
- * events. Nothing here is persisted.
- */
 import { create } from 'zustand';
+import { captureRuntimeInstance } from '@/lib/runtime-switch';
 import {
   clearCustomEndpoint,
+  clearGeminiKey,
   clearRoutingToken,
   fetchRoutingState,
   ROUTING_UNAVAILABLE,
   saveClassifierSource,
   saveCustomEndpoint,
+  saveGeminiKey,
   saveRoutingConfig,
   saveRoutingToken,
   type ClassifierSource,
   type CustomEndpointInput,
   type RoutingConfig,
-  type RoutingHeldPermission,
   type RoutingJevSource,
   type RoutingState,
 } from '@/lib/routing/routingApi';
@@ -40,62 +35,69 @@ interface RoutingStoreState extends RoutingState {
   loaded: boolean;
   loadError: string | null;
   decisions: Record<string, RoutingDecision>;
-  held: Record<string, RoutingHeldPermission>;
   load: () => Promise<void>;
   resetForRuntime: () => void;
   applyState: (state: RoutingState) => void;
   applyAvailability: (state: { available: boolean; autoReady: boolean; jevAvailable: boolean; tokenPresent: boolean; jevSource: RoutingJevSource }) => void;
   recordDecision: (decision: RoutingDecision) => void;
-  holdPermission: (held: RoutingHeldPermission) => void;
-  releasePermission: (permissionId: string) => void;
   saveConfig: (config: RoutingConfig) => Promise<void>;
   setToken: (token: string) => Promise<void>;
   clearToken: () => Promise<void>;
+  setGeminiKey: (key: string) => Promise<void>;
+  clearGeminiKey: () => Promise<void>;
   setClassifierSource: (source: ClassifierSource) => Promise<void>;
   setCustomEndpoint: (endpoint: CustomEndpointInput) => Promise<void>;
   clearCustomEndpoint: () => Promise<void>;
 }
 
-/** Bumped on every load and every runtime switch; a response from an older generation is dropped. */
-let loadGeneration = 0;
-
-const heldRecord = (list: RoutingHeldPermission[] | undefined): Record<string, RoutingHeldPermission> =>
-  Object.fromEntries((list ?? []).map((entry) => [entry.permissionId, entry]));
-
-export const useRoutingStore = create<RoutingStoreState>()((set, get) => ({
+export function createRoutingStore(directory?: string) {
+  let loadGeneration = 0;
+  let runtimeGeneration = 0;
+  let writeQueue = Promise.resolve();
+  return create<RoutingStoreState>()((set, get) => {
+  const mutate = (request: () => Promise<RoutingState>) => {
+    const runtime = runtimeGeneration;
+    const runtimeActive = captureRuntimeInstance();
+    const write = writeQueue.then(async () => {
+      if (runtime !== runtimeGeneration || !runtimeActive()) throw new Error('The selected server changed.');
+      const state = await request();
+      if (runtime === runtimeGeneration && runtimeActive()) get().applyState(state);
+    });
+    writeQueue = write.catch(() => {});
+    return write;
+  };
+  return ({
   ...ROUTING_UNAVAILABLE,
   loaded: false,
   loadError: null,
   decisions: {},
-  held: {},
 
   load: async () => {
     const generation = ++loadGeneration;
     try {
-      const state = await fetchRoutingState();
+      const state = await fetchRoutingState(directory);
       if (generation !== loadGeneration) return;
-      set({ ...state, held: heldRecord(state.heldPermissions), loaded: true, loadError: null });
+      set({ ...state, loaded: true, loadError: null });
     } catch (error) {
       if (generation !== loadGeneration) return;
-      // A failed read keeps whatever was known from this same server; it is not "routing is off".
       set({ loaded: true, loadError: error instanceof Error ? error.message : String(error) });
     }
   },
 
   resetForRuntime: () => {
-    // Another server means another config, key and set of held requests; nothing
-    // from the previous one may be offered while the new one loads.
+    runtimeGeneration += 1;
+    writeQueue = Promise.resolve();
     loadGeneration += 1;
-    set({ ...ROUTING_UNAVAILABLE, loaded: false, loadError: null, decisions: {}, held: {} });
+    set({ ...ROUTING_UNAVAILABLE, loaded: false, loadError: null, decisions: {} });
   },
 
   applyState: (state) => {
-    set({ ...state, held: state.heldPermissions ? heldRecord(state.heldPermissions) : get().held, loaded: true, loadError: null });
+    loadGeneration += 1;
+    set({ ...state, loaded: true, loadError: null });
   },
 
   applyAvailability: ({ available, autoReady, jevAvailable, tokenPresent, jevSource }) => {
     set({ available, autoReady, jevAvailable, tokenPresent, jevSource });
-    // The config behind the change lives on the server; re-read rather than guess.
     if (available) void get().load();
   },
 
@@ -103,58 +105,39 @@ export const useRoutingStore = create<RoutingStoreState>()((set, get) => ({
     set((state) => ({ decisions: { ...state.decisions, [decision.sessionId]: decision } }));
   },
 
-  holdPermission: (held) => {
-    set((state) => ({ held: { ...state.held, [held.permissionId]: held } }));
-  },
-
-  releasePermission: (permissionId) => {
-    set((state) => {
-      if (!(permissionId in state.held)) return state;
-      const next = { ...state.held };
-      delete next[permissionId];
-      return { held: next };
-    });
-  },
-
   saveConfig: async (config) => {
-    const generation = loadGeneration;
-    const state = await saveRoutingConfig(config);
-    if (generation === loadGeneration) get().applyState(state);
+    if (directory) throw new Error('Routing configuration belongs to the connected server');
+    await mutate(() => saveRoutingConfig(config));
   },
 
-  setToken: async (token) => {
-    const generation = loadGeneration;
-    const state = await saveRoutingToken(token);
-    if (generation === loadGeneration) get().applyState(state);
-  },
+  setToken: (token) => mutate(() => saveRoutingToken(token, directory)),
+  clearToken: () => mutate(() => clearRoutingToken(directory)),
+  setGeminiKey: (key) => mutate(() => saveGeminiKey(key, directory)),
+  clearGeminiKey: () => mutate(() => clearGeminiKey(directory)),
+  setClassifierSource: (source) => mutate(() => saveClassifierSource(source, directory)),
+  setCustomEndpoint: (endpoint) => mutate(() => saveCustomEndpoint(endpoint, directory)),
+  clearCustomEndpoint: () => mutate(() => clearCustomEndpoint(directory)),
+  });
+  });
+}
 
-  clearToken: async () => {
-    const generation = loadGeneration;
-    const state = await clearRoutingToken();
-    if (generation === loadGeneration) get().applyState(state);
-  },
+export const useRoutingStore = createRoutingStore();
 
-  setClassifierSource: async (source) => {
-    const generation = loadGeneration;
-    const state = await saveClassifierSource(source);
-    if (generation === loadGeneration) get().applyState(state);
-  },
+const machineStores = new Map<string, typeof useRoutingStore>();
+let currentRuntime = captureRuntimeInstance();
 
-  setCustomEndpoint: async (endpoint) => {
-    const generation = loadGeneration;
-    const state = await saveCustomEndpoint(endpoint);
-    if (generation === loadGeneration) get().applyState(state);
-  },
+export function routingStoreForMachine(nodeId: string) {
+  if (!currentRuntime()) {
+    machineStores.clear();
+    currentRuntime = captureRuntimeInstance();
+  }
+  const existing = machineStores.get(nodeId);
+  if (existing) return existing;
+  const store = createRoutingStore(`/nodes/${nodeId}@settings`);
+  machineStores.set(nodeId, store);
+  return store;
+}
 
-  clearCustomEndpoint: async () => {
-    const generation = loadGeneration;
-    const state = await clearCustomEndpoint();
-    if (generation === loadGeneration) get().applyState(state);
-  },
-}));
-
-/** Whether the composer may offer the Auto row right now. */
 export const selectAutoReady = (state: RoutingStoreState): boolean => state.available && state.autoReady;
 
-/** Whether the safety net can be offered: this runtime has a server and a classification provider answers. */
 export const selectSafetyNetAvailable = (state: RoutingStoreState): boolean => state.available && state.jevAvailable;

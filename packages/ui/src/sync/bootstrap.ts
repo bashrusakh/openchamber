@@ -1,5 +1,6 @@
+import { directoryKeyOn, locationOf } from "@/lib/locations/location"
 import type { Project } from "@/lib/opencode/model"
-import { opencodeClient } from "@/lib/opencode/client"
+import { isOpencodeNotFound, opencodeClient } from "@/lib/opencode/client"
 import { retry } from "./retry"
 import type { GlobalState, State } from "./types"
 import { runtimeFetch } from "../lib/runtime-fetch"
@@ -9,10 +10,16 @@ import { runBackgroundNetworkTask } from "../lib/background-network"
 import { refreshBackgroundShells } from "./background-shells"
 import {
   readDirectoryStatusSnapshot,
+  selectHeldSessionStatuses,
   readDirectoryFormSnapshot,
   readDirectoryPermissionSnapshot,
   type DirectoryRecoverySource,
 } from "./directory-recovery-snapshots"
+import { detachedChildren, heldDetachedRequests } from "./detached-child"
+import { noteQuestionFormSnapshot } from "./recoverable-questions"
+import { readDirectoryWindowChildren } from "./session-lineage-loader"
+import { hasKnownCost } from "@/components/chat/work-status/subagentCost"
+import { streamGapRevision } from "./stream-gap"
 
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
 
@@ -22,14 +29,9 @@ function projectID(directory: string, projects: Project[]) {
   )?.id
 }
 
-// ---------------------------------------------------------------------------
-// Bootstrap global state
-// ---------------------------------------------------------------------------
 
 export async function bootstrapGlobal(set: (patch: Partial<GlobalState>) => void) {
   const results = await Promise.allSettled([
-    // Sync chat classification needs the chats root before session lists load;
-    // it resolves alongside the other bootstrap calls, not ahead of them.
     warmChatsRootDirectory(),
     retry(async () => {
       const [location, home] = await Promise.all([opencodeClient.getLocation(), opencodeClient.getFilesystemHome()])
@@ -53,8 +55,6 @@ export async function bootstrapGlobal(set: (patch: Partial<GlobalState>) => void
     console.error("[bootstrap] global bootstrap failed", errors[0])
   }
 
-  // If ALL requests failed, OpenCode is likely down — fetch the OpenChamber
-  // health endpoint (outside the readiness gate) to get the actual error reason.
   if (errors.length === results.length) {
     let message = errors[0] instanceof Error ? errors[0].message : String(errors[0])
     try {
@@ -76,9 +76,6 @@ export async function bootstrapGlobal(set: (patch: Partial<GlobalState>) => void
   }
 }
 
-// ---------------------------------------------------------------------------
-// Bootstrap per-directory state
-// ---------------------------------------------------------------------------
 
 type DirectoryBootstrapInput = {
   directory: string
@@ -107,18 +104,16 @@ export function bootstrapDirectory(input: DirectoryBootstrapInput) {
       return "failed"
     }
   })()
-  // Initialization has its own completion and network capacity. A slow config
-  // or directory cannot hold the session-list scheduler's slot.
-  const environment = initializeDirectory(input)
+  const environment = initializeDirectory(input, sessions)
   return { sessions, environment }
 }
 
-async function initializeDirectory(input: DirectoryBootstrapInput): Promise<BootstrapResult> {
+async function initializeDirectory(input: DirectoryBootstrapInput, sessions: Promise<BootstrapResult>): Promise<BootstrapResult> {
   const { directory, store, set, global: g } = input
-  const read = <T>(request: () => Promise<T>) => retry(() => runBackgroundNetworkTask(() => {
+  const read = <T>(request: () => Promise<T>, priority?: "active-session") => retry(() => runBackgroundNetworkTask(() => {
     if (input.isStale?.()) throw new Error("Directory initialization superseded")
     return request()
-  }))
+  }, priority))
   const commit = (patch: Partial<State>): boolean => {
     if (input.isStale?.()) return false
     set(patch)
@@ -126,59 +121,85 @@ async function initializeDirectory(input: DirectoryBootstrapInput): Promise<Boot
   }
   const state = store.getState()
 
-  // Seed from global state while we fetch directory-specific data
   const seededProject = projectID(directory, g.projects)
   if (seededProject) commit({ project: seededProject })
-  if (Object.keys(state.config ?? {}).length === 0 && Object.keys(g.config ?? {}).length > 0) {
+  const paired = locationOf(directory).kind === "node"
+  if (!paired && Object.keys(state.config ?? {}).length === 0 && Object.keys(g.config ?? {}).length > 0) {
     if (commit({ config: g.config })) emitSyncConfigChanged(directory, g.config)
   }
   commit({ status: "partial" })
   if (input.isStale?.()) return "stale"
 
-  // Queue live recovery first. Each read commits independently and a failing
-  // config read cannot suppress pending form or permission recovery.
   const critical = Promise.allSettled([
-    read(async () => {
-      const session_status = await readDirectoryStatusSnapshot(store, async () => {
-        const statuses = await opencodeClient.getActiveSessionStatuses(directory)
-        if (statuses === null) throw new Error("session.active failed")
-        return statuses
-      })
-      commit({ session_status, sessionStatusReady: true })
+    sessions.then(async (listed) => {
+      if (listed !== "complete") return
+      await read(async () => {
+        let childCoverage = true
+        const session_status = await readDirectoryStatusSnapshot(store, async () => {
+          const gap = streamGapRevision()
+          const statuses = await opencodeClient.getActiveSessionStatuses(directory)
+          if (statuses === null) throw new Error("session.active failed")
+          if (input.isStale?.()) throw new Error("Directory initialization superseded")
+          const baselineRevision = store.getState().sessionRevision ?? 0
+          const windowChildren = await readDirectoryWindowChildren(directory, Object.keys(statuses))
+          if (input.isStale?.()) throw new Error("Directory initialization superseded")
+          if (gap !== streamGapRevision()) throw new Error("Session stream changed during status read (503)")
+          if (windowChildren === null) {
+            childCoverage = false
+            return store.getState().session_status
+          }
+          const children = [...windowChildren, ...detachedChildren(directory, Object.keys(statuses))]
+          if (children.length > 0) {
+            const current = store.getState()
+            const sessions = new Map(current.session.map((session) => [session.id, session]))
+            let merged = false
+            for (const child of children) {
+              const listed = sessions.get(child.id)
+              if (listed && (hasKnownCost(listed) || !hasKnownCost(child))) continue
+              if ((current.sessionDeletedRevision?.[child.id] ?? 0) > baselineRevision) continue
+              sessions.set(child.id, child)
+              merged = true
+            }
+            if (merged) {
+              const session = [...sessions.values()].sort((a, b) => cmp(a.id, b.id))
+              commit({ session, limit: Math.max(session.length, current.limit) })
+            }
+          }
+          return selectHeldSessionStatuses(statuses, store.getState().session)
+        })
+        if (childCoverage) commit({ session_status, sessionStatusReady: true })
+      }, "active-session")
     }),
     read(async () => {
-      const form = await readDirectoryFormSnapshot(store, () => (
-        opencodeClient.listPendingForms({ directories: [directory] })
-      ))
-      commit({ form })
+      const form = await readDirectoryFormSnapshot(store, async () => [
+        ...await opencodeClient.listPendingForms({ directories: [directory] }),
+        ...heldDetachedRequests(directory, store.getState().form),
+      ])
+      if (commit({ form })) noteQuestionFormSnapshot(directory, Object.values(form).flat())
     }),
     read(async () => {
-      const permission = await readDirectoryPermissionSnapshot(store, () => (
-        opencodeClient.listPendingPermissions({ directories: [directory] })
-      ))
+      const permission = await readDirectoryPermissionSnapshot(store, async () => [
+        ...await opencodeClient.listPendingPermissions({ directories: [directory] }),
+        ...heldDetachedRequests(directory, store.getState().permission),
+      ])
       commit({ permission })
     }),
     read(() => opencodeClient.getConfig(directory).then((config) => {
       if (commit({ config })) emitSyncConfigChanged(directory, config)
+    }, (error: unknown) => {
+      if (!paired || !isOpencodeNotFound(error)) throw error
     })),
     read(() =>
       opencodeClient.getLocation(directory).then((location) => {
         commit({
           project: location.project.id,
-          path: { directory: location.directory, worktree: location.project.directory, home: g.path.home },
+          path: { directory: directoryKeyOn(locationOf(directory), location.directory), worktree: directoryKeyOn(locationOf(directory), location.project.directory), home: g.path.home },
         })
       }),
     ),
   ])
-  // MCP status and the command list are deliberately not read here. Reading
-  // MCP state initializes the directory's whole stdio server fleet as an
-  // OpenCode side effect, and listing commands enumerates MCP prompts, which
-  // touches that same state. Both surfaces fetch on demand through their own
-  // stores (useMcpStore, useCommandsStore) instead.
   const enrichment = Promise.allSettled([
     read(() => opencodeClient.getVcs(directory).then((vcs) => commit({ vcs }))),
-    // Commands the agent left running in the background, including ones whose
-    // start or exit this client missed.
     read(() => refreshBackgroundShells(directory, (target) => opencodeClient.listRunningShells(target))),
   ])
   const [results, enrichmentResults] = await Promise.all([critical, enrichment])
@@ -190,6 +211,6 @@ async function initializeDirectory(input: DirectoryBootstrapInput): Promise<Boot
     console.error(`[bootstrap] environment initialization failed for ${directory}`, errors[0].reason)
     return "failed"
   }
-  commit({ status: "complete" })
+  commit({ status: "complete", requestCoverage: new Set(store.getState().session.map((session) => session.id)) })
   return "complete"
 }

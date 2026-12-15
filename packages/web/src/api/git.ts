@@ -16,6 +16,7 @@ export const createWebGitAPI = (): GitAPI => ({
   getGitStatus: gitApiHttp.getGitStatus,
   prefetchProjectStatuses: gitApiHttp.prefetchProjectStatuses,
   getGitDiff: gitApiHttp.getGitDiff,
+  getGitDiffs: gitApiHttp.getGitDiffs,
   getGitFileDiff: gitApiHttp.getGitFileDiff,
   getGitRangeDiff: gitApiHttp.getGitRangeDiff,
   getGitRangeFiles: gitApiHttp.getGitRangeFiles,
@@ -67,7 +68,9 @@ export const createWebGitAPI = (): GitAPI => ({
   getGitLog(directory: string, options?: GitLogOptions) {
     return gitApiHttp.getGitLog(directory, options);
   },
+  addChangeIdToHead: gitApiHttp.addChangeIdToHead,
   getCommitFiles: gitApiHttp.getCommitFiles,
+  getCommitFileDiff: gitApiHttp.getCommitFileDiff,
   getGitCommitDiff: gitApiHttp.getGitCommitDiff,
   getCurrentGitIdentity: gitApiHttp.getCurrentGitIdentity,
   hasLocalIdentity: gitApiHttp.hasLocalIdentity,
@@ -76,6 +79,7 @@ export const createWebGitAPI = (): GitAPI => ({
   createGitIdentity: gitApiHttp.createGitIdentity,
   updateGitIdentity: gitApiHttp.updateGitIdentity,
   deleteGitIdentity: gitApiHttp.deleteGitIdentity,
+  getGlobalGitIdentity: gitApiHttp.getGlobalGitIdentity,
   getRemotes: gitApiHttp.getRemotes,
   rebase: gitApiHttp.rebase,
   abortRebase: gitApiHttp.abortRebase,
@@ -87,8 +91,6 @@ export const createWebGitAPI = (): GitAPI => ({
   cherryPick: gitApiHttp.cherryPick,
   revertCommit: gitApiHttp.revertCommit,
   resetToCommit: gitApiHttp.resetToCommit,
-  stash: gitApiHttp.stash,
-  stashPop: gitApiHttp.stashPop,
   getConflictDetails: gitApiHttp.getConflictDetails,
   worktree: {
     list: gitApiHttp.listGitWorktrees,
@@ -97,6 +99,13 @@ export const createWebGitAPI = (): GitAPI => ({
     preview: gitApiHttp.previewGitWorktree,
     create: gitApiHttp.createGitWorktree,
     remove: gitApiHttp.deleteGitWorktree,
+    teardown: gitApiHttp.teardownGitWorktree,
+    setTitle: gitApiHttp.setGitWorktreeTitle,
+    setPinned: gitApiHttp.setGitWorktreePinned,
     snapshot: gitApiHttp.snapshotGitWorktree,
+    archive: gitApiHttp.archiveGitWorktree,
+    listArchives: gitApiHttp.listGitWorktreeArchives,
+    restoreArchive: gitApiHttp.restoreGitWorktreeArchive,
+    deleteArchive: gitApiHttp.deleteGitWorktreeArchive,
   },
 });

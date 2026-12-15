@@ -21,8 +21,10 @@ import { Icon } from "@/components/icon/Icon";
 import { useI18n } from '@/lib/i18n';
 
 import type { SkillsCatalogItem } from '@/lib/api/types';
-import { useSkillsCatalogStore } from '@/stores/useSkillsCatalogStore';
+import { useCatalogStore as useSkillsCatalogStore } from './settingsCatalogStore';
+import { hasSettingsCheckout, SettingsDirectoryContext } from '@/hooks/useSettingsDirectory';
 import { useProjectsStore } from '@/stores/useProjectsStore';
+import { useProjectsInSidebarOrder } from '@/components/session/sidebar/list/useProjectsInSidebarOrder';
 import { InstallConflictsDialog, type ConflictDecision, type SkillConflict } from './InstallConflictsDialog';
 import {
   SKILL_LOCATION_OPTIONS,
@@ -39,12 +41,13 @@ interface InstallSkillDialogProps {
 
 export const InstallSkillDialog: React.FC<InstallSkillDialogProps> = ({ open, onOpenChange, items }) => {
   const { t } = useI18n();
+  const selectedDirectory = React.useContext(SettingsDirectoryContext);
   const installSkills = useSkillsCatalogStore((s) => s.installSkills);
   const loadSource = useSkillsCatalogStore((s) => s.loadSource);
   const isInstalling = useSkillsCatalogStore((s) => s.isInstalling);
   const [scope, setScope] = React.useState<'user' | 'project'>('user');
   const [targetSource, setTargetSource] = React.useState<'opencode' | 'agents'>('opencode');
-  const projects = useProjectsStore((s) => s.projects);
+  const projects = useProjectsInSidebarOrder(useProjectsStore((s) => s.projects), open);
   const activeProjectId = useProjectsStore((s) => s.activeProjectId);
   const [targetProjectId, setTargetProjectId] = React.useState<string | null>(null);
   const [conflictsOpen, setConflictsOpen] = React.useState(false);
@@ -106,18 +109,20 @@ export const InstallSkillDialog: React.FC<InstallSkillDialogProps> = ({ open, on
     }
     return projects[0]?.id ?? null;
   }, [activeProjectId, projects, targetProjectId]);
+  const selectedTargetProject = projects.find((p) => p.id === resolvedTargetProjectId);
 
   const directoryOverride = React.useMemo(() => {
     if (scope !== 'project') {
       return null;
     }
+    if (selectedDirectory !== undefined) return hasSettingsCheckout(selectedDirectory) ? selectedDirectory : null;
     const id = resolvedTargetProjectId;
     if (!id) {
       return null;
     }
     const project = projects.find((p) => p.id === id);
     return project?.path ?? null;
-  }, [projects, resolvedTargetProjectId, scope]);
+  }, [projects, resolvedTargetProjectId, scope, selectedDirectory]);
 
   const doInstall = async (request: {
     source: string;
@@ -234,7 +239,7 @@ export const InstallSkillDialog: React.FC<InstallSkillDialogProps> = ({ open, on
               </Select>
             </div>
 
-            {scope === 'project' && (
+            {scope === 'project' && selectedDirectory === undefined && (
               <div className="flex flex-wrap items-center gap-2">
                 <span className="typography-ui-label text-foreground">{t('settings.skills.catalog.installSkill.field.project')}</span>
                 {projects.length === 0 ? (
@@ -246,7 +251,9 @@ export const InstallSkillDialog: React.FC<InstallSkillDialogProps> = ({ open, on
                     disabled={projects.length === 1}
                   >
                     <SelectTrigger className="w-fit">
-                      <SelectValue placeholder={t('settings.skills.catalog.installSkill.field.chooseProjectPlaceholder')} />
+                      <SelectValue placeholder={t('settings.skills.catalog.installSkill.field.chooseProjectPlaceholder')}>
+                        {selectedTargetProject ? (selectedTargetProject.label || selectedTargetProject.path) : undefined}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent align="start" portalToBody>
                       {projects.map((p) => (

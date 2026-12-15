@@ -1,26 +1,52 @@
 import { getLanguageFromExtension } from '@/lib/toolHelpers';
 import { FILE_TYPE_ICON_IDS } from '@/lib/fileTypeIconIds';
+import { readBundledTextAsset } from '@/lib/runtime-fetch';
+import fileTypeSpriteUrl from '../assets/icons/file-types/sprite.svg?url';
 
 type ThemeVariant = 'light' | 'dark';
 
 const FILE_TYPE_SPRITE_ROOT_ID = 'oc-file-type-icon-sprite-root';
 
-// The sprite holds every file-type icon (about 1 MB of SVG markup), so it
-// loads the first time an icon is asked for instead of with the app. Icons
-// reference symbols by in-document id (`#name`), which keeps them working in
-// every runtime, including VS Code webviews where an external sprite URL would
-// be cross-origin. A `<use>` rendered before the sprite arrives shows its icon
-// as soon as the symbol with that id enters the document.
-let spriteRequested = false;
-
-// The sprite arrives asynchronously, so the document can be gone by then
-// (a torn-down test environment), not only absent from the start.
 const hasDocument = (): boolean => typeof document !== 'undefined';
 
-const mountFileTypeSprite = (spriteContent: string): void => {
-  if (!hasDocument() || document.getElementById(FILE_TYPE_SPRITE_ROOT_ID)) {
-    return;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+let readSprite = (): Promise<string> => readBundledTextAsset(new URL(fileTypeSpriteUrl, import.meta.url).href);
+
+export const setFileTypeSpriteReader = (read: () => Promise<string>): void => {
+  readSprite = read;
+};
+
+let symbolMarkup: Map<string, string> | null = null;
+let spriteRequested = false;
+const pendingSymbols = new Set<string>();
+const mountedSymbols = new Set<string>();
+
+type SpriteMount = { sprite: SVGSVGElement; paintDefs: SVGDefsElement };
+
+let spriteMount: SpriteMount | null = null;
+
+const indexSprite = (spriteContent: string): Map<string, string> => {
+  const index = new Map<string, string>();
+  for (const match of spriteContent.matchAll(/<symbol id="([^"]+)"[\s\S]*?<\/symbol>/g)) {
+    index.set(match[1], match[0]);
   }
+  return index;
+};
+
+const adoptSpriteRoot = (root: HTMLElement): SpriteMount | null => {
+  const sprite = root.querySelector('svg');
+  const paintDefs = root.lastElementChild?.querySelector('defs');
+  if (!sprite || !paintDefs || sprite.parentElement !== root) return null;
+  for (const symbol of sprite.querySelectorAll('symbol')) mountedSymbols.add(symbol.id);
+  return { sprite, paintDefs };
+};
+
+const mountSpriteRoot = (): SpriteMount => {
+  const existing = document.getElementById(FILE_TYPE_SPRITE_ROOT_ID);
+  const adopted = existing ? adoptSpriteRoot(existing) : null;
+  if (adopted) return adopted;
+  existing?.remove();
   const root = document.createElement('div');
   root.id = FILE_TYPE_SPRITE_ROOT_ID;
   root.setAttribute('aria-hidden', 'true');
@@ -28,42 +54,79 @@ const mountFileTypeSprite = (spriteContent: string): void => {
   root.style.width = '0';
   root.style.height = '0';
   root.style.overflow = 'hidden';
-  root.innerHTML = spriteContent;
+  const sprite = document.createElementNS(SVG_NS, 'svg');
+  sprite.style.display = 'none';
+  const holder = document.createElementNS(SVG_NS, 'svg');
+  holder.setAttribute('width', '0');
+  holder.setAttribute('height', '0');
+  const paintDefs = document.createElementNS(SVG_NS, 'defs');
+  holder.appendChild(paintDefs);
+  root.append(sprite, holder);
   document.body.appendChild(root);
+  return { sprite, paintDefs };
 };
 
-const ensureFileTypeSprite = (): void => {
+const mountSymbol = (id: string, index: Map<string, string>): void => {
+  spriteMount ??= mountSpriteRoot();
+  if (mountedSymbols.has(id)) return;
+  const markup = index.get(id);
+  if (!markup) return;
+  mountedSymbols.add(id);
+  for (const reference of markup.matchAll(/href="#([^"]+)"/g)) {
+    if (index.has(reference[1])) mountSymbol(reference[1], index);
+  }
+  const template = document.createElementNS(SVG_NS, 'svg');
+  template.innerHTML = markup;
+  for (const server of template.querySelectorAll('linearGradient, radialGradient, clipPath, mask, pattern, filter')) {
+    spriteMount.paintDefs.appendChild(server);
+  }
+  spriteMount.sprite.append(...Array.from(template.childNodes));
+};
+
+const loadSprite = (): void => {
   if (spriteRequested || !hasDocument()) {
     return;
   }
   spriteRequested = true;
-  void import('../assets/icons/file-types/sprite.svg?raw').then(
-    (module) => mountFileTypeSprite(module.default),
+  void readSprite().then((spriteContent) => {
+    const index = indexSprite(spriteContent);
+    if (index.size === 0) throw new Error('the icon sprite holds no symbols');
+    return index;
+  }).then(
+    (index) => {
+      symbolMarkup = index;
+      if (!hasDocument()) return;
+      for (const id of pendingSymbols) mountSymbol(id, index);
+      pendingSymbols.clear();
+    },
     (error) => {
-      // Let the next icon request try again.
       spriteRequested = false;
       console.warn('[file-type-icons] failed to load the icon sprite', error);
     },
   );
 };
 
+export const ensureFileTypeSymbol = (id: string): void => {
+  if (!hasDocument() || !FILE_TYPE_ICON_IDS.has(id)) return;
+  if (symbolMarkup) {
+    mountSymbol(id, symbolMarkup);
+    return;
+  }
+  pendingSymbols.add(id);
+  loadSprite();
+};
+
 let preloadScheduled = false;
 
-/**
- * Loads the sprite in the background once the app is interactive, so the first
- * icon a person sees is already there. An icon requested before this fires
- * loads the sprite itself. Runs once per document.
- */
 export const preloadFileTypeSprite = (): void => {
   if (preloadScheduled || typeof window === 'undefined') {
     return;
   }
   preloadScheduled = true;
-  // Safari and iOS have no requestIdleCallback.
   if (typeof window.requestIdleCallback === 'function') {
-    window.requestIdleCallback(ensureFileTypeSprite, { timeout: 3_000 });
+    window.requestIdleCallback(loadSprite, { timeout: 3_000 });
   } else {
-    window.setTimeout(ensureFileTypeSprite, 1_000);
+    window.setTimeout(loadSprite, 1_000);
   }
 };
 
@@ -269,9 +332,9 @@ export const getFileTypeIconHref = (
   filePath: string,
   options?: { extension?: string; themeVariant?: ThemeVariant }
 ): string => {
-  ensureFileTypeSprite();
   const resolvedBaseIconName = resolveIconName(filePath, options?.extension);
   const baseIconName = FILE_TYPE_ICON_IDS.has(resolvedBaseIconName) ? resolvedBaseIconName : fallbackIconName;
   const iconName = selectVariantIconName(baseIconName, options?.themeVariant || 'dark');
+  ensureFileTypeSymbol(iconName);
   return `#${iconName}`;
 };

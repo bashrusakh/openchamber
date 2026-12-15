@@ -13,6 +13,14 @@ export type SessionGroupFolderScope = {
   directory: string | null;
 };
 
+export type RowPlace = 'space' | 'machine';
+
+export type SidebarMachineWork = {
+  nodeId: string;
+  name: string;
+  directory: string;
+};
+
 export type SessionGroup = {
   id: string;
   label: string;
@@ -21,26 +29,12 @@ export type SessionGroup = {
   isMain: boolean;
   isArchivedBucket?: boolean;
   worktree: WorktreeMetadata | null;
-  /** The isolated space this group shows, with the state of its last answer. */
   space?: SpaceMark;
+  machine?: SidebarMachineWork;
   directory: string | null;
   folderScopeKey?: string | null;
-  /**
-   * Flat display groups merge sessions from the project root and every
-   * worktree; their folders come from all of these scopes. When present, the
-   * group section gathers folders across every listed scope (in order)
-   * instead of reading the single folderScopeKey.
-   */
   folderScopes?: SessionGroupFolderScope[];
   draftTarget?: 'chat' | 'project';
   emptyMessage?: string;
   sessions: SessionNode[];
-};
-
-export type GroupSearchData = {
-  filteredNodes: SessionNode[];
-  matchedSessionCount: number;
-  folderNameMatchCount: number;
-  groupMatches: boolean;
-  hasMatch: boolean;
 };

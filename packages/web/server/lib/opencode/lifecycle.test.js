@@ -2,12 +2,15 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import express from 'express';
+import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { injectedEnvKeys } from '../injected-env.js';
 
 const spawnMock = vi.fn();
 const spawnSyncMock = vi.fn();
+const execFileMock = vi.fn();
 const recordStartupPerformanceMock = vi.fn();
 
 vi.mock('node:child_process', () => ({
@@ -15,15 +18,18 @@ vi.mock('node:child_process', () => ({
   spawnSync: spawnSyncMock,
   // `managed-process-registry.js` (imported transitively via lifecycle.js)
   // calls `promisify(execFile)` at module load, so the mock must expose a
-  // function here. Lifecycle tests don't exercise the reaper path, so a plain
-  // stub is enough; the registry's best-effort writes are no-ops on errors.
-  execFile: vi.fn(),
+  // function here. Lifecycle tests don't exercise the reaper path; the
+  // registry's best-effort writes are no-ops on errors.
+  execFile: execFileMock,
 }));
-vi.mock('./startup-performance.js', () => ({
+vi.mock('../diagnostics/startup-performance.js', () => ({
   recordStartupPerformance: recordStartupPerformanceMock,
 }));
 
 const { createOpenCodeLifecycleRuntime } = await import('./lifecycle.js');
+const { UnsupportedSharedServiceError } = await import('./shared-service.js');
+const { registerSettingsUtilityRoutes } = await import('../server-frame/core-routes.js');
+const { createServerDiagnosticJournal } = await import('../diagnostics/server-journal.js');
 
 const originalOpencodeBinary = process.env.OPENCODE_BINARY;
 const originalPath = process.env.PATH;
@@ -32,6 +38,7 @@ const originalFetch = globalThis.fetch;
 afterEach(() => {
   spawnMock.mockReset();
   spawnSyncMock.mockReset();
+  execFileMock.mockReset();
   recordStartupPerformanceMock.mockReset();
   globalThis.fetch = originalFetch;
   if (typeof originalOpencodeBinary === 'string') {
@@ -121,7 +128,7 @@ const createRuntime = (overrides = {}, stateOverrides = {}, envOverrides = {}) =
     buildAugmentedPath: vi.fn(() => '/home/user/.bun/bin:/usr/local/bin:/usr/bin'),
     buildManagedOpenCodePath: vi.fn(() => '/home/user/.bun/bin:/usr/local/bin:/usr/bin'),
     // Never let a test touch the real `~/.local/share/opencode/opencode.db`.
-    topUpV1SessionMigration: vi.fn(() => ({ status: 'skipped', missing: 0, revisited: 0, reason: 'no-database' })),
+    topUpV1SessionMigration: vi.fn(async () => ({ status: 'skipped', missing: 0, imported: 0, reason: 'no-database' })),
     getManagedOpenCodeShellEnvSnapshot: vi.fn(() => ({
       PATH: '/home/user/.bun/bin:/usr/local/bin:/usr/bin',
       SHELL_ONLY: 'yes',
@@ -162,15 +169,66 @@ describe('OpenCode lifecycle', () => {
       // Credential reads take variable keys from the environment the current process got.
       expect(runtime.getManagedOpenCodeProcessEnv()).toBe(spawnMock.mock.calls[1][2].env);
       expect(runtime.getManagedOpenCodeProcessEnv()).toMatchObject({ SHELL_ONLY: 'yes' });
+      expect(runtime.getManagedOpenCodeLaunch()).toEqual({
+        binary: binaries[1], args: [], cwd: spawnMock.mock.calls[1][2].cwd, env: spawnMock.mock.calls[1][2].env,
+      });
     } finally {
       await runtime.testState.openCodeProcess.close();
     }
   });
 
+  it('journals managed launch, readiness, exit and restart as fixed actions only', async () => {
+    const journal = createServerDiagnosticJournal();
+    spawnMock.mockImplementation(() => {
+      const child = createMockChild();
+      queueMicrotask(() => {
+        child.stderr.emit('data', 'plugin failed: token=secret-123 /private/file\n');
+        child.stdout.emit('data', 'opencode server listening on http://127.0.0.1:45678\n');
+      });
+      return child;
+    });
+    globalThis.fetch = vi.fn(async () => ({ ok: false }));
+    const runtime = createRuntime({ diagnosticJournal: journal });
+    const firstServer = await runtime.startOpenCode();
+    runtime.testState.openCodeProcess = firstServer;
+    try {
+      await runtime.restartOpenCode();
+      expect(journal.snapshot().events.map(({ action, detail }) => [action, detail])).toEqual([
+        ['managed launch', 'attempt=1'],
+        ['managed ready', 'attempt=1'],
+        ['managed restart started', undefined],
+        ['managed process exited', undefined],
+        ['managed launch', 'attempt=1'],
+        ['managed ready', 'attempt=1'],
+        ['managed restart ready', undefined],
+      ]);
+      expect(spawnMock.mock.calls[0][2].env).not.toHaveProperty('OPENCODE_PRINT_LOGS');
+      expect(JSON.stringify(journal.snapshot())).not.toMatch(/secret|private/);
+    } finally {
+      await runtime.testState.openCodeProcess.close();
+    }
+  });
+
+  it('keeps OpenCode stopped when skip-start has no external target', async () => {
+    const runtime = createRuntime({}, {}, {
+      ENV_CONFIGURED_OPENCODE_PORT: null,
+      ENV_EFFECTIVE_PORT: null,
+      ENV_SKIP_OPENCODE_START: true,
+    });
+
+    await runtime.bootstrapOpenCodeAtStartup();
+
+    expect(runtime.testState.isOpenCodeReady).toBe(false);
+    expect(runtime.testState.lastOpenCodeError).toContain('Skip-start mode requires');
+    expect(runtime.scheduleBootstrapRetry(vi.fn(), vi.fn())).toBe(false);
+    await expect(runtime.restartOpenCode()).rejects.toThrow('Skip-start mode requires');
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
   it('records an authoritative ready terminal event for external startup', async () => {
     globalThis.fetch = vi.fn(async () => ({
       ok: true,
-      json: async () => ({ version: '2.0.20', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
+      json: async () => ({ version: '2.2.5', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
     }));
     const runtime = createRuntime({
       env: {
@@ -202,7 +260,7 @@ describe('OpenCode lifecycle', () => {
   it('recovers an external OPENCODE_HOST connection using its configured endpoint', async () => {
     const fetchMock = vi.fn(async () => ({
       ok: true,
-      json: async () => ({ version: '2.0.20', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
+      json: async () => ({ version: '2.2.5', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
     }));
     globalThis.fetch = fetchMock;
     const runtime = createRuntime({}, {
@@ -250,6 +308,125 @@ describe('OpenCode lifecycle', () => {
     expect(runtime.testState.openCodeBaseUrl).toBe('http://seamus:4095');
   });
 
+  it('re-probes an external server that missed the startup readiness window', async () => {
+    vi.useFakeTimers();
+    let healthy = false;
+    globalThis.fetch = vi.fn(async () => {
+      if (!healthy) throw new Error('fetch failed');
+      return { ok: true, json: async () => ({ version: '2.2.5', pid: 1, urls: [], paths: { tmp: '/tmp' } }) };
+    });
+    const runtime = createRuntime({ reapManagedOrphanedProcesses: vi.fn(async () => ({ reaped: 0 })) }, {}, {
+      ENV_CONFIGURED_OPENCODE_PORT: null,
+      ENV_CONFIGURED_OPENCODE_HOST: { origin: 'http://seamus:4095', port: 4095 },
+      ENV_EFFECTIVE_PORT: 4095,
+      ENV_SKIP_OPENCODE_START: true,
+    });
+
+    try {
+      const bootstrap = runtime.bootstrapOpenCodeAtStartup();
+      await vi.advanceTimersByTimeAsync(25_000);
+      await bootstrap;
+      expect(runtime.testState.isOpenCodeReady).toBe(false);
+
+      healthy = true;
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(runtime.testState.isOpenCodeReady).toBe(true);
+      expect(runtime.testState.lastOpenCodeError).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  const externalLateStartRuntime = (overrides = {}) => createRuntime(
+    { reapManagedOrphanedProcesses: vi.fn(async () => ({ reaped: 0 })), ...overrides },
+    {},
+    {
+      ENV_CONFIGURED_OPENCODE_PORT: null,
+      ENV_CONFIGURED_OPENCODE_HOST: { origin: 'http://seamus:4095', port: 4095 },
+      ENV_EFFECTIVE_PORT: 4095,
+      ENV_SKIP_OPENCODE_START: true,
+    },
+  );
+  const supportedInfo = { version: '2.2.5', pid: 1, urls: [], paths: { tmp: '/tmp' } };
+
+  it('bounds an external re-probe whose body stalls, then recovers on a later one', async () => {
+    vi.useFakeTimers();
+    let mode = 'down';
+    const probesAfterStartup = [];
+    globalThis.fetch = vi.fn(async () => {
+      if (mode === 'down') throw new Error('fetch failed');
+      probesAfterStartup.push(mode);
+      if (mode === 'gone') throw new Error('fetch failed');
+      if (mode === 'stall') {
+        // Headers now, the body only long after the probe's timeout.
+        return { ok: true, json: () => new Promise((resolve) => setTimeout(() => resolve(supportedInfo), 7_000)) };
+      }
+      return { ok: true, json: async () => supportedInfo };
+    });
+    const runtime = externalLateStartRuntime();
+
+    try {
+      const bootstrap = runtime.bootstrapOpenCodeAtStartup();
+      await vi.advanceTimersByTimeAsync(25_000);
+      await bootstrap;
+      expect(runtime.testState.isOpenCodeReady).toBe(false);
+
+      mode = 'stall';
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(probesAfterStartup).toEqual(['stall']);
+      mode = 'gone';
+      // The stalled probe has given up by now; its late body must not count.
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(probesAfterStartup).toEqual(['stall', 'gone']);
+      expect(runtime.testState.isOpenCodeReady).toBe(false);
+
+      mode = 'healthy';
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(probesAfterStartup).toEqual(['stall', 'gone', 'healthy']);
+      expect(runtime.testState.isOpenCodeReady).toBe(true);
+      expect(runtime.testState.lastOpenCodeError).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('drops an external re-probe answer that arrives after shutdown began', async () => {
+    vi.useFakeTimers();
+    let mode = 'down';
+    let respond = null;
+    globalThis.fetch = vi.fn(async () => {
+      if (mode === 'down') throw new Error('fetch failed');
+      return new Promise((resolve) => {
+        respond = () => resolve({ ok: true, json: async () => supportedInfo });
+      });
+    });
+    const syncToHmrState = vi.fn();
+    const runtime = externalLateStartRuntime({ syncToHmrState });
+
+    try {
+      const bootstrap = runtime.bootstrapOpenCodeAtStartup();
+      await vi.advanceTimersByTimeAsync(25_000);
+      await bootstrap;
+      expect(runtime.testState.isOpenCodeReady).toBe(false);
+
+      mode = 'deferred';
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(respond).toBeTypeOf('function');
+      const hmrSyncsBefore = syncToHmrState.mock.calls.length;
+
+      runtime.testState.isShuttingDown = true;
+      respond();
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(runtime.testState.isOpenCodeReady).toBe(false);
+      expect(syncToHmrState.mock.calls.length).toBe(hmrSyncsBefore);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('attaches to an OPENCODE_HOST running OpenCode v1 instead of starting a managed server', async () => {
     const requested = [];
     globalThis.fetch = vi.fn(async (url) => {
@@ -285,7 +462,7 @@ describe('OpenCode lifecycle', () => {
     await fs.mkdir(otherProject);
     const fetchMock = vi.fn(async () => ({
       ok: true,
-      json: async () => ({ version: '2.0.20', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
+      json: async () => ({ version: '2.2.5', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
     }));
     globalThis.fetch = fetchMock;
     const runtime = createRuntime({
@@ -301,11 +478,9 @@ describe('OpenCode lifecycle', () => {
     });
 
     await runtime.bootstrapOpenCodeAtStartup();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    const warmups = fetchMock.mock.calls
-      .filter(([url]) => String(url).endsWith('/api/location'))
-      .map(([url, init]) => [String(url), init.headers['x-opencode-directory']]);
+    const warmupCalls = () => fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/api/location'));
+    await expect.poll(() => warmupCalls().length).toBe(1);
+    const warmups = warmupCalls().map(([url, init]) => [String(url), init.headers['x-opencode-directory']]);
     // Each warmed directory boots its whole MCP fleet on OpenCode 2 (#4018).
     // v2 reads the directory from the header, and only location routes start
     // one: `/api/session` is a global list.
@@ -313,7 +488,7 @@ describe('OpenCode lifecycle', () => {
       ['http://127.0.0.1:45678/api/location', encodeURIComponent(lastUsed)],
     ]);
     // Server-side reads without a directory of their own go to the warmed one.
-    expect(runtime.getDefaultOpenCodeDirectory()).toBe(lastUsed);
+    expect(await runtime.getDefaultOpenCodeDirectory()).toBe(lastUsed);
     await fs.rm(root, { recursive: true, force: true });
   });
 
@@ -323,7 +498,7 @@ describe('OpenCode lifecycle', () => {
     await fs.mkdir(stale);
     globalThis.fetch = vi.fn(async () => ({
       ok: true,
-      json: async () => ({ version: '2.0.20', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
+      json: async () => ({ version: '2.2.5', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
     }));
     const runtime = createRuntime({
       env: {
@@ -338,20 +513,20 @@ describe('OpenCode lifecycle', () => {
     });
 
     await runtime.bootstrapOpenCodeAtStartup();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 100));
     // While the directory is usable, it scopes default reads.
-    expect(runtime.getDefaultOpenCodeDirectory()).toBe(stale);
+    expect(await runtime.getDefaultOpenCodeDirectory()).toBe(stale);
 
     // The project directory is removed while the server keeps running. The
     // cached default must not keep being handed to OpenCode: a stale path
     // makes every directory-scoped read answer 500 (the bug behind the quota
     // endpoints' "UnexpectedStatus: 500").
     await fs.rm(stale, { recursive: true, force: true });
-    expect(runtime.getDefaultOpenCodeDirectory()).toBeNull();
+    expect(await runtime.getDefaultOpenCodeDirectory()).toBeNull();
 
     // A path that now points at a regular file is not a directory either.
     await fs.writeFile(stale, 'x');
-    expect(runtime.getDefaultOpenCodeDirectory()).toBeNull();
+    expect(await runtime.getDefaultOpenCodeDirectory()).toBeNull();
     await fs.rm(root, { recursive: true, force: true });
   });
 
@@ -364,7 +539,7 @@ describe('OpenCode lifecycle', () => {
     let warmup = [];
     globalThis.fetch = vi.fn(async () => ({
       ok: true,
-      json: async () => ({ version: '2.0.20', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
+      json: async () => ({ version: '2.2.5', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
     }));
     const runtime = createRuntime({
       env: {
@@ -383,14 +558,49 @@ describe('OpenCode lifecycle', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     // No project: a read without a directory would start OpenCode over the
     // whole home, its working directory.
-    expect(runtime.getDefaultOpenCodeDirectory()).toBe(chats);
+    expect(await runtime.getDefaultOpenCodeDirectory()).toBe(chats);
     expect(globalThis.fetch.mock.calls.filter(([url]) => String(url).endsWith('/api/location'))).toEqual([]);
 
     // A project opened later takes over once the warmup source names it.
     warmup = [project];
     await runtime.bootstrapOpenCodeAtStartup();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(runtime.getDefaultOpenCodeDirectory()).toBe(project);
+    await expect.poll(() => runtime.getDefaultOpenCodeDirectory()).toBe(project);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  // The UI stops a chat's location once the user leaves it. A read that went
+  // to the chat used last at startup would start it again, every quota poll.
+  it('scopes reads without a directory to the directory the user works in now', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-current-'));
+    const leftChat = path.join(root, 'left-chat');
+    const current = path.join(root, 'current');
+    await fs.mkdir(leftChat);
+    await fs.mkdir(current);
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ version: '2.2.5', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
+    }));
+    const runtime = createRuntime({
+      env: {
+        ENV_CONFIGURED_OPENCODE_PORT: 45678,
+        ENV_CONFIGURED_OPENCODE_HOST: null,
+        ENV_EFFECTIVE_PORT: 45678,
+        ENV_CONFIGURED_OPENCODE_HOSTNAME: '127.0.0.1',
+        ENV_SKIP_OPENCODE_START: true,
+      },
+      reapManagedOrphanedProcesses: vi.fn(async () => ({ reaped: 0 })),
+      getWarmupDirectories: vi.fn(async () => [leftChat]),
+    });
+
+    await runtime.bootstrapOpenCodeAtStartup();
+    await expect.poll(() => runtime.getDefaultOpenCodeDirectory()).toBe(leftChat);
+
+    await runtime.noteCurrentDirectory(current);
+    expect(await runtime.getDefaultOpenCodeDirectory()).toBe(current);
+
+    // A directory that is not there is never sent.
+    await runtime.noteCurrentDirectory(path.join(root, 'missing'));
+    expect(await runtime.getDefaultOpenCodeDirectory()).toBe(current);
     await fs.rm(root, { recursive: true, force: true });
   });
 
@@ -402,7 +612,7 @@ describe('OpenCode lifecycle', () => {
     await fs.mkdir(surviving);
     globalThis.fetch = vi.fn(async () => ({
       ok: true,
-      json: async () => ({ version: '2.0.20', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
+      json: async () => ({ version: '2.2.5', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
     }));
     // The warm pass offered both; only the first was cached as the default.
     const runtime = createRuntime({
@@ -418,13 +628,13 @@ describe('OpenCode lifecycle', () => {
     });
 
     await runtime.bootstrapOpenCodeAtStartup();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(runtime.getDefaultOpenCodeDirectory()).toBe(stale);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await runtime.getDefaultOpenCodeDirectory()).toBe(stale);
 
     // Removing the first still leaves a valid directory: default reads keep
     // their location scope rather than dropping it entirely.
     await fs.rm(stale, { recursive: true, force: true });
-    expect(runtime.getDefaultOpenCodeDirectory()).toBe(surviving);
+    expect(await runtime.getDefaultOpenCodeDirectory()).toBe(surviving);
     await fs.rm(root, { recursive: true, force: true });
   });
 
@@ -437,7 +647,7 @@ describe('OpenCode lifecycle', () => {
     let current = stale;
     globalThis.fetch = vi.fn(async () => ({
       ok: true,
-      json: async () => ({ version: '2.0.20', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
+      json: async () => ({ version: '2.2.5', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
     }));
     const runtime = createRuntime({
       env: {
@@ -454,17 +664,17 @@ describe('OpenCode lifecycle', () => {
     });
 
     await runtime.bootstrapOpenCodeAtStartup();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(runtime.getDefaultOpenCodeDirectory()).toBe(stale);
+    // Polling the getter before the warm pass ends would start the refresh cooldown.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await runtime.getDefaultOpenCodeDirectory()).toBe(stale);
 
     // The user navigated to another project while the old one vanished.
     await fs.rm(stale, { recursive: true, force: true });
     current = navigated;
     // First read drops the stale default and kicks the refresh; the next read
     // sees the re-resolved, currently-valid directory and scopes to it.
-    expect(runtime.getDefaultOpenCodeDirectory()).toBeNull();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(runtime.getDefaultOpenCodeDirectory()).toBe(navigated);
+    expect(await runtime.getDefaultOpenCodeDirectory()).toBeNull();
+    await expect.poll(() => runtime.getDefaultOpenCodeDirectory()).toBe(navigated);
     await fs.rm(root, { recursive: true, force: true });
   });
 
@@ -476,7 +686,7 @@ describe('OpenCode lifecycle', () => {
     await fs.mkdir(locked);
     globalThis.fetch = vi.fn(async () => ({
       ok: true,
-      json: async () => ({ version: '2.0.20', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
+      json: async () => ({ version: '2.2.5', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
     }));
     const runtime = createRuntime({
       env: {
@@ -491,14 +701,13 @@ describe('OpenCode lifecycle', () => {
     });
 
     await runtime.bootstrapOpenCodeAtStartup();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(runtime.getDefaultOpenCodeDirectory()).toBe(locked);
+    await expect.poll(() => runtime.getDefaultOpenCodeDirectory()).toBe(locked);
 
     // OpenCode answers 500 FileSystem.realPath for a directory it cannot read
     // or traverse, same as for a missing one, so it must not be sent.
     await fs.chmod(locked, 0o000);
     try {
-      expect(runtime.getDefaultOpenCodeDirectory()).toBeNull();
+      expect(await runtime.getDefaultOpenCodeDirectory()).toBeNull();
     } finally {
       await fs.chmod(locked, 0o755);
       await fs.rm(root, { recursive: true, force: true });
@@ -513,7 +722,7 @@ describe('OpenCode lifecycle', () => {
     globalThis.fetch = vi.fn(async (url, init) => {
       requested.push([String(url), init?.headers?.['x-opencode-directory'] ?? null]);
       if (String(url).endsWith('/api/info')) {
-        return { ok: true, json: async () => ({ version: '2.0.20', pid: 1, urls: [], paths: { tmp: '/tmp' } }) };
+        return { ok: true, json: async () => ({ version: '2.2.5', pid: 1, urls: [], paths: { tmp: '/tmp' } }) };
       }
       return { ok: true, json: async () => ({ data: [{ id: 'build' }] }) };
     });
@@ -563,6 +772,277 @@ describe('OpenCode lifecycle', () => {
       phase === 'opencode.bootstrap.ready' || phase === 'opencode.bootstrap.error'
     ));
     expect(terminalEvents).toHaveLength(1);
+  });
+
+  describe('bootstrap retry', () => {
+    const failingBootstrapRuntime = (error, stateOverrides) => createRuntime({
+      syncFromHmrState: vi.fn(() => {
+        throw error;
+      }),
+      reapManagedOrphanedProcesses: vi.fn(async () => ({ reaped: 0 })),
+    }, stateOverrides);
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('keeps retrying a failed managed start at growing intervals', async () => {
+      vi.useFakeTimers();
+      const runtime = failingBootstrapRuntime(new Error('listener unavailable'));
+      const bootstrap = vi.fn(async () => {
+        await runtime.bootstrapOpenCodeAtStartup();
+        runtime.scheduleBootstrapRetry(bootstrap);
+      });
+
+      await runtime.bootstrapOpenCodeAtStartup();
+      expect(runtime.scheduleBootstrapRetry(bootstrap)).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(bootstrap).toHaveBeenCalledTimes(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(bootstrap).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(bootstrap).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(30_000 + 60_000 + 60_000);
+      expect(bootstrap).toHaveBeenCalledTimes(5);
+    });
+
+    it('makes a restart asked for during a retry wait for it and then really restart', async () => {
+      vi.useFakeTimers();
+      const runtime = failingBootstrapRuntime(new Error('listener unavailable'));
+      const retryRun = Promise.withResolvers();
+      await runtime.bootstrapOpenCodeAtStartup();
+      runtime.scheduleBootstrapRetry(() => retryRun.promise, vi.fn());
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      const child = createMockChild();
+      spawnMock.mockImplementationOnce(() => {
+        queueMicrotask(() => child.stdout.emit('data', 'opencode server listening on http://127.0.0.1:45678\n'));
+        return child;
+      });
+      const restart = runtime.restartOpenCode();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spawnMock).not.toHaveBeenCalled();
+
+      retryRun.resolve();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await restart;
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      await runtime.testState.openCodeProcess.close();
+    });
+
+    it('waits for a restart in flight before retrying', async () => {
+      vi.useFakeTimers();
+      const runtime = failingBootstrapRuntime(new Error('listener unavailable'));
+      const bootstrap = vi.fn(async () => {});
+      await runtime.bootstrapOpenCodeAtStartup();
+      runtime.scheduleBootstrapRetry(bootstrap, vi.fn());
+
+      const restart = Promise.withResolvers();
+      runtime.testState.currentRestartPromise = restart.promise;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(bootstrap).not.toHaveBeenCalled();
+
+      runtime.testState.currentRestartPromise = null;
+      restart.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bootstrap).toHaveBeenCalledTimes(1);
+    });
+
+    it('starts nothing when a restart has started OpenCode before the retry fires', async () => {
+      vi.useFakeTimers();
+      const runtime = failingBootstrapRuntime(new Error('listener unavailable'));
+      const bootstrap = vi.fn(async () => {});
+      const onAlreadyRunning = vi.fn();
+      await runtime.bootstrapOpenCodeAtStartup();
+      runtime.scheduleBootstrapRetry(bootstrap, onAlreadyRunning);
+
+      runtime.testState.openCodeProcess = { close: vi.fn() };
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(bootstrap).not.toHaveBeenCalled();
+      expect(onAlreadyRunning).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the last error readable while a retry runs', async () => {
+      const startFailure = new Error('spawn opencode ENOENT');
+      const applyOpencodeBinaryFromSettings = vi.fn(async () => {
+        expect(runtime.testState.lastOpenCodeError).toBe('earlier failure');
+        throw startFailure;
+      });
+      const runtime = createRuntime({
+        applyOpencodeBinaryFromSettings,
+        reapManagedOrphanedProcesses: vi.fn(async () => ({ reaped: 0 })),
+      }, { lastOpenCodeError: 'earlier failure' }, { ENV_CONFIGURED_OPENCODE_PORT: null, ENV_EFFECTIVE_PORT: null });
+
+      await runtime.bootstrapOpenCodeAtStartup();
+
+      expect(applyOpencodeBinaryFromSettings).toHaveBeenCalled();
+      expect(runtime.testState.lastOpenCodeError).toBe(startFailure.message);
+    });
+
+    it('schedules nothing after a successful start', async () => {
+      const runtime = createRuntime({
+        reapManagedOrphanedProcesses: vi.fn(async () => ({ reaped: 0 })),
+      }, { openCodeProcess: { close: vi.fn() }, openCodePort: 45678 });
+      await runtime.bootstrapOpenCodeAtStartup();
+      expect(runtime.scheduleBootstrapRetry(vi.fn())).toBe(false);
+    });
+
+    describe('after a failed restart', () => {
+      const exitedProcess = () => ({ pid: null, exitCode: 1, signalCode: null, close: vi.fn(async () => {}) });
+      const failingSpawn = () => {
+        const child = createMockChild();
+        queueMicrotask(() => {
+          child.exitCode = 1;
+          child.emit('exit', 1, null);
+        });
+        return child;
+      };
+      const servingSpawn = () => {
+        const child = createMockChild();
+        queueMicrotask(() => child.stdout.emit('data', 'opencode server listening on http://127.0.0.1:45678\n'));
+        return child;
+      };
+      const crashedRuntime = (stateOverrides = {}) => {
+        globalThis.fetch = vi.fn(async () => ({ ok: false, json: async () => null }));
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        return createRuntime({}, { openCodeProcess: exitedProcess(), ...stateOverrides }, { ENV_EFFECTIVE_PORT: null });
+      };
+
+      it('keeps starting OpenCode at growing intervals until it comes up, then stops', async () => {
+        vi.useFakeTimers();
+        const outcomes = [false, false, false, false, false, false, true];
+        spawnMock.mockImplementation(() => (outcomes.shift() ? servingSpawn() : failingSpawn()));
+        const runtime = crashedRuntime();
+
+        // Each failed restart makes its two quick attempts 750 ms apart; the wait counts from its end.
+        const at = async (ms, spawns) => {
+          await vi.advanceTimersByTimeAsync(ms - Date.now());
+          expect(spawnMock).toHaveBeenCalledTimes(spawns);
+        };
+        vi.setSystemTime(0);
+        void runtime.triggerHealthCheck();
+        await at(2_000, 2);
+        expect(runtime.testState.openCodeProcess).toBeNull();
+        await at(5_500, 2);
+        await at(7_000, 4);
+        await at(21_000, 4);
+        await at(23_000, 6);
+        await at(52_000, 6);
+        await at(53_000, 7);
+        expect(runtime.testState.openCodeProcess).not.toBeNull();
+
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(spawnMock).toHaveBeenCalledTimes(7);
+        await runtime.testState.openCodeProcess.close();
+      });
+
+      it('starts the wait over at 5 seconds after OpenCode has come up once', async () => {
+        vi.useFakeTimers();
+        spawnMock.mockImplementation(failingSpawn);
+        const runtime = crashedRuntime();
+        void runtime.triggerHealthCheck();
+        await vi.advanceTimersByTimeAsync(23_000);
+        expect(spawnMock).toHaveBeenCalledTimes(6);
+
+        spawnMock.mockImplementation(servingSpawn);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(spawnMock).toHaveBeenCalledTimes(7);
+
+        spawnMock.mockImplementation(failingSpawn);
+        runtime.testState.openCodeProcess = exitedProcess();
+        runtime.testState.openCodePort = null;
+        void runtime.triggerHealthCheck();
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(spawnMock).toHaveBeenCalledTimes(9);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(spawnMock).toHaveBeenCalledTimes(11);
+      });
+
+      it('lets Restart OpenCode start it during the wait without a second start when the wait ends', async () => {
+        vi.useFakeTimers();
+        spawnMock.mockImplementation(failingSpawn);
+        const runtime = crashedRuntime();
+        void runtime.triggerHealthCheck();
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(spawnMock).toHaveBeenCalledTimes(2);
+
+        spawnMock.mockImplementation(servingSpawn);
+        const manual = runtime.restartOpenCode('user-restart');
+        await vi.advanceTimersByTimeAsync(1_000);
+        await manual;
+        expect(spawnMock).toHaveBeenCalledTimes(3);
+
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(spawnMock).toHaveBeenCalledTimes(3);
+        await runtime.testState.openCodeProcess.close();
+      });
+
+      it('stops trying once the server shuts down', async () => {
+        vi.useFakeTimers();
+        spawnMock.mockImplementation(failingSpawn);
+        const runtime = crashedRuntime();
+        void runtime.triggerHealthCheck();
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(spawnMock).toHaveBeenCalledTimes(2);
+
+        runtime.testState.isShuttingDown = true;
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(spawnMock).toHaveBeenCalledTimes(2);
+      });
+
+      it('adds no second retry chain when the first start is already being retried', async () => {
+        vi.useFakeTimers();
+        spawnMock.mockImplementation(failingSpawn);
+        const runtime = crashedRuntime({ openCodeProcess: null });
+        const bootstrap = vi.fn(async () => {
+          await runtime.bootstrapOpenCodeAtStartup();
+          runtime.scheduleBootstrapRetry(bootstrap, vi.fn());
+        });
+        const startup = bootstrap();
+        await vi.advanceTimersByTimeAsync(2_000);
+        await startup;
+        expect(spawnMock).toHaveBeenCalledTimes(2);
+
+        const manual = expect(runtime.restartOpenCode('user-restart')).rejects.toThrow();
+        await vi.advanceTimersByTimeAsync(2_000);
+        await manual;
+        expect(spawnMock).toHaveBeenCalledTimes(4);
+
+        // Once the waits reach a minute, one chain starts OpenCode once a minute, two attempts each.
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        const before = spawnMock.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(spawnMock.mock.calls.length - before).toBe(10);
+      });
+
+      it('leaves an external OpenCode that stopped answering alone', async () => {
+        vi.useFakeTimers();
+        const runtime = crashedRuntime({ openCodeProcess: null, isExternalOpenCode: true, openCodePort: 4096 });
+        const restart = expect(runtime.restartOpenCode()).rejects.toThrow('is not responding');
+        await vi.advanceTimersByTimeAsync(5_000);
+        await restart;
+        const probes = globalThis.fetch.mock.calls.length;
+
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(globalThis.fetch).toHaveBeenCalledTimes(probes);
+        expect(spawnMock).not.toHaveBeenCalled();
+      });
+    });
+
+    it('does not retry a binary the user has to change, an external server or a shutdown', async () => {
+      const rejected = Object.assign(new Error('binary not found'), { code: 'OPENCODE_BINARY_INVALID' });
+      const cases = [
+        failingBootstrapRuntime(rejected),
+        failingBootstrapRuntime(new Error('down'), { isExternalOpenCode: true }),
+        failingBootstrapRuntime(new Error('down'), { isShuttingDown: true }),
+      ];
+      for (const runtime of cases) {
+        await runtime.bootstrapOpenCodeAtStartup();
+        expect(runtime.scheduleBootstrapRetry(vi.fn())).toBe(false);
+      }
+    });
   });
 
   it('does not count rapid transport-triggered checks as independent health failures', async () => {
@@ -889,6 +1369,49 @@ describe('OpenCode lifecycle', () => {
     expect(onOpenCodeRestarted).not.toHaveBeenCalled();
   });
 
+  it('runs a whileStopped task between stopping and starting managed OpenCode', async () => {
+    const order = [];
+    const close = vi.fn(async () => { order.push('close'); });
+    globalThis.fetch = vi.fn(async () => ({ ok: false, json: async () => null }));
+    spawnMock.mockImplementationOnce(() => {
+      order.push('spawn');
+      const child = createMockChild();
+      queueMicrotask(() => child.stdout.emit('data', 'opencode server listening on http://127.0.0.1:45678\n'));
+      return child;
+    });
+    const runtime = createRuntime({}, {
+      openCodePort: 45678,
+      openCodeProcess: { pid: null, exitCode: null, signalCode: null, close },
+    });
+
+    await runtime.restartOpenCode('opencode-upgrade', { whileStopped: async () => { order.push('task'); } });
+
+    expect(order).toEqual(['close', 'task', 'spawn']);
+    await runtime.testState.openCodeProcess.close();
+  });
+
+  it('starts managed OpenCode again when the whileStopped task fails, then reports the failure', async () => {
+    globalThis.fetch = vi.fn(async () => ({ ok: false, json: async () => null }));
+    spawnMock.mockImplementationOnce(() => {
+      const child = createMockChild();
+      queueMicrotask(() => child.stdout.emit('data', 'opencode server listening on http://127.0.0.1:45678\n'));
+      return child;
+    });
+    const runtime = createRuntime({}, {
+      openCodePort: 45678,
+      openCodeProcess: { pid: null, exitCode: null, signalCode: null, close: vi.fn(async () => {}) },
+    });
+
+    await expect(runtime.restartOpenCode('opencode-upgrade', {
+      whileStopped: async () => { throw new Error('upgrade failed'); },
+    })).rejects.toThrow('upgrade failed');
+
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(runtime.testState.isOpenCodeReady).toBe(true);
+    expect(runtime.testState.lastOpenCodeError).toBeNull();
+    await runtime.testState.openCodeProcess.close();
+  });
+
   it('launches managed OpenCode with the managed PATH', async () => {
     delete process.env.OPENCODE_BINARY;
     const child = createMockChild();
@@ -909,11 +1432,40 @@ describe('OpenCode lifecycle', () => {
     expect(options.env.SHELL_ONLY).toBe('yes');
     expect(options.env.OPENCODE_PASSWORD).toBe('password');
     expect(options.env.OPENCODE_SERVER_PASSWORD).toBe('password');
+    expect(options.env.OPENCODE_CLIENT).toBe('openchamber');
     expect(server.exitCode).toBeNull();
     expect(server.signalCode).toBeNull();
 
     await server.close();
     expect(server.signalCode).toBe('SIGTERM');
+  });
+
+  it('launches the bundled server through its launch spec on every platform', async () => {
+    delete process.env.OPENCODE_BINARY;
+    const child = createMockChild();
+    spawnMock.mockImplementationOnce(() => {
+      queueMicrotask(() => {
+        child.stdout.emit('data', 'server listening on http://127.0.0.1:45678\n');
+      });
+      return child;
+    });
+    const entry = '/Applications/OpenChamber.app/Contents/Resources/opencode-server/serve.mjs';
+    const runtime = createRuntime({
+      ensureOpencodeCliEnv: vi.fn(() => entry),
+      resolveManagedOpenCodeLaunchSpec: vi.fn((binary) => (binary === entry
+        ? { binary: '/Applications/OpenChamber.app/Contents/MacOS/OpenChamber', args: [entry], env: { ELECTRON_RUN_AS_NODE: '1' }, wrapperType: 'bundled-server' }
+        : { binary, args: [], wrapperType: null })),
+    });
+
+    const server = await runtime.startOpenCode();
+    const [binary, args, options] = spawnMock.mock.calls[0];
+
+    expect(binary).toBe('/Applications/OpenChamber.app/Contents/MacOS/OpenChamber');
+    expect(args).toEqual([entry, 'serve', ...(process.platform === 'win32' ? ['--stdio'] : []), '--hostname', '127.0.0.1', '--port', '45678']);
+    expect(options.env.ELECTRON_RUN_AS_NODE).toBe('1');
+    expect(options.env.OPENCODE_SERVER_PASSWORD).toBe('password');
+
+    await server.close();
   });
 
   it('launches managed OpenCode on the configured bind hostname', async () => {
@@ -1223,7 +1775,7 @@ describe('OpenCode lifecycle', () => {
     const calls = [];
     const topUpV1SessionMigration = vi.fn(() => {
       calls.push('top-up');
-      return { status: 'scheduled', missing: 3, revisited: 0 };
+      return { status: 'imported', missing: 3, imported: 3 };
     });
     spawnMock.mockImplementation(() => {
       calls.push('spawn');
@@ -1233,10 +1785,13 @@ describe('OpenCode lifecycle', () => {
     });
     globalThis.fetch = vi.fn(async () => ({ ok: false }));
 
-    const runtime = createRuntime({ topUpV1SessionMigration });
+    const getUserEnvironment = vi.fn(() => ({ XDG_DATA_HOME: '/custom/data' }));
+    const runtime = createRuntime({ topUpV1SessionMigration, getUserEnvironment });
     await runtime.startOpenCode();
 
     expect(topUpV1SessionMigration).toHaveBeenCalledTimes(1);
+    expect(topUpV1SessionMigration.mock.calls[0][0].env.XDG_DATA_HOME).toBe('/custom/data');
+    expect(spawnMock.mock.calls[0][2].env.XDG_DATA_HOME).toBe('/custom/data');
     expect(calls).toEqual(['top-up', 'spawn']);
   });
 
@@ -1253,59 +1808,56 @@ describe('killProcessOnPort on Windows', () => {
     Object.defineProperty(process, 'platform', { value: platform, configurable: true });
   };
 
-  it('force-kills the process listening on the target port via taskkill', () => {
+  const answerNetstat = (stdout) => execFileMock.mockImplementation((command, _args, _options, done) => {
+    done(null, command.endsWith('NETSTAT.EXE') ? stdout : '');
+  });
+  const killedPids = () => execFileMock.mock.calls
+    .filter(([command]) => command.endsWith('taskkill.exe'))
+    .map(([, args]) => args);
+
+  it('stops only the processes listening on the port, on any Windows language', async () => {
     setPlatform('win32');
-    const orphanPid = 54321;
-    spawnSyncMock.mockImplementation((cmd) => {
-      if (cmd === 'powershell') {
-        return { stdout: `${orphanPid}\r\n` };
-      }
-      return { stdout: '' };
-    });
+    answerNetstat([
+      '  Proto  Lokale Adresse         Remoteadresse          Status           PID',
+      '  TCP    127.0.0.1:45678        0.0.0.0:0              ABHÖREN         54321',
+      '  TCP    [::1]:45678            [::]:0                 ABHÖREN         54322',
+      '  TCP    0.0.0.0:45678          0.0.0.0:0              ABHÖREN         54321',
+      '  TCP    0.0.0.0:456780         0.0.0.0:0              ABHÖREN         1',
+      '  TCP    0.0.0.0:5678           0.0.0.0:0              ABHÖREN         2',
+      '  TCP    127.0.0.1:45678        127.0.0.1:60001        HERGESTELLT     3',
+      '  TCP    127.0.0.1:60001        127.0.0.1:45678        HERGESTELLT     4',
+      '  TCP    127.0.0.1:45678        127.0.0.1:60002        WARTEND         0',
+      '  UDP    0.0.0.0:45678          *:*                                    5',
+      `  TCP    0.0.0.0:45678          0.0.0.0:0              ABHÖREN         ${process.pid}`,
+    ].join('\r\n'));
 
-    const runtime = createRuntime();
-    runtime.killProcessOnPort(45678);
+    await createRuntime().killProcessOnPort(45678);
 
-    expect(spawnSyncMock).toHaveBeenCalledWith(
-      'powershell',
-      expect.arrayContaining([expect.stringContaining('-LocalPort 45678')]),
-      expect.objectContaining({ windowsHide: true })
-    );
-    expect(spawnSyncMock).toHaveBeenCalledWith(
-      'taskkill',
-      ['/PID', String(orphanPid), '/F'],
-      expect.objectContaining({ windowsHide: true })
-    );
+    expect(killedPids()).toEqual([['/PID', '54321', '/F'], ['/PID', '54322', '/F']]);
   });
 
-  it('never force-kills its own process id', () => {
+  it('stops a listener once when a quit joins a restart', async () => {
     setPlatform('win32');
-    spawnSyncMock.mockImplementation((cmd) => {
-      if (cmd === 'powershell') {
-        return { stdout: `${process.pid}\r\n` };
-      }
-      return { stdout: '' };
+    const replies = [];
+    execFileMock.mockImplementation((command, _args, _options, done) => {
+      if (command.endsWith('NETSTAT.EXE')) replies.push(done);
+      else done(null, '');
     });
-
     const runtime = createRuntime();
-    runtime.killProcessOnPort(45678);
+    const cleanups = [runtime.killProcessOnPort(45678), runtime.killProcessOnPort(45678)];
+    for (const reply of replies) reply(null, '  TCP    127.0.0.1:45678   0.0.0.0:0   LISTENING   54321\r\n');
+    await Promise.all(cleanups);
 
-    expect(spawnSyncMock).not.toHaveBeenCalledWith('taskkill', expect.anything(), expect.anything());
+    expect(killedPids()).toEqual([['/PID', '54321', '/F']]);
   });
 
-  it('does nothing when no process is listening on the target port', () => {
+  it('stops nothing when the listeners cannot be read', async () => {
     setPlatform('win32');
-    spawnSyncMock.mockImplementation((cmd) => {
-      if (cmd === 'powershell') {
-        return { stdout: '' };
-      }
-      return { stdout: '' };
-    });
+    execFileMock.mockImplementation((_command, _args, _options, done) => done(new Error('timed out'), ''));
 
-    const runtime = createRuntime();
-    runtime.killProcessOnPort(45678);
+    await createRuntime().killProcessOnPort(45678);
 
-    expect(spawnSyncMock).not.toHaveBeenCalledWith('taskkill', expect.anything(), expect.anything());
+    expect(killedPids()).toEqual([]);
   });
 });
 
@@ -1329,7 +1881,7 @@ it('shares the managed CLI preflight with desktop while startup is pending', asy
   await checking;
   const desktopVerdict = runtime.getManagedOpenCodePreflight();
   expect(runtime.testState.isOpenCodeReady).toBe(false);
-  finish('2.0.20');
+  finish('2.2.5');
   expect(await desktopVerdict).toBe(true);
   expect(checks).toBe(1);
   const server = await starting;
@@ -1354,4 +1906,209 @@ it('a rejected CLI preflight never permits desktop bootstrap', async () => {
   await expect(runtime.startOpenCode()).rejects.toThrow('Unsupported CLI');
   expect(await runtime.getManagedOpenCodePreflight()).toBe(false);
   expect(spawnMock).not.toHaveBeenCalled();
+});
+
+describe('OpenCode lifecycle shared-service restart outcome', () => {
+  const sharedServiceEnv = { ENV_EFFECTIVE_PORT: null };
+
+  const createSharedService = (connect) => ({
+    isEnabled: vi.fn(async () => true),
+    connect: vi.fn(connect),
+    useEndpointAuth: vi.fn(),
+  });
+
+  const sharedEndpoint = (replaced) => ({ origin: 'http://127.0.0.1:49374', port: 49374, password: null, replaced });
+
+  const createRetryingRuntime = async (overrides = {}, envOverrides = {}) => {
+    vi.useFakeTimers();
+    try {
+      const runtime = createRuntime({
+        syncFromHmrState: vi.fn(() => { throw new Error('listener unavailable'); }),
+        reapManagedOrphanedProcesses: vi.fn(async () => ({ reaped: 0 })),
+        ...overrides,
+      }, {}, envOverrides);
+      const retryRun = Promise.withResolvers();
+      await runtime.bootstrapOpenCodeAtStartup();
+      runtime.scheduleBootstrapRetry(() => retryRun.promise, vi.fn());
+      await vi.advanceTimersByTimeAsync(5_000);
+      return { runtime, retryRun };
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it('resolves a shared-service restart with the replacement that call performed', async () => {
+    const runtime = createRuntime(
+      { sharedService: createSharedService(async () => sharedEndpoint(true)) },
+      {},
+      sharedServiceEnv,
+    );
+
+    await expect(runtime.restartOpenCode('shared-attach')).resolves.toBe(true);
+  });
+
+  it('resolves a shared-service restart that reused the running service with replaced false', async () => {
+    const runtime = createRuntime(
+      { sharedService: createSharedService(async () => sharedEndpoint(false)) },
+      {},
+      sharedServiceEnv,
+    );
+
+    await expect(runtime.restartOpenCode('shared-attach')).resolves.toBe(false);
+  });
+
+  it('does not carry an earlier shared-service replacement into a later managed restart', async () => {
+    let sharedEnabled = true;
+    const runtime = createRuntime(
+      {
+        sharedService: {
+          isEnabled: vi.fn(async () => sharedEnabled),
+          connect: vi.fn(async () => sharedEndpoint(true)),
+          useEndpointAuth: vi.fn(),
+        },
+      },
+      {},
+      sharedServiceEnv,
+    );
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ version: '2.4.1', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
+    }));
+
+    await runtime.refreshOpenCodeAfterConfigChange('enable-shared');
+    expect(runtime.testState.isExternalOpenCode).toBe(true);
+
+    sharedEnabled = false;
+    spawnMock.mockImplementation(() => {
+      const child = createMockChild();
+      queueMicrotask(() => child.stdout.emit('data', 'opencode server listening on http://127.0.0.1:45678\n'));
+      return child;
+    });
+
+    await expect(runtime.restartOpenCode('disable-shared')).resolves.toBe(false);
+  });
+
+  it('starts its own OpenCode when the shared service runs a version OpenChamber does not support', async () => {
+    const connect = vi.fn(async () => { throw new UnsupportedSharedServiceError('0.0.0-dev-1383'); });
+    const runtime = createRuntime({ sharedService: createSharedService(connect) }, {}, sharedServiceEnv);
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ version: '2.4.1', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
+    }));
+    spawnMock.mockImplementation(() => {
+      const child = createMockChild();
+      queueMicrotask(() => child.stdout.emit('data', 'opencode server listening on http://127.0.0.1:45678\n'));
+      return child;
+    });
+
+    await runtime.bootstrapOpenCodeAtStartup();
+    expect(runtime.testState.isExternalOpenCode).toBe(false);
+    expect(runtime.testState.openCodePort).toBe(45678);
+    expect(runtime.isConnectedViaSharedService()).toBe(false);
+
+    await expect(runtime.restartOpenCode('reload')).resolves.toBe(false);
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(runtime.testState.isExternalOpenCode).toBe(false);
+    expect(runtime.testState.isOpenCodeReady).toBe(true);
+  });
+
+  it.each([
+    ['replaced', true, { success: true, requiresReload: true }],
+    ['reused', false, { success: true, requiresReload: false, requiresManualRestart: true }],
+  ])('answers two reloads waiting on one bootstrap retry from the single restart that %s the service', async (_name, replaced, answer) => {
+    const gate = Promise.withResolvers();
+    const connect = vi.fn()
+      .mockImplementationOnce(async () => { await gate.promise; return sharedEndpoint(replaced); })
+      .mockImplementation(async () => { await gate.promise; return sharedEndpoint(!replaced); });
+    const applyOpencodeBinaryFromSettings = vi.fn(async () => null);
+    const { runtime, retryRun } = await createRetryingRuntime(
+      { sharedService: createSharedService(connect), applyOpencodeBinaryFromSettings },
+      sharedServiceEnv,
+    );
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ version: '2.4.1', pid: 1, urls: [], paths: { tmp: '/tmp' } }),
+    }));
+    // The retry attaches the shared service before it waits for readiness.
+    runtime.testState.isExternalOpenCode = true;
+    runtime.testState.openCodePort = 49374;
+
+    const app = express();
+    registerSettingsUtilityRoutes(app, {
+      refreshOpenCodeAfterConfigChange: runtime.refreshOpenCodeAfterConfigChange,
+      clientReloadDelayMs: 800,
+    });
+    const reloads = Promise.all([
+      request(app).post('/api/config/reload'),
+      request(app).post('/api/config/reload'),
+    ]);
+    await vi.waitFor(() => expect(applyOpencodeBinaryFromSettings).toHaveBeenCalledTimes(2));
+    expect(connect).not.toHaveBeenCalled();
+
+    retryRun.resolve();
+    await vi.waitFor(() => expect(connect).toHaveBeenCalled());
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(runtime.testState.currentRestartPromise).not.toBeNull();
+    gate.resolve();
+
+    const [first, second] = await reloads;
+    expect(first.body).toMatchObject(answer);
+    expect(second.body).toMatchObject(answer);
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(runtime.testState.currentRestartPromise).toBeNull();
+  });
+
+  it('runs a whileStopped task in its own restart after a reload claimed the slot first', async () => {
+    spawnMock.mockImplementation(() => {
+      const child = createMockChild();
+      queueMicrotask(() => child.stdout.emit('data', 'opencode server listening on http://127.0.0.1:45678\n'));
+      return child;
+    });
+    globalThis.fetch = vi.fn(async () => ({ ok: false, json: async () => null }));
+    const { runtime, retryRun } = await createRetryingRuntime();
+    const reload = runtime.restartOpenCode();
+    const spawnsAtTask = [];
+    const upgrade = runtime.restartOpenCode('opencode-upgrade', {
+      whileStopped: async () => { spawnsAtTask.push(spawnMock.mock.calls.length); },
+    });
+
+    retryRun.resolve();
+    await Promise.all([reload, upgrade]);
+
+    expect(spawnsAtTask).toEqual([1]);
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    await runtime.testState.openCodeProcess.close();
+  });
+
+  it('runs an upgrade that waited while the shared service was turned on, once the managed server is stopped', async () => {
+    const connect = vi.fn(async () => sharedEndpoint(false));
+    const { runtime, retryRun } = await createRetryingRuntime({ sharedService: createSharedService(connect) }, sharedServiceEnv);
+    const close = vi.fn(async () => {});
+    runtime.testState.openCodeProcess = { close };
+    runtime.testState.openCodePort = 45678;
+    const whileStopped = vi.fn(async () => {
+      expect(close).toHaveBeenCalledTimes(1);
+      throw new Error('upgrade failed');
+    });
+    const upgrade = runtime.restartOpenCode('opencode-upgrade', { whileStopped });
+
+    retryRun.resolve();
+
+    await expect(upgrade).rejects.toThrow('upgrade failed');
+    expect(whileStopped).toHaveBeenCalledTimes(1);
+    expect(runtime.testState).toMatchObject({ isExternalOpenCode: true, openCodePort: 49374, openCodeProcess: null });
+  });
+
+  it('does not report an upgrade done when OpenCode became external while it waited', async () => {
+    const { runtime, retryRun } = await createRetryingRuntime();
+    const whileStopped = vi.fn(async () => {});
+    const upgrade = runtime.restartOpenCode('opencode-upgrade', { whileStopped });
+
+    runtime.testState.isExternalOpenCode = true;
+    retryRun.resolve();
+
+    await expect(upgrade).rejects.toThrow('An external OpenCode server cannot be stopped');
+    expect(whileStopped).not.toHaveBeenCalled();
+  });
 });

@@ -49,7 +49,12 @@ describe('Toaster', () => {
     await act(async () => {
       toast('Saved');
     });
-    await settle();
+    // The observer pins the toast on its own schedule, which a loaded machine
+    // pushes past any fixed wait.
+    for (let tries = 0; tries < 100; tries += 1) {
+      await settle();
+      if (document.querySelector<HTMLElement>('[data-sonner-toast]')?.style.getPropertyPriority('box-shadow')) break;
+    }
 
     const toastElement = document.querySelector<HTMLElement>('[data-sonner-toast]');
     expect(toastElement).not.toBeNull();
@@ -71,5 +76,18 @@ describe('Toaster', () => {
     await settle();
 
     expect(documentQueries.mock.calls.length).toBe(queriesBefore);
+  });
+
+  test('draws a loading toast with the app spinner in place of sonner\'s own', async () => {
+    await act(async () => root.render(<Toaster />));
+
+    await act(async () => {
+      toast.loading('Saving images');
+    });
+    await settle();
+
+    const icon = document.querySelector('[data-sonner-toast] [data-icon]');
+    expect(icon?.querySelector('[data-spinner]')).not.toBeNull();
+    expect(icon?.querySelector('.sonner-loading-bar')).toBeNull();
   });
 });

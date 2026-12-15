@@ -60,10 +60,31 @@ function installGuestScrollbarActivity(doc) {
   }, { capture: true, passive: true });
 }
 var GUEST_SCROLLBAR_SCRIPT = `(${installGuestScrollbarActivity.toString()})(document);`;
+// packages/sdk/src/manifest.ts
+var GUEST_PROVIDER_LOGO_BYTES_MAX = 1024 * 1024;
+var TRACKER_URL_TOKENS = ["{id}", "{segment}", "{segments+}"];
+var TRACKER_URL_TOKEN_SET = new Set(TRACKER_URL_TOKENS);
+// packages/sdk/src/session-events.ts
+var GUEST_SESSION_EVENT_TYPES = [
+  "turn-finished",
+  "turn-failed",
+  "permission-asked",
+  "question-asked",
+  "turn-started",
+  "session-created",
+  "session-archived",
+  "session-deleted"
+];
+var SESSION_EVENTS_IDLE_MS = 10 * 60000;
+var EVENT_TYPES = new Set(GUEST_SESSION_EVENT_TYPES);
+// packages/sdk/src/service-host.ts
+var SERVICE_SCHEDULE_IDLE_MS = 10 * 60000;
+var MENTIONS_IDLE_MS = 10 * 60000;
 // packages/sdk/src/file-editor.ts
 var patternExpressions = new Map;
 // packages/sdk/src/contract.ts
 var GUEST_FILE_STAT_KINDS = ["file", "directory", "other", "missing"];
+var GUEST_GENERATE_LATE_KEEP_MS = 60 * 60000;
 var HOST_REQUEST_ERROR_CODES = [
   "HOST_UNAVAILABLE",
   "HOST_TIMEOUT",
@@ -94,6 +115,7 @@ var fileStatKindSet = new Set(GUEST_FILE_STAT_KINDS);
 var HOST_PUSH_TYPES = new Set([
   "workspace",
   "shells",
+  "knowledge",
   "ready",
   "directory",
   "session",
@@ -103,11 +125,15 @@ var HOST_PUSH_TYPES = new Set([
   "item",
   "resolve",
   "action",
+  "service-event",
   "status-control-event",
   "popover-closed",
   "file-open",
   "file-snapshot",
-  "file-saved"
+  "file-saved",
+  "generate-late",
+  "microphone-audio",
+  "microphone-ended"
 ]);
 // packages/sdk/src/service-providers.ts
 var BROWSER_PROVIDER_PATH = "/browser-control";
@@ -116,12 +142,14 @@ var BROWSER_CONTROL_ACTIONS = [
   "browser.snapshot",
   "browser.click",
   "browser.type",
+  "browser.select",
   "browser.scroll",
   "browser.back",
   "browser.forward",
   "browser.inspect",
   "browser.capture",
-  "browser.resize"
+  "browser.resize",
+  "browser.close"
 ];
 var BROWSER_PROVIDER_IDLE_MS = 10 * 60000;
 var CONTROL_ACTIONS = new Set(BROWSER_CONTROL_ACTIONS);
@@ -153,6 +181,10 @@ var readBrowserProviderRequest = (body) => {
     return null;
   return { requestId, action, parameters, context: readContext(context) };
 };
+var SOURCE_CONTROL_PROVIDER_IDLE_MS = 10 * 60000;
+var NOTIFICATIONS_PROVIDER_IDLE_MS = 10 * 60000;
+var TRACKER_PROVIDER_IDLE_MS = 10 * 60000;
+var QUOTA_PROVIDER_IDLE_MS = 10 * 60000;
 // packages/sdk/src/service-surface.ts
 var SURFACE_FRAME_PATH = "/surface/frame";
 var SURFACE_INPUT_PATH = "/surface/input";
@@ -205,7 +237,11 @@ var readEvent = (value) => {
       return null;
     if (!isText(value.key) || !isText(value.code) || value.key.length > 64 || value.code.length > 64)
       return null;
-    return { type: "key", action: value.action, key: value.key, code: value.code, modifiers };
+    if (value.keyCode === undefined)
+      return { type: "key", action: value.action, key: value.key, code: value.code, modifiers };
+    if (!isFiniteNumber(value.keyCode) || !Number.isInteger(value.keyCode) || value.keyCode < 0 || value.keyCode > 255)
+      return null;
+    return { type: "key", action: value.action, key: value.key, code: value.code, keyCode: value.keyCode, modifiers };
   }
   return null;
 };
@@ -286,13 +322,19 @@ var page = {
   forward: [],
   viewport: "fill",
   scrollY: 0,
-  fields: new Map
+  fields: new Map,
+  select: { label: "United States", value: "us" }
 };
 var viewport = () => ({ mode: page.viewport, ...VIEWPORTS[page.viewport] });
+var selectOptions = () => [
+  { label: "United States", value: "us", selected: page.select.value === "us", disabled: false },
+  { label: "Canada", value: "ca", selected: page.select.value === "ca", disabled: false }
+];
 var elements = () => [
   { selector: "#name", tag: "input", type: "text", label: "Name", bounds: { x: 16, y: 40, width: 240, height: 32 }, inViewport: true },
+  { selector: "#country", tag: "select", label: "Country", multiple: false, options: selectOptions(), bounds: { x: 16, y: 136, width: 240, height: 32 }, inViewport: true },
   { selector: "#save", tag: "button", label: "Save", bounds: { x: 16, y: 88, width: 80, height: 32 }, inViewport: true },
-  { selector: 'a[href="/about"]', tag: "a", label: "About", bounds: { x: 16, y: 140, width: 60, height: 20 }, inViewport: true }
+  { selector: 'a[href="/about"]', tag: "a", label: "About", bounds: { x: 16, y: 188, width: 60, height: 20 }, inViewport: true }
 ];
 var navigate = (url) => {
   if (page.url !== "about:blank")
@@ -325,7 +367,8 @@ var handle = (request) => {
           scrollY: page.scrollY,
           maxScrollY: 600,
           text: `This page is served by the browser provider stub, not a browser.
-Name: ${page.fields.get("#name") ?? ""}`,
+Name: ${page.fields.get("#name") ?? ""}
+Country: ${page.select.label}`,
           elements: elements(),
           viewport: viewport()
         }
@@ -343,6 +386,21 @@ Name: ${page.fields.get("#name") ?? ""}`,
         return { ok: false, error: `${request.parameters.selector} is not a text field` };
       page.fields.set("#name", request.parameters.value);
       return { ok: true, data: { selector: "#name", url: page.url } };
+    }
+    case "browser.select": {
+      if (request.parameters.selector !== "#country")
+        return { ok: false, error: `No element matches ${request.parameters.selector}` };
+      const options = [
+        { label: "United States", value: "us" },
+        { label: "Canada", value: "ca" }
+      ];
+      const target = options.filter((option) => ("label" in request.parameters) ? option.label === request.parameters.label : option.value === request.parameters.value);
+      if (target.length === 0)
+        return { ok: false, error: "No option matches the exact label or value" };
+      if (target.length > 1)
+        return { ok: false, error: "More than one option matches the exact label or value" };
+      page.select = target[0];
+      return { ok: true, data: { selector: "#country", label: page.select.label, value: page.select.value, url: page.url } };
     }
     case "browser.scroll": {
       const { direction } = request.parameters;
@@ -386,6 +444,8 @@ Name: ${page.fields.get("#name") ?? ""}`,
     case "browser.resize":
       page.viewport = request.parameters.viewport;
       return { ok: true, data: { viewport: viewport() } };
+    case "browser.close":
+      return { ok: false, error: "This browser has a single page and no tabs; there is nothing to close." };
   }
 };
 var surface = {
@@ -525,7 +585,12 @@ var handleSurface = async (req, res, url) => {
     if (surface.seq <= after) {
       await new Promise((resolve) => {
         surface.waiters.push(resolve);
-        setTimeout(resolve, wait);
+        setTimeout(() => {
+          const at = surface.waiters.indexOf(resolve);
+          if (at !== -1)
+            surface.waiters.splice(at, 1);
+          resolve();
+        }, wait);
       });
     }
     if (surface.seq <= after) {
@@ -615,7 +680,7 @@ http.createServer((req, res) => {
   }
   if (url.pathname === "/state" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ url: page.url, title: page.title, caller: lastCaller }));
+    res.end(JSON.stringify({ url: page.url, title: page.title, caller: lastCaller, waiters: surface.waiters.length }));
     return;
   }
   if (url.pathname === "/navigate" && req.method === "POST") {

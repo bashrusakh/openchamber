@@ -3,20 +3,25 @@ import type { Session } from '@/lib/opencode/model';
 
 import { Button } from '@/components/ui/button';
 import { MobileOverlayPanel } from '@/components/ui/MobileOverlayPanel';
+import { Switch } from '@/components/ui/switch';
 import { toast } from '@/components/ui';
 import { useI18n } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { normalizePath as normalizePathImpl } from '@/lib/pathNormalization';
-import { getWorktreeStatus } from '@/lib/worktrees/worktreeStatus';
+import { canDeleteWorktreeBranch, checkUncommittedChanges, type UncommittedChangesCheck } from '@/lib/worktrees/worktreeStatus';
 import { getWorktreeDisplayName, removeProjectWorktree, type ProjectRef } from '@/lib/worktrees/worktreeManager';
-import { removeWorktreeThenArchiveSessions } from '@/lib/worktrees/worktreeRemovalFlow';
-import { clearWorktreeRemoval, markWorktreeRemoving } from '@/lib/worktrees/worktreeRemovalState';
+import { deleteWithoutTeardownToast } from '@/lib/worktrees/worktreeRemovalFlow';
+import { describeWorktreeKeepError, moveWorktreeSessionsThenRemove } from '@/lib/worktrees/sessionWorktreeMove';
+import { checkoutHoldsDirectory } from '@/lib/worktrees/worktreePaths';
+import { markWorktreeRemoving } from '@/lib/worktrees/worktreeRemovalState';
+import { archiveWorktreeSessionsThenRemove, readSessionsInWorktree, withSessionsNowInWorktree } from '@/lib/worktrees/worktreeUse';
+import { useHeldChildren } from '@/sync/session-children-window';
 import { BoundGitNetworkOperationError, GitOperationResultError } from '@/lib/boundGitNetworkOperation';
 import { PendingGitOperationError } from '@/lib/source-control/git-operation-recovery';
 import { useDirectoryStore } from '@/stores/useDirectoryStore';
 import { useGlobalSessionsStore } from '@/stores/useGlobalSessionsStore';
 import { useSessionUIStore } from '@/sync/session-ui-store';
-import { useAllLiveSessions } from '@/sync/sync-context';
+import { useAllLiveSessions, useSyncRuntime } from '@/sync/sync-context';
 import type { WorktreeMetadata } from '@/types/worktree';
 import { useRuntimeAPIs } from '@/hooks/useRuntimeAPIs';
 
@@ -35,11 +40,6 @@ const getSessionDirectory = (session: Session): string => {
   return normalizePath(record.directory ?? record.project?.worktree ?? null);
 };
 
-/**
- * Mobile worktree-deletion confirmation. It mirrors the desktop flow: remove
- * the worktree first, then archive its linked sessions. Branch deletion is
- * optional.
- */
 export const MobileDeleteWorktreeDialog: React.FC<MobileDeleteWorktreeDialogProps> = ({
   open,
   project,
@@ -49,85 +49,117 @@ export const MobileDeleteWorktreeDialog: React.FC<MobileDeleteWorktreeDialogProp
 }) => {
   const { t } = useI18n();
   const liveSessions = useAllLiveSessions();
+  const { childStores } = useSyncRuntime();
   const globalActiveSessions = useGlobalSessionsStore((state) => state.activeSessions);
   const archiveSessions = useSessionUIStore((state) => state.archiveSessions);
-  const currentDirectory = useDirectoryStore((state) => state.currentDirectory);
+  const unarchiveSessions = useSessionUIStore((state) => state.unarchiveSessions);
   const { git, sourceControl } = useRuntimeAPIs();
 
   const [deleteLocalBranch, setDeleteLocalBranch] = React.useState(false);
   const [deleteRemoteBranch, setDeleteRemoteBranch] = React.useState(false);
-  const [isDirty, setIsDirty] = React.useState(false);
+  const [keepSessions, setKeepSessions] = React.useState(false);
+  const [uncommittedCheck, setUncommittedCheck] = React.useState<UncommittedChangesCheck['outcome'] | 'checking'>('checking');
   const [remoteName, setRemoteName] = React.useState<string | null>(null);
   const [isProcessing, setIsProcessing] = React.useState(false);
 
   const worktreePath = normalizePath(worktree?.path);
-  const hasBranch = typeof worktree?.branch === 'string' && worktree.branch.trim().length > 0;
+  const [canDeleteBranch, setCanDeleteBranch] = React.useState(false);
+  const worktreeBranch = worktree?.branch ?? '';
+  React.useEffect(() => {
+    setCanDeleteBranch(false);
+    if (!open || !worktreePath) return;
+    let cancelled = false;
+    void canDeleteWorktreeBranch(project.path, { path: worktreePath, branch: worktreeBranch }).then((allowed) => {
+      if (!cancelled) setCanDeleteBranch(allowed);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, project.path, worktreeBranch, worktreePath]);
 
-  // Match the desktop behavior by archiving, rather than deleting, linked sessions.
   const linkedSessions = React.useMemo(() => {
     if (!worktreePath) return [] as Session[];
     const merged = new Map<string, Session>();
     for (const session of [...globalActiveSessions, ...liveSessions]) {
-      if (getSessionDirectory(session) === worktreePath) merged.set(session.id, session);
+      const directory = getSessionDirectory(session);
+      if (directory && checkoutHoldsDirectory(worktreePath, directory)) merged.set(session.id, session);
     }
     return Array.from(merged.values());
   }, [globalActiveSessions, liveSessions, worktreePath]);
+
+  useHeldChildren(open && worktreePath ? worktreePath : false);
+  const readSessionsNowInWorktree = React.useCallback((path: string): Session[] => readSessionsInWorktree(childStores, path), [childStores]);
 
   React.useEffect(() => {
     if (!open) {
       setDeleteLocalBranch(false);
       setDeleteRemoteBranch(false);
-      setIsDirty(false);
+      setKeepSessions(false);
+      setUncommittedCheck('checking');
       setRemoteName(null);
       setIsProcessing(false);
       return;
     }
-    if (!worktree?.path) return;
+    const path = worktree?.path;
+    if (!path) return;
     let cancelled = false;
-    void getWorktreeStatus(worktree.path)
-      .then((status) => {
-        if (!cancelled) {
-          setIsDirty(Boolean(status?.isDirty));
-          setRemoteName(status?.upstream?.split('/')[0]?.trim() || null);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setIsDirty(Boolean(worktree.status?.isDirty));
-      });
+    setUncommittedCheck('checking');
+    void checkUncommittedChanges([path]).then(({ outcome, statusByPath }) => {
+      if (cancelled) return;
+      setUncommittedCheck(outcome);
+      setRemoteName(statusByPath.get(path)?.upstream?.split('/')[0]?.trim() || null);
+    });
     return () => {
       cancelled = true;
     };
-  }, [open, worktree?.path, worktree?.status?.isDirty]);
+  }, [open, worktree?.path]);
 
-  const removeWorktree = React.useCallback(async (target: WorktreeMetadata): Promise<boolean> => {
-    await removeProjectWorktree(project, target, {
-      deleteRemoteBranch: hasBranch && deleteRemoteBranch,
-      deleteLocalBranch: hasBranch && deleteLocalBranch,
+  const removeWorktree = React.useCallback(async (target: WorktreeMetadata, skipTeardown: boolean): Promise<boolean> => {
+    const removedHere = await removeProjectWorktree(project, target, {
+      discardChanges: uncommittedCheck === 'dirty' || uncommittedCheck === 'failed',
+      deleteRemoteBranch: canDeleteBranch && deleteRemoteBranch,
+      deleteLocalBranch: canDeleteBranch && deleteLocalBranch,
       remoteName: remoteName ?? undefined,
       network: {
         git,
         sourceControl,
       },
+      skipTeardown,
     });
 
-    if (normalizePath(currentDirectory) === worktreePath && normalizePath(project.path)) {
+    if (removedHere && normalizePath(useDirectoryStore.getState().currentDirectory) === worktreePath && normalizePath(project.path)) {
       useDirectoryStore.getState().setDirectory(normalizePath(project.path), { showOverlay: false });
     }
     return true;
-  }, [currentDirectory, deleteLocalBranch, deleteRemoteBranch, git, hasBranch, project, remoteName, sourceControl, worktreePath]);
-  // The worktree goes first: archiving sessions ahead of a removal that then
-  // fails would leave archived sessions attached to a worktree still on disk.
-  const removeWorktreeInBackground = React.useCallback((target: WorktreeMetadata, sessionIds: string[]) => {
+  }, [deleteLocalBranch, deleteRemoteBranch, git, canDeleteBranch, project, remoteName, sourceControl, uncommittedCheck, worktreePath]);
+  const removeWorktreeInBackground = React.useCallback((target: WorktreeMetadata, sessionIds: string[], keepInProject: boolean) => {
     const name = getWorktreeDisplayName(target);
-    const toastId = toast.loading(t('sessions.sidebar.sessionDialogs.worktree.removingTitle', { name }));
-    // The row shows it from here, through archiving the sessions too.
-    markWorktreeRemoving(target.path);
-    void (async () => {
+    const run = async (skipTeardown: boolean, attemptSessionIds: string[]): Promise<void> => {
+      const toastId = toast.loading(t('sessions.sidebar.sessionDialogs.worktree.removingTitle', { name }));
+      const removal = markWorktreeRemoving(target.path);
       try {
-        const result = await removeWorktreeThenArchiveSessions({
-          sessionIds,
-          removeWorktree: () => removeWorktree(target),
+        if (keepInProject) {
+          const kept = await moveWorktreeSessionsThenRemove({
+            worktreePath: target.path,
+            projectDirectory: project.path,
+            readSessions: () => readSessionsNowInWorktree(target.path),
+            removeWorktree: () => removeWorktree(target, skipTeardown),
+          });
+          if (!kept.removed) {
+            toast.dismiss(toastId);
+            return;
+          }
+          toast.success(canDeleteBranch && deleteRemoteBranch
+            ? t('sessions.sidebar.sessionDialogs.worktree.removedWithRemote')
+            : t('sessions.sidebar.sessionDialogs.worktree.removed'), { id: toastId, description: name });
+          onDeleted?.();
+          return;
+        }
+        const result = await archiveWorktreeSessionsThenRemove(target.path, {
+          sessionIds: attemptSessionIds,
+          removeWorktree: () => removeWorktree(target, skipTeardown),
           archiveSessions,
+          restoreSessions: (ids) => unarchiveSessions(ids, { undo: true }),
         });
         if (!result.removed) {
           toast.dismiss(toastId);
@@ -144,32 +176,35 @@ export const MobileDeleteWorktreeDialog: React.FC<MobileDeleteWorktreeDialogProp
           return;
         }
 
-        toast.success(t('sessions.sidebar.sessionDialogs.worktree.removedTitle', { name }), {
-          id: toastId,
-          description:
-            hasBranch && deleteRemoteBranch
-              ? t('sessions.sidebar.sessionDialogs.worktree.removedWithRemote')
-              : t('sessions.sidebar.sessionDialogs.worktree.removed'),
-        });
+        toast.success(canDeleteBranch && deleteRemoteBranch
+          ? t('sessions.sidebar.sessionDialogs.worktree.removedWithRemote')
+          : t('sessions.sidebar.sessionDialogs.worktree.removed'), { id: toastId, description: name });
         onDeleted?.();
       } catch (error) {
-        // The remote branch could not be deleted, so the worktree was kept: say
-        // that, with the reason when there is one, instead of a bare code.
-        const description = error instanceof GitOperationResultError
+        const description = (error instanceof Error ? describeWorktreeKeepError(error, t) : null) ?? (error instanceof GitOperationResultError
           ? error.message || t('sessions.sidebar.dialogs.deleteResult.tryAgain')
           : error instanceof PendingGitOperationError || (error instanceof BoundGitNetworkOperationError && !error.message.includes(' '))
             ? t('gitView.publish.remoteNotGranted')
-            : error instanceof Error ? error.message : t('sessions.sidebar.dialogs.deleteResult.tryAgain');
-        toast.error(t('sessions.sidebar.sessionDialogs.worktree.errorRemoveTitle', { name }), { id: toastId, description });
+            : error instanceof Error ? error.message : t('sessions.sidebar.dialogs.deleteResult.tryAgain'));
+        toast.error(t('sessions.sidebar.sessionDialogs.worktree.errorRemoveTitle'), {
+          id: toastId,
+          description,
+          ...(error instanceof Error
+            ? deleteWithoutTeardownToast(error, t('sessions.sidebar.sessionDialogs.worktree.deleteWithoutTeardown'), () => {
+              void run(true, withSessionsNowInWorktree(attemptSessionIds, target.path));
+            }, removal.isCurrent)
+            : undefined),
+        });
       } finally {
-        clearWorktreeRemoval(target.path);
+        removal.clear();
       }
-    })();
-  }, [archiveSessions, deleteRemoteBranch, hasBranch, onDeleted, removeWorktree, t]);
+    };
+    void run(false, sessionIds);
+  }, [archiveSessions, deleteRemoteBranch, canDeleteBranch, onDeleted, project.path, readSessionsNowInWorktree, removeWorktree, t, unarchiveSessions]);
 
   const handleConfirm = () => {
-    if (!worktree || isProcessing) return;
-    removeWorktreeInBackground(worktree, linkedSessions.map((session) => session.id));
+    if (!worktree || isProcessing || uncommittedCheck === 'checking') return;
+    removeWorktreeInBackground(worktree, linkedSessions.map((session) => session.id), keepSessions && linkedSessions.length > 0);
     onClose();
   };
 
@@ -178,34 +213,10 @@ export const MobileDeleteWorktreeDialog: React.FC<MobileDeleteWorktreeDialogProp
   const worktreeName = worktree.branch || worktree.label || worktree.path;
 
   const toggle = (checked: boolean, onChange: (value: boolean) => void, label: string, disabled?: boolean) => (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={cn(
-        'flex w-full items-center justify-between gap-3 rounded-xl border border-border/70 px-3.5 py-3 text-start transition-colors',
-        'hover:bg-interactive-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-        disabled && 'pointer-events-none opacity-40',
-      )}
-      style={{ touchAction: 'manipulation' }}
-    >
-      <span className="typography-ui-label text-foreground">{label}</span>
-      <span
-        className={cn(
-          'relative h-6 w-10 shrink-0 rounded-full transition-colors',
-          checked ? 'bg-primary' : 'bg-muted-foreground/30',
-        )}
-      >
-        <span
-          className={cn(
-            'absolute top-0.5 size-5 rounded-full bg-white transition-transform',
-            checked ? 'translate-x-[1.125rem] rtl:-translate-x-[1.125rem]' : 'translate-x-0.5 rtl:-translate-x-0.5',
-          )}
-        />
-      </span>
-    </button>
+    <label className={cn('oc-tile flex min-h-11 items-center justify-between gap-3 rounded-lg px-3', disabled && 'opacity-50')}>
+      <span className="typography-meta font-medium text-foreground">{label}</span>
+      <Switch checked={checked} onCheckedChange={onChange} disabled={disabled} />
+    </label>
   );
 
   return (
@@ -222,9 +233,11 @@ export const MobileDeleteWorktreeDialog: React.FC<MobileDeleteWorktreeDialogProp
             variant="destructive"
             className="flex-1"
             onClick={() => void handleConfirm()}
-            disabled={isProcessing}
+            disabled={isProcessing || uncommittedCheck === 'checking'}
           >
-            {t('mobile.projectEdit.deleteWorktreeConfirmButton')}
+            {uncommittedCheck === 'failed'
+              ? t('sessions.sidebar.sessionDialogs.actions.deleteAnyway')
+              : t('mobile.projectEdit.deleteWorktreeConfirmButton')}
           </Button>
         </div>
       }
@@ -234,22 +247,27 @@ export const MobileDeleteWorktreeDialog: React.FC<MobileDeleteWorktreeDialogProp
           {t('mobile.projectEdit.deleteWorktreeConfirm', { name: worktreeName })}
         </p>
 
-        {isDirty ? (
-          <p className="rounded-xl border border-[var(--warning)]/40 bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] px-3.5 py-3 typography-meta text-foreground">
-            {t('mobile.projectEdit.deleteWorktreeDirty')}
+        {uncommittedCheck === 'dirty' || uncommittedCheck === 'failed' ? (
+          <p className="rounded-lg bg-[var(--status-warning-background)] px-3 py-2.5 typography-meta text-foreground">
+            {uncommittedCheck === 'dirty'
+              ? t('mobile.projectEdit.deleteWorktreeDirty')
+              : t('sessions.sidebar.sessionDialogs.worktree.uncommittedCheckFailedWarning')}
           </p>
         ) : null}
 
         {linkedSessions.length > 0 ? (
           <p className="typography-meta text-muted-foreground">
-            {t('mobile.projectEdit.deleteWorktreeArchiveNote', { count: linkedSessions.length })}
+            {keepSessions
+              ? t('mobile.projectEdit.deleteWorktreeKeepNote', { count: linkedSessions.length })
+              : t('mobile.projectEdit.deleteWorktreeArchiveNote', { count: linkedSessions.length })}
           </p>
         ) : null}
 
-        {hasBranch ? (
+        {linkedSessions.length > 0 || canDeleteBranch ? (
           <div className="flex flex-col gap-2">
-            {toggle(deleteLocalBranch, setDeleteLocalBranch, t('mobile.projectEdit.deleteLocalBranch'), isProcessing)}
-            {toggle(deleteRemoteBranch, setDeleteRemoteBranch, t('mobile.projectEdit.deleteRemoteBranch'), isProcessing || !remoteName)}
+            {linkedSessions.length > 0 ? toggle(keepSessions, setKeepSessions, t('sessions.sidebar.sessionDialogs.actions.keepSessions'), isProcessing) : null}
+            {canDeleteBranch ? toggle(deleteLocalBranch, setDeleteLocalBranch, t('mobile.projectEdit.deleteLocalBranch'), isProcessing) : null}
+            {canDeleteBranch ? toggle(deleteRemoteBranch, setDeleteRemoteBranch, t('mobile.projectEdit.deleteRemoteBranch'), isProcessing || !remoteName) : null}
           </div>
         ) : null}
       </div>

@@ -28,7 +28,6 @@ function ratio(a: Color, b: Color): number {
 
 const hexColor = (c: Color): string => '#' + [c.r, c.g, c.b].map((v) => Math.round(v).toString(16).padStart(2, '0')).join('');
 
-/** Compose alpha before measuring; a tinted surface is not a solid status color. */
 export function contrastRatio(foreground: string, background: string, canvas = '#ffffff'): number | null {
   const fg = parseColor(foreground), bg = parseColor(background), under = parseColor(canvas);
   if (!fg || !bg || !under) return null;
@@ -36,10 +35,8 @@ export function contrastRatio(foreground: string, background: string, canvas = '
   return ratio(over(fg, surface), surface);
 }
 
-/** Keep a readable author color; otherwise move it toward the readable neutral. */
 export function readableText(foreground: string, background: string, canvas = '#ffffff'): string {
   const fg = parseColor(foreground), bg = parseColor(background), under = parseColor(canvas);
-  // Legacy CSS colors outside hex/rgb remain valid CSS, but cannot be measured here.
   if (!fg || !bg || !under) return foreground;
   const surface = over(bg, under);
   if (ratio(over(fg, surface), surface) >= 4.5) return foreground;
@@ -59,6 +56,43 @@ export function onColor(background: string, canvas: string): string {
   const black = contrastRatio('#000000', background, canvas);
   const white = contrastRatio('#ffffff', background, canvas);
   return black !== null && white !== null && black >= white ? '#000000' : '#ffffff';
+}
+
+export function toHexColor(value: string): string | null {
+  const color = parseColor(value);
+  if (!color) return null;
+  return color.a < 1 ? `${hexColor(color)}${Math.round(color.a * 255).toString(16).padStart(2, '0')}` : hexColor(color);
+}
+
+const alphaValue = (value: string): number | null => {
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(%?)$/.exec(value.trim());
+  if (!match) return null;
+  const alpha = Number(match[1]) / (match[2] ? 100 : 1);
+  return Math.min(1, Math.max(0, alpha));
+};
+
+export function colorAlpha(value: string): number | null {
+  const text = value.trim().toLowerCase();
+  const parsed = parseColor(text);
+  if (parsed) return parsed.a;
+  if (text === 'transparent') return 0;
+  if (/^[a-z]+$/.test(text)) return text === 'currentcolor' || text === 'inherit' || text === 'initial' || text === 'unset' ? null : 1;
+  const fn = /^(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(([^()]*)\)$/.exec(text);
+  if (!fn || /\b(?:from|none)\b/.test(fn[2])) return null;
+  const slash = fn[2].split('/');
+  if (slash.length === 2) return alphaValue(slash[1]);
+  if (slash.length > 2) return null;
+  const commas = fn[2].split(',');
+  if (commas.length === 4 && /^(?:rgba?|hsla?)$/.test(fn[1])) return alphaValue(commas[3]);
+  return commas.length === 1 || commas.length === 3 ? 1 : null;
+}
+
+export function opaqueColor(value: string): string {
+  if (/^rgb\(from .+ r g b \/ 1\)$/.test(value)) return value;
+  const color = parseColor(value);
+  if (color) return hexColor(color);
+  if (/^[a-z]+$/i.test(value) && value.toLowerCase() !== 'transparent') return value;
+  return `rgb(from ${value} r g b / 1)`;
 }
 
 export function withOpacity(value: string, alpha: number): string {
@@ -97,8 +131,6 @@ function fromOklab(lab: { l: number; a: number; b: number }): Color {
   };
 }
 
-/** Move a surface toward an accent's hue and chroma while keeping its own
- * perceptual lightness, so a tint adds color without becoming a brighter patch. */
 export function tintColor(accent: string, surface: string, amount: number, canvas = '#ffffff'): string {
   const tint = parseColor(accent), base = parseColor(surface), under = parseColor(canvas);
   if (!tint || !base || !under) return surface;
@@ -106,8 +138,6 @@ export function tintColor(accent: string, surface: string, amount: number, canva
   return hexColor(fromOklab({ l: x.l, a: x.a + (y.a - x.a) * amount, b: x.b + (y.b - x.b) * amount }));
 }
 
-/** Perceptual hue/chroma separation after alpha composition; brightness alone
- * must not turn two nearly identical status hues into a distinct pair. */
 export function chromaticDistance(first: string, second: string, background: string, canvas: string): number | null {
   const a = parseColor(first), b = parseColor(second), bg = parseColor(background), under = parseColor(canvas);
   if (!a || !b || !bg || !under) return null;
@@ -116,7 +146,6 @@ export function chromaticDistance(first: string, second: string, background: str
   return Math.hypot(x.a - y.a, x.b - y.b);
 }
 
-/** Hue of a painted color; near-neutral colors have no semantic hue. */
 export function colorHue(value: string, canvas: string): number | null {
   const color = parseColor(value), background = parseColor(canvas);
   if (!color || !background) return null;

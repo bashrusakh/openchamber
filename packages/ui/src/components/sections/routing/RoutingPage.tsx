@@ -1,7 +1,6 @@
 import React from 'react';
 import { ModelSelector } from '@/components/sections/agents/ModelSelector';
 import { AgentSelector } from '@/components/sections/commands/AgentSelector';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -9,12 +8,10 @@ import { Switch } from '@/components/ui/switch';
 import { Icon } from '@/components/icon/Icon';
 import { cn } from '@/lib/utils';
 import {
-  SETTINGS_CUSTOM_TRIGGER_CLASS,
   SETTINGS_DESCRIPTION_CLASS,
   SETTINGS_FIELDS_STACK_CLASS,
   SETTINGS_HELPER_CLASS,
   SETTINGS_OPTION_STACK_CLASS,
-  SETTINGS_SELECT_ROW_TRIGGER_CLASS,
   SettingsCheckboxRow,
   SettingsFieldRow,
   SettingsSection,
@@ -28,21 +25,14 @@ import { reportSettingsSaveState } from '@/lib/persistence';
 import { getRuntimeKey } from '@/lib/runtime-switch';
 import type { RoutingCategory, RoutingConfig } from '@/lib/routing/routingApi';
 import { useConfigStore } from '@/stores/useConfigStore';
-import { parseModelIdentifier } from '@/lib/modelIdentifier';
 import { modelVariantNames } from '@/lib/modelVariants';
-import { isAutoModel } from '@/lib/routing/autoModel';
 import { useRoutingStore } from '@/stores/useRoutingStore';
 import { JevAccessNote } from '@/components/sections/classification/JevAccessNote';
+import { useFallbackPrefill } from '@/hooks/useFallbackPrefill';
 
-const DEFAULT_VARIANT_VALUE = '__default__';
 const SAVE_DEBOUNCE_MS = 500;
 
 
-/**
- * Whether the server's copy is the draft as the server stores it. The server
- * trims names and descriptions, so a mid-typing "- " or trailing newline comes
- * back without it; adopting that copy would eat what the user just typed.
- */
 const isStoredFormOf = (server: RoutingConfig, draft: RoutingConfig): boolean => {
   const trimmed = (config: RoutingConfig) => JSON.stringify({
     ...config,
@@ -53,7 +43,6 @@ const isStoredFormOf = (server: RoutingConfig, draft: RoutingConfig): boolean =>
 
 const slugify = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 64);
 
-/** The thinking levels OpenCode reports for one model; empty when the model has none. */
 const useModelVariants = (providerID: string | null | undefined, modelID: string | null | undefined): string[] => {
   const providers = useConfigStore((state) => state.providers);
   return React.useMemo(() => {
@@ -64,46 +53,11 @@ const useModelVariants = (providerID: string | null | undefined, modelID: string
   }, [modelID, providerID, providers]);
 };
 
-/**
- * The saved level, or null when the model does not list it: list positions
- * saved before #4133 run as the model's default on the server, so they read
- * as Default here too. A model with no known levels keeps what was saved.
- */
 const knownVariant = (value: string | null | undefined, variants: string[]): string | null => (
   value && (variants.length === 0 || variants.includes(value)) ? value : null
 );
 
-const VariantSelect: React.FC<{
-  providerID: string | null | undefined;
-  modelID: string | null | undefined;
-  value: string | null;
-  onChange: (variant: string | null) => void;
-  ariaLabel: string;
-  className?: string;
-}> = ({ providerID, modelID, value, onChange, ariaLabel, className }) => {
-  const { t } = useI18n();
-  const variants = useModelVariants(providerID, modelID);
-  const selected = knownVariant(value, variants) ?? DEFAULT_VARIANT_VALUE;
-  const label = (variant: string) => (variant === DEFAULT_VARIANT_VALUE
-    ? t('settings.routing.thinking.default')
-    : variant.charAt(0).toUpperCase() + variant.slice(1));
-  return (
-    <Select value={selected} onValueChange={(next) => onChange(next === DEFAULT_VARIANT_VALUE ? null : next)} disabled={variants.length === 0}>
-      <SelectTrigger className={cn(SETTINGS_SELECT_ROW_TRIGGER_CLASS, className)} aria-label={ariaLabel}>
-        <SelectValue>{label(selected)}</SelectValue>
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value={DEFAULT_VARIANT_VALUE}>{label(DEFAULT_VARIANT_VALUE)}</SelectItem>
-        {variants.map((variant) => (
-          <SelectItem key={variant} value={variant}>{label(variant)}</SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
-  );
-};
 
-
-/** One category: a summary row that expands into its editor. */
 const CategoryRow: React.FC<{
   category: RoutingCategory;
   expanded: boolean;
@@ -155,26 +109,16 @@ const CategoryRow: React.FC<{
                 agentName={category.agent ?? ''}
                 onChange={(agentName) => onChange({ agent: agentName || null })}
                 filter={(agent) => isPrimaryMode(agent.mode)}
-                className={cn(SETTINGS_CUSTOM_TRIGGER_CLASS, 'w-full')}
               />
             </SettingsStackedField>
             <SettingsStackedField label={t('settings.routing.category.model')} info={t('settings.routing.category.modelInfo')} controlClassName="max-w-none">
               <ModelSelector
                 providerId={category.model?.providerID ?? ''}
                 modelId={category.model?.modelID ?? ''}
-                onChange={(providerID, modelID) => onChange({ model: { providerID, modelID }, variant: null })}
-                className={cn(SETTINGS_CUSTOM_TRIGGER_CLASS, 'w-full')}
+                onChange={(providerID, modelID) => onChange({ model: providerID && modelID ? { providerID, modelID } : null, variant: null })}
+                variant={category.variant}
+                onVariantChange={(variant) => onChange({ variant: variant ?? null })}
                 placeholder={t('settings.routing.model.useFallback')}
-              />
-            </SettingsStackedField>
-            <SettingsStackedField label={t('settings.routing.category.thinking')} controlClassName="max-w-none">
-              <VariantSelect
-                providerID={category.model?.providerID}
-                modelID={category.model?.modelID}
-                value={category.variant}
-                onChange={(variant) => onChange({ variant })}
-                ariaLabel={t('settings.routing.category.thinking')}
-                className="w-full"
               />
             </SettingsStackedField>
           </SettingsTwoColumn>
@@ -218,13 +162,8 @@ export const RoutingPage: React.FC = () => {
   const [draft, setDraft] = React.useState<RoutingConfig | null>(serverConfig);
   const [newCategoryName, setNewCategoryName] = React.useState('');
   const [expandedId, setExpandedId] = React.useState<string | null>(null);
-  // A pending edit remembers the server it was made against; a save that would
-  // run after a runtime switch is dropped rather than sent to the new server.
   const pendingRef = React.useRef<{ config: RoutingConfig; runtimeKey: string } | null>(null);
   const timerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Saves run one after another, and the server's copy is adopted only while
-  // nothing is pending or in flight, so an older response cannot replace a
-  // newer draft.
   const saveChainRef = React.useRef<Promise<void>>(Promise.resolve());
   const savesInFlightRef = React.useRef(0);
 
@@ -232,8 +171,6 @@ export const RoutingPage: React.FC = () => {
     void load();
   }, [load]);
 
-  // The server is authoritative; adopt its config whenever nothing is mid-edit,
-  // unless it is only the trimmed form of what is already on screen.
   React.useEffect(() => {
     if (pendingRef.current || savesInFlightRef.current > 0) return;
     setDraft((current) => (current && serverConfig && isStoredFormOf(serverConfig, current) ? current : serverConfig));
@@ -269,25 +206,8 @@ export const RoutingPage: React.FC = () => {
     void flush();
   }, [flush]);
 
-  // A first visit starts from the session defaults: the model the user already
-  // chose for new sessions is the natural fallback, and it saves a required step.
   const settingsDefaultModel = useConfigStore((state) => state.settingsDefaultModel);
   const settingsDefaultVariant = useConfigStore((state) => state.settingsDefaultVariant);
-  const prefilledRef = React.useRef(false);
-  React.useEffect(() => {
-    if (prefilledRef.current || !loaded || !serverConfig || serverConfig.fallback) return;
-    const parsed = parseModelIdentifier(settingsDefaultModel);
-    // A default of Auto is what this fallback exists to resolve; nothing to prefill from it.
-    if (!parsed || isAutoModel(parsed.providerId, parsed.modelId)) return;
-    prefilledRef.current = true;
-    update((config) => (config.fallback ? config : {
-      ...config,
-      fallback: { model: { providerID: parsed.providerId, modelID: parsed.modelId }, variant: settingsDefaultVariant ?? null },
-    }));
-  // `update` is stable; the effect keys on what decides whether to prefill.
-  // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, serverConfig, settingsDefaultModel, settingsDefaultVariant]);
-
   const update = React.useCallback((mutate: (config: RoutingConfig) => RoutingConfig) => {
     setDraft((current) => {
       if (!current) return current;
@@ -298,6 +218,8 @@ export const RoutingPage: React.FC = () => {
       return next;
     });
   }, [flush]);
+
+  const chooseFallback = useFallbackPrefill(loaded, serverConfig, settingsDefaultModel, settingsDefaultVariant, update);
 
   const updateCategory = React.useCallback((id: string, patch: Partial<RoutingCategory>) => {
     update((config) => ({ ...config, categories: config.categories.map((category) => (category.id === id ? { ...category, ...patch } : category)) }));
@@ -353,7 +275,7 @@ export const RoutingPage: React.FC = () => {
   return (
     <SettingsPageLayout
       title={t('settings.page.routing.title')}
-      description={t('settings.page.routing.description')}
+      namedBySidebar
       showSaveStatus
     >
       {loadError ? <p className={SETTINGS_DESCRIPTION_CLASS}>{t('settings.routing.loadError', { error: loadError })}</p> : null}
@@ -361,7 +283,7 @@ export const RoutingPage: React.FC = () => {
         <p className={SETTINGS_DESCRIPTION_CLASS}>{t('settings.routing.unavailable')}</p>
       ) : (
         <>
-          <SettingsSection title={t('settings.routing.auto.title')} divider={false}>
+          <SettingsSection title={t('settings.routing.auto.title')}>
             <div className={SETTINGS_FIELDS_STACK_CLASS}>
               <JevAccessNote />
               <div className={SETTINGS_OPTION_STACK_CLASS}>
@@ -393,22 +315,10 @@ export const RoutingPage: React.FC = () => {
                 <ModelSelector
                   providerId={draft.fallback?.model.providerID ?? ''}
                   modelId={draft.fallback?.model.modelID ?? ''}
-                  onChange={(providerID, modelID) => update((config) => ({ ...config, fallback: { model: { providerID, modelID }, variant: null } }))}
-                  className={SETTINGS_CUSTOM_TRIGGER_CLASS}
+                  onChange={chooseFallback}
+                  variant={draft.fallback?.variant ?? undefined}
+                  onVariantChange={(variant) => update((config) => (config.fallback ? { ...config, fallback: { ...config.fallback, variant: variant ?? null } } : config))}
                   placeholder={t('settings.routing.model.placeholder')}
-                />
-              </SettingsFieldRow>
-              <SettingsFieldRow
-                settingsItem="routing.fallback-thinking"
-                label={t('settings.routing.auto.fallbackThinking')}
-                info={t('settings.routing.auto.fallbackThinkingInfo')}
-              >
-                <VariantSelect
-                  providerID={draft.fallback?.model.providerID}
-                  modelID={draft.fallback?.model.modelID}
-                  value={draft.fallback?.variant ?? null}
-                  onChange={(variant) => update((config) => (config.fallback ? { ...config, fallback: { ...config.fallback, variant } } : config))}
-                  ariaLabel={t('settings.routing.auto.fallbackThinking')}
                 />
               </SettingsFieldRow>
             </div>
@@ -417,7 +327,7 @@ export const RoutingPage: React.FC = () => {
           <SettingsSection title={t('settings.routing.categories.title')}>
             <div className={SETTINGS_FIELDS_STACK_CLASS}>
               <p className={SETTINGS_HELPER_CLASS}>{t('settings.routing.categories.description')}</p>
-              <div className="divide-y divide-border/40 border-y border-border/40">
+              <div className="divide-y divide-edge-muted border-y border-edge-muted">
                 {draft.categories.map((category) => (
                   <CategoryRow
                     key={category.id}

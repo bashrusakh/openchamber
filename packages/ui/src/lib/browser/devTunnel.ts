@@ -1,15 +1,5 @@
-/**
- * Makes a remote dev server browsable from the desktop app.
- *
- * A URL like `http://localhost:5173` means "this machine" to whoever resolves
- * it. When OpenChamber is running on another host, that is the wrong machine:
- * the dev server is on the host, the browser is here. The desktop shell binds
- * an equivalent local port and pipes it to the host, so the same page loads
- * from a real local origin with nothing rewritten.
- *
- * Everywhere else — local runtime, web, mobile — the URL is already correct and
- * is returned untouched.
- */
+import { z } from 'zod';
+
 import { invokeDesktopCommand, listenForDesktopRelayDevTunnels, postDesktopRelayDevTunnelMessage } from '@/lib/desktopNative';
 import { getRuntimeBearerTokenSync, getRuntimeExtraHeadersSync, refreshRuntimeUrlAuthToken } from '@/lib/runtime-auth';
 import { getActiveRelayTunnel, isRelayModeActive } from '@/lib/relay/runtime-tunnel';
@@ -17,24 +7,31 @@ import { openRuntimeWebSocket } from '@/lib/relay/runtime-socket';
 import type { RelayTunnelWebSocket } from '@/lib/relay/tunnel-client';
 import { getRuntimeApiBaseUrl, getRuntimeKey, isSshForwardedRuntime, subscribeRuntimeEndpointChanged } from '@/lib/runtime-switch';
 import { getRuntimeUrlResolver } from '@/lib/runtime-url';
-import { spaceIdOfDirectory } from '@/lib/spaces/space-route';
-import { DEV_TUNNEL_HOSTNAME, isLoopbackUrl } from './url';
+import { runtimeFetch } from '@/lib/runtime-fetch';
+import { isUpstreamKey, upstreamKeyOf, upstreamRootDirectory, type UpstreamKey } from '@/lib/locations/location';
+import { traitsOf } from '@/lib/locations/traits';
+import { DEV_TUNNEL_HOSTNAME, framableUrl, isLoopbackUrl } from './url';
+import { isCapacitorApp } from '@/lib/platform';
+import { openMobileDevTunnel, closeMobileDevTunnels } from './mobileDevTunnel';
+import { fetchDevServers } from './devServers';
 
 type TunnelResult = { localPort: number };
 
-/** Keyed by `${baseUrl}|${spaceId}|${port}`; the shell owns the real lifetime. */
 const localPortByTarget = new Map<string, number>();
-/** Reverse map, so a tunnel port never leaks into the address bar or storage. */
+const pendingMobilePorts = new Map<string, Promise<number>>();
+let mobileTunnelGeneration = 0;
 const originByLocalPort = new Map<number, string>();
 const relaySockets = new Map<string, RelayTunnelWebSocket>();
 const pendingRelayConnections = new Set<string>();
 
-/** The host's tunnel, or the one the host forwards into an isolated space. */
-const tunnelPath = (spaceId: string | null): string => (
-  spaceId ? `/api/spaces/${spaceId}/dev-tunnel` : '/api/dev-tunnel'
-);
+const tunnelPath = (upstream: UpstreamKey, port: number): string => {
+  const directory = upstreamRootDirectory(upstream);
+  return directory
+    ? `/api/dev-tunnel?port=${port}&directory=${encodeURIComponent(directory)}`
+    : `/api/dev-tunnel?port=${port}`;
+};
 
-const openRelayConnection = async (connectionId: string, remotePort: number, spaceId: string | null): Promise<void> => {
+const openRelayConnection = async (connectionId: string, remotePort: number, upstream: UpstreamKey): Promise<void> => {
   if (!getActiveRelayTunnel()) {
     pendingRelayConnections.delete(connectionId);
     postDesktopRelayDevTunnelMessage(connectionId, { type: 'close' });
@@ -42,7 +39,7 @@ const openRelayConnection = async (connectionId: string, remotePort: number, spa
   }
   await refreshRuntimeUrlAuthToken(getRuntimeApiBaseUrl());
   if (!pendingRelayConnections.has(connectionId) || !getActiveRelayTunnel()) return;
-  const url = getRuntimeUrlResolver().websocket(`${tunnelPath(spaceId)}?port=${remotePort}`);
+  const url = getRuntimeUrlResolver().websocket(tunnelPath(upstream, remotePort));
   const socket = openRuntimeWebSocket(url);
   relaySockets.set(connectionId, socket);
   socket.binaryType = 'arraybuffer';
@@ -56,7 +53,7 @@ const openRelayConnection = async (connectionId: string, remotePort: number, spa
   };
 };
 
-listenForDesktopRelayDevTunnels(({ connectionId, remotePort, spaceId, message }) => {
+listenForDesktopRelayDevTunnels(({ connectionId, remotePort, upstream, message }) => {
   switch (message.type) {
     case 'data': {
       const socket = relaySockets.get(connectionId);
@@ -69,8 +66,12 @@ listenForDesktopRelayDevTunnels(({ connectionId, remotePort, spaceId, message })
       relaySockets.delete(connectionId);
       return;
     case 'connect':
+      if (!isUpstreamKey(upstream)) {
+        postDesktopRelayDevTunnelMessage(connectionId, { type: 'close' });
+        return;
+      }
       pendingRelayConnections.add(connectionId);
-      void openRelayConnection(connectionId, remotePort, spaceId).catch(() => {
+      void openRelayConnection(connectionId, remotePort, upstream).catch(() => {
         pendingRelayConnections.delete(connectionId);
         postDesktopRelayDevTunnelMessage(connectionId, { type: 'close' });
       });
@@ -81,17 +82,11 @@ const isDesktopRuntime = (): boolean => (
   typeof window !== 'undefined' && Boolean(window.__OPENCHAMBER_ELECTRON__)
 );
 
-/** The local server's origin, as the desktop shell injected it; '' outside the shell. */
 const localOrigin = (): string => globalThis.window?.__OPENCHAMBER_LOCAL_ORIGIN__ ?? '';
 
-/**
- * True when the app is talking to an OpenChamber on another machine. A local
- * runtime resolves loopback URLs correctly on its own and must not be tunneled,
- * which would only add a hop. An SSH-forwarded remote runtime is loopback too,
- * but has a different origin from the desktop shell's own server.
- */
 const isRemoteRuntime = (baseUrl: string): boolean => {
   if (!baseUrl) return false;
+  if (isRelayModeActive()) return true;
   try {
     const parsed = new URL(baseUrl, typeof window !== 'undefined' ? window.location.href : undefined);
     const localOrigin = typeof window !== 'undefined' ? window.__OPENCHAMBER_LOCAL_ORIGIN__ : '';
@@ -103,40 +98,46 @@ const isRemoteRuntime = (baseUrl: string): boolean => {
   }
 };
 
-/**
- * True when a loopback URL of this directory cannot be reached from a browser
- * tab: it is on the OpenChamber machine, or inside an isolated space, whose
- * ports only the desktop's tunnel reaches. A tab's `localhost` is its own.
- */
 export const isRemoteWebLoopbackUrl = (url: string, directory?: string | null): boolean => {
   if (!url || isDesktopRuntime() || !isLoopbackUrl(url) || !globalThis.window) return false;
-  if (spaceIdOfDirectory(directory) !== null) return true;
+  if (traitsOf(directory).preview !== 'direct') return true;
   return isRemoteRuntime(getRuntimeApiBaseUrl() || globalThis.window.location.href);
 };
 
-/** True when the directory is an isolated space and this client has no tunnel into it. */
-export const isSpaceUnreachableFromHere = (directory: string | null | undefined): boolean => (
-  spaceIdOfDirectory(directory) !== null && !isDesktopRuntime()
+let hubRefusingThisBrowser: string | null = null;
+
+export const hubThatRefusedPreview = (): string | null => hubRefusingThisBrowser;
+
+const isHubOnThisComputer = (): boolean => (
+  Boolean(globalThis.window) && !isCapacitorApp() && hubRefusingThisBrowser === null
+  && !isRemoteRuntime(getRuntimeApiBaseUrl() || globalThis.window.location.href)
 );
+
+const opensMachinePreviewInThisBrowser = (directory: string | null | undefined): boolean => (
+  traitsOf(directory).preview === 'tunnel' && !isDesktopRuntime() && !isCapacitorApp()
+);
+
+export const tunnelsInThisBrowser = (url: string, directory?: string | null): boolean => (
+  isRemoteWebLoopbackUrl(url, directory) && (isCapacitorApp() || opensMachinePreviewInThisBrowser(directory))
+);
+
+export const isPreviewUnreachableFromHere = (directory: string | null | undefined): boolean => (
+  traitsOf(directory).preview !== 'direct' && !isDesktopRuntime() && !isCapacitorApp() && !opensMachinePreviewInThisBrowser(directory)
+);
+
+export const opensPreviewOutsideTheApp = (directory: string | null | undefined): boolean => {
+  const { preview } = traitsOf(directory);
+  return preview === 'direct' || (preview === 'tunnel' && isHubOnThisComputer());
+};
 
 export const resolveIframeBrowserUrl = (url: string, directory?: string | null): string => (
-  isRemoteWebLoopbackUrl(url, directory) ? '' : url
+  isRemoteWebLoopbackUrl(url, directory) ? '' : framableUrl(url)
 );
 
-/**
- * True when the desktop reaches the instance's dev servers through this
- * tunnel. Only loopback addresses can go through it: a named local address
- * (portless `https://auth.myapp.localhost`) resolves on this machine, and the
- * tunnel rewrites the host the name-based proxy routes on.
- */
 export const reachesDevServersThroughTunnel = (): boolean => (
   isDesktopRuntime() && isRemoteRuntime(getRuntimeApiBaseUrl())
 );
 
-/**
- * The port a loopback URL addresses, including the one it leaves implicit.
- * Both callers must agree on this: an omitted port is 80 or 443, not nothing.
- */
 const loopbackPort = (url: string): number => {
   try {
     const parsed = new URL(url);
@@ -147,11 +148,11 @@ const loopbackPort = (url: string): number => {
   }
 };
 
-const rewriteToLocalPort = (url: string, localPort: number): string => {
+const rewriteToLocalPort = (url: string, localPort: number, mobile = false): string => {
   try {
     const parsed = new URL(url);
     parsed.protocol = 'http:';
-    parsed.hostname = DEV_TUNNEL_HOSTNAME;
+    parsed.hostname = mobile ? '127.0.0.1' : DEV_TUNNEL_HOSTNAME;
     parsed.port = String(localPort);
     return parsed.toString();
   } catch {
@@ -167,51 +168,121 @@ const rememberOriginalOrigin = (url: string, localPort: number): void => {
   }
 };
 
-/** Thrown when a remote dev server exists but could not be reached from here. */
 export class DevTunnelUnavailableError extends Error {
-  constructor(message: string) {
+  readonly onlyOnHub: string | null;
+  readonly retryable: boolean;
+
+  constructor(message: string, { onlyOnHub = null, retryable = true }: { onlyOnHub?: string | null; retryable?: boolean } = {}) {
     super(message);
     this.name = 'DevTunnelUnavailableError';
+    this.onlyOnHub = onlyOnHub;
+    this.retryable = retryable && onlyOnHub === null;
   }
 }
 
-/**
- * Returns the URL the browser view should actually load.
- *
- * A failure to tunnel is reported rather than papered over. Loading the
- * original loopback URL instead would not be "the same outcome without this
- * mechanism": on a remote instance it changes which machine answers, so the
- * user would be shown whatever happens to run on that port here — possibly a
- * different application — under the address they asked for. The refusal is
- * often authoritative, too: discovery unavailable, port not offered,
- * authentication rejected. None of that should look like a page.
- */
-export const resolveBrowsableUrl = async (url: string, directory?: string | null): Promise<string> => {
-  if (!url || !isDesktopRuntime() || !isLoopbackUrl(url)) return url;
+const FINAL_LISTENER_REFUSALS = new Set([400, 403, 404]);
 
-  // A space's loopback is the space's, on a local instance as on a remote one:
-  // the port is inside the container, and only the tunnel reaches it. On the
-  // local instance the runtime base URL is empty, and the shell dials the
-  // local server's own origin, the one it injected.
-  const spaceId = spaceIdOfDirectory(directory);
-  const baseUrl = getRuntimeApiBaseUrl() || (spaceId !== null ? localOrigin() : '');
-  if (spaceId === null && !isRemoteRuntime(baseUrl)) return url;
+const previewListenerSchema = z.object({ url: z.string().url() });
+const domainLaunchSchema = z.object({ launchUrl: z.string().url() });
+const previewRefusalSchema = z.object({ code: z.literal('preview_not_local'), hub: z.string().min(1) });
+
+type PreviewListenerRequest = (directory: string, port: number) => Promise<Response>;
+
+const requestHubPreviewListener: PreviewListenerRequest = async (directory, port) => {
+  const response = await runtimeFetch('/api/openchamber/nodes/preview-listeners', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ directory, port }),
+  });
+  if (response.ok) await confirmMachinePort(`http://localhost:${port}`, directory, port);
+  return response;
+};
+
+const openHubPreviewListener = async (url: string, directory: string, port: number, request: PreviewListenerRequest): Promise<string> => {
+  const response = await request(directory, port).catch(() => null);
+  const body: unknown = response ? await response.json().catch(() => null) : null;
+  const refusal = response?.status === 403 ? previewRefusalSchema.safeParse(body) : null;
+  if (refusal?.success) {
+    hubRefusingThisBrowser = refusal.data.hub;
+    throw new DevTunnelUnavailableError(url, { onlyOnHub: refusal.data.hub });
+  }
+  const launch = response?.ok ? domainLaunchSchema.safeParse(body).data : null;
+  if (launch) {
+    const destination = new URL(launch.launchUrl);
+    if (destination.protocol !== 'https:' || destination.origin === window.location.origin || destination.username || destination.password) {
+      throw new DevTunnelUnavailableError(url, { retryable: false });
+    }
+    const original = new URL(url);
+    destination.searchParams.set('to', original.pathname + original.search + original.hash);
+    return destination.href;
+  }
+  const answer = response?.ok ? previewListenerSchema.safeParse(body) : null;
+  const localPort = answer?.success ? loopbackPort(answer.data.url) : 0;
+  if (!localPort) throw new DevTunnelUnavailableError(url, { retryable: !response || !FINAL_LISTENER_REFUSALS.has(response.status) });
+  rememberOriginalOrigin(url, localPort);
+  return rewriteToLocalPort(url, localPort);
+};
+
+const confirmMachinePort = async (url: string, directory: string, port: number) => {
+  const discovery = await fetchDevServers(undefined, directory);
+  if (discovery.kind !== 'ready' || !discovery.servers.some((server) => server.port === port)) {
+    throw new DevTunnelUnavailableError(url);
+  }
+};
+
+export const resolveBrowsableUrl = async (url: string, directory?: string | null, requestListener = requestHubPreviewListener): Promise<string> => {
+  if (directory && isLoopbackUrl(url) && opensMachinePreviewInThisBrowser(directory)) {
+    const port = loopbackPort(url);
+    if (port) return openHubPreviewListener(url, directory, port, requestListener);
+  }
+  if (!url || (!isDesktopRuntime() && !isCapacitorApp()) || !isLoopbackUrl(url)) return url;
+
+  const needsTunnel = traitsOf(directory).preview !== 'direct';
+  const baseUrl = getRuntimeApiBaseUrl() || (needsTunnel ? localOrigin() : '');
+  if (!needsTunnel && !isRemoteRuntime(baseUrl)) return url;
 
   const port = loopbackPort(url);
   if (!port) return url;
 
-  const key = `${baseUrl}|${spaceId ?? ''}|${port}`;
+  const upstream = upstreamKeyOf(directory);
+  if (directory && traitsOf(directory).preview === 'tunnel' && isCapacitorApp()) await confirmMachinePort(url, directory, port);
+  const key = `${baseUrl}|${upstream}|${port}`;
   const cached = localPortByTarget.get(key);
   if (cached) {
     rememberOriginalOrigin(url, cached);
-    return rewriteToLocalPort(url, cached);
+    return rewriteToLocalPort(url, cached, isCapacitorApp());
   }
 
   try {
+    if (isCapacitorApp()) {
+      let pendingPort = pendingMobilePorts.get(key);
+      if (!pendingPort) {
+        let openedPort = 0;
+        pendingPort = openMobileDevTunnel(tunnelPath(upstream, port), () => {
+          if (!openedPort || localPortByTarget.get(key) !== openedPort) return;
+          localPortByTarget.delete(key);
+          originByLocalPort.delete(openedPort);
+        }).then((value) => {
+          openedPort = value;
+          return value;
+        });
+        pendingMobilePorts.set(key, pendingPort);
+      }
+      try {
+        const generation = mobileTunnelGeneration;
+        const mobilePort = await pendingPort;
+        if (generation !== mobileTunnelGeneration) throw new DevTunnelUnavailableError(url);
+        localPortByTarget.set(key, mobilePort);
+        rememberOriginalOrigin(url, mobilePort);
+        return rewriteToLocalPort(url, mobilePort, true);
+      } finally {
+        if (pendingMobilePorts.get(key) === pendingPort) pendingMobilePorts.delete(key);
+      }
+    }
     const result = await invokeDesktopCommand<TunnelResult>('desktop_dev_tunnel_open', {
       baseUrl,
       port,
-      spaceId,
+      upstream,
       relay: isRelayModeActive(),
       targetKey: getRuntimeKey(),
       clientToken: getRuntimeBearerTokenSync(),
@@ -229,33 +300,22 @@ export const resolveBrowsableUrl = async (url: string, directory?: string | null
   }
 };
 
-/**
- * True when a loopback URL belongs to the machine OpenChamber runs on rather
- * than to this one.
- *
- * A page served through a tunnel can send the browser to another local port —
- * a docs server behind a dev gateway, an API on its own port — and that
- * navigation happens inside the view, where nothing resolved it. Without this
- * the address would be looked for on the user's own machine, where it is either
- * nothing at all or, worse, a different application.
- *
- * A URL already pointing at a tunnel's local port is not retargeted; that one
- * is this machine, deliberately.
- */
+export const canOpenFrameExternally = (address: string, loadedUrl: string, directory?: string | null): boolean => (
+  !(isCapacitorApp() && isRemoteWebLoopbackUrl(address, directory))
+  && (!tunnelsInThisBrowser(address, directory) || Boolean(loadedUrl))
+);
+
+export const frameExternalUrl = async (address: string, loadedUrl: string, directory?: string | null, requestListener = requestHubPreviewListener): Promise<string> => (
+  tunnelsInThisBrowser(address, directory) ? resolveBrowsableUrl(address, directory, requestListener) : loadedUrl || address
+);
+
 export const shouldTunnelLoopbackUrl = (url: string, directory?: string | null): boolean => {
   if (!url || !isDesktopRuntime() || !isLoopbackUrl(url)) return false;
-  if (spaceIdOfDirectory(directory) === null && !isRemoteRuntime(getRuntimeApiBaseUrl())) return false;
+  if (traitsOf(directory).preview === 'direct' && !isRemoteRuntime(getRuntimeApiBaseUrl())) return false;
   const port = loopbackPort(url);
   return port > 0 && !originByLocalPort.has(port);
 };
 
-/**
- * Maps a URL the view actually loaded back to the address the user asked for.
- *
- * Without this the tunnel's random local port would show up in the address bar
- * and, worse, be persisted as the tab's target — a port that means nothing
- * after a restart.
- */
 export const toDisplayUrl = (url: string): string => {
   if (!url) return url;
   try {
@@ -269,19 +329,17 @@ export const toDisplayUrl = (url: string): string => {
   }
 };
 
-/**
- * Forgets cached tunnels. Cache entries are keyed by runtime base URL, so a
- * switch does not make them wrong — but the shell's listeners belong to the
- * previous endpoint, and holding their ports would keep resolving URLs to a
- * host the user has left.
- */
 const resetDevTunnelCache = (): void => {
+  hubRefusingThisBrowser = null;
   localPortByTarget.clear();
+  pendingMobilePorts.clear();
+  mobileTunnelGeneration += 1;
   originByLocalPort.clear();
   pendingRelayConnections.clear();
   for (const socket of relaySockets.values()) socket.close();
   relaySockets.clear();
-  void invokeDesktopCommand('desktop_relay_dev_tunnel_close_all').catch(() => {});
+  closeMobileDevTunnels();
+  if (isDesktopRuntime()) void invokeDesktopCommand('desktop_relay_dev_tunnel_close_all').catch(() => {});
 };
 
 if (typeof window !== 'undefined') {

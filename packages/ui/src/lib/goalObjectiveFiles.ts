@@ -2,35 +2,40 @@ import { z } from 'zod';
 import { runtimeFetch } from '@/lib/runtime-fetch';
 
 const ObjectiveResponseSchema = z.object({ content: z.string() });
+const CheckedWriteSchema = z.object({ goalId: z.string() });
 
-// File-backed goal objectives: the text lives in a server-side file keyed by
-// the session id (one goal per session; a new goal overwrites the old file).
-// The metadata only carries an `objectiveFile: true` flag so it stays light
-// for session.updated fanout.
 
 const objectiveUrl = (sessionId: string): string =>
   `/api/goals/objective/${encodeURIComponent(sessionId)}`;
 
-/** Write the session's objective file; false when the write did not land. */
-export async function writeGoalObjectiveFile(sessionId: string, content: string): Promise<boolean> {
+const putObjective = async (sessionId: string, body: { content: string; goalId?: string }) => {
   try {
-    const response = await runtimeFetch(objectiveUrl(sessionId), {
+    return await runtimeFetch(objectiveUrl(sessionId), {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content }),
+      body: JSON.stringify(body),
     });
-    return response.ok;
   } catch {
-    return false;
+    return null;
   }
+};
+
+export async function writeGoalObjectiveFile(sessionId: string, content: string): Promise<boolean> {
+  return Boolean((await putObjective(sessionId, { content }))?.ok);
 }
 
-/** Best-effort delete; a failure leaves an orphaned file the next goal overwrites. */
+export async function writeEditedGoalObjectiveFile(sessionId: string, content: string, goalId: string): Promise<'checked' | 'written' | 'refused' | 'failed'> {
+  const response = await putObjective(sessionId, { content, goalId });
+  if (response?.status === 409) return 'refused';
+  if (!response?.ok) return 'failed';
+  const checked = CheckedWriteSchema.safeParse(await response.json().catch(() => null));
+  return checked.success && checked.data.goalId === goalId ? 'checked' : 'written';
+}
+
 export function deleteGoalObjectiveFile(sessionId: string): void {
   void runtimeFetch(objectiveUrl(sessionId), { method: 'DELETE' }).catch(() => undefined);
 }
 
-/** Fetch the file-backed objective text; null when unavailable. */
 export async function fetchGoalObjectiveContent(sessionId: string): Promise<string | null> {
   try {
     const response = await runtimeFetch(objectiveUrl(sessionId));

@@ -31,9 +31,26 @@ const COMMENT_INPUTS: Array<{ name: string; file: string; handler: string; guard
     guard: /isIMECompositionEvent\(event\)\) return;/,
   },
   {
-    name: 'issues and PRs board reply',
-    file: 'components/sourceBoard/SourceBoardReply.tsx',
-    handler: 'const onKeyDown',
+    // Mobile selection comment: the shell replaces the composer, so its Enter
+    // attaches the comment (with "Return key sends" on) rather than sending.
+    name: 'mobile selection comment',
+    file: 'components/chat/composer/comment/MobileCommentComposer.tsx',
+    handler: 'const handleKeyDown',
+    guard: /isIMECompositionEvent\(event\)\) return false;/,
+  },
+  {
+    // Host text fields the reference previews and the board show: a description
+    // or comment edit, a thread reply, and the board's comment box.
+    name: 'reference markdown editor',
+    file: 'components/references/ReferenceMarkdownEditor.tsx',
+    handler: 'const handleKeyDown',
+    guard: /isIMECompositionEvent\(event\)\) return false;/,
+  },
+  {
+    // The comment attached to a marked quote in a message.
+    name: 'quote mark comment',
+    file: 'components/chat/message/ChatQuoteMarkPopover.tsx',
+    handler: 'onKeyDown={(event) => {',
     guard: /isIMECompositionEvent\(event\)\) return;/,
   },
   {
@@ -71,8 +88,8 @@ describe('comment inputs ignore IME composition keystrokes', () => {
 
 describe('comment surfaces type into the guarded comment field', () => {
   for (const file of [
-    'components/chat/message/TextSelectionMenu.tsx',
-    'components/chat/composer/ui/ComposerContextChips.tsx',
+    'components/chat/message/SelectionCommentInput.tsx',
+    'components/chat/composer/ui/ComposerContextRows.tsx',
   ]) {
     test(file, () => {
       const source = readFileSync(join(srcDir, file), 'utf-8');

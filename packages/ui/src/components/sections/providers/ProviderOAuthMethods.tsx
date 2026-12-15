@@ -1,93 +1,91 @@
 import React from 'react';
-import type { FormField, FormValue } from '@opencode/client';
+import type { FormField, FormValue } from '@/lib/opencode/model';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { toast } from '@/components/ui';
-import { Icon } from '@/components/icon/Icon';
+import { Spinner } from '@/components/ui/spinner';
 import { useI18n, type I18nKey } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { openExternalUrl } from '@/lib/url';
-import { opencodeClient } from '@/lib/opencode/client';
+import { normalizeOpencodeError } from '@/lib/opencode/client';
+import { getIntegrationClient } from '@/lib/opencode/integration-catalog';
+import { nodeIdOfLocation, remoteDirectoryHeaders } from '@/lib/locations/location';
+import { runtimeFetch } from '@/lib/runtime-fetch';
+import { isAmbiguousTransportFailure } from '@/lib/relay/transport-error';
+import { delay } from '@/lib/timing/delay';
 import {
   collectFieldAnswer,
   defaultFieldValues,
   describeOAuthError,
   extractUserCode,
   fieldLabel,
+  loopbackCallbackMode,
   firstUnansweredField,
   isAnswerableField,
   shouldOpenAuthorizationUrl,
+  startMachineSignIn,
   type OAuthAttempt,
 } from './provider-oauth';
 import { ProviderFormFields } from './ProviderFormFields';
 import type { SignInMethod } from './providerAuth';
 
 interface ProviderOAuthMethodsProps {
-  /** The integration that owns these methods; it shares the provider's id. */
   integrationId: string;
   methods: SignInMethod[];
-  /** Called once a credential has been stored, so the caller can reload providers. */
   onConnected: () => void | Promise<void>;
-  /**
-   * Location the integration belongs to. Provider integrations are global;
-   * an MCP server's OAuth integration exists only in the Location whose config
-   * declares the server, so its requests must resolve that directory.
-   */
   directory?: string | null;
-  /** Layout only — the caller owns separation from whatever sits above. */
+  label?: string;
   className?: string;
-  /** Start the only sign-in method on mount, for a sign-in the user just asked for elsewhere. */
   autoStart?: boolean;
+  showMethodLabels?: boolean;
+  connectLabel?: string;
+  showStartButton?: boolean;
+  onActiveChange?: (active: boolean) => void;
+  onCancel?: () => void;
 }
 
 type Flow =
   | { phase: 'idle' }
   | { phase: 'prompting'; methodID: string; fields: FormField[]; error: string | null }
   | { phase: 'connecting'; methodID: string }
-  /** `auto`: the attempt is polled until the browser sign-in finishes. */
   | { phase: 'waiting'; methodID: string; attempt: OAuthAttempt }
-  /** `code`: waiting for the user to paste a code out of the browser. */
   | { phase: 'awaitingCode'; methodID: string; attempt: OAuthAttempt; submitting: boolean }
   | { phase: 'failed'; methodID: string; message: string };
 
 const IDLE: Flow = { phase: 'idle' };
 
-/** How often an `auto` attempt is re-checked while the user signs in. */
 const STATUS_POLL_INTERVAL_MS = 1500;
+const MAX_STATUS_POLL_RETRY_INTERVAL_MS = 12000;
 
-/**
- * Sign-in for a provider's OAuth and external-credential methods.
- *
- * For OAuth, the mode reported by `integration.oauth.connect` drives
- * everything: `auto` polls `integration.oauth.status` until the attempt
- * completes, `code` collects a pasted code and calls
- * `integration.oauth.complete`. See `provider-oauth.ts`. An external method
- * (an Azure CLI login, an AWS profile) only needs its form answered:
- * `integration.connect.external` stores a reference to credentials managed
- * outside OpenCode, so there is no attempt to follow.
- *
- * Only one method can run at a time, and an abandoned attempt is cancelled
- * upstream on unmount so it cannot linger until it expires. Mount this with
- * `key={integrationId}` so switching providers starts from a clean flow.
- */
 export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
   integrationId,
   methods,
   onConnected,
   directory,
+  label,
   className,
   autoStart = false,
+  showMethodLabels = true,
+  connectLabel,
+  showStartButton = true,
+  onActiveChange,
+  onCancel,
 }) => {
   const { t } = useI18n();
-  const sdk = React.useCallback(
-    () => (directory ? opencodeClient.getScopedSdkClient(directory) : opencodeClient.getSdkClient()),
+  const client = React.useMemo(
+    () => getIntegrationClient(directory),
     [directory],
   );
+  const sdk = React.useCallback(() => client, [client]);
   const [flow, setFlow] = React.useState<Flow>(IDLE);
   const [fieldValues, setFieldValues] = React.useState<Record<string, FormValue>>({});
   const [codeInput, setCodeInput] = React.useState('');
-  /** Set while a poll loop is live; clearing it stops the loop at its next tick. */
+  const [redirectInput, setRedirectInput] = React.useState('');
+  const [redirectSubmit, setRedirectSubmit] = React.useState<{ submitting: boolean; error: string | null }>({
+    submitting: false,
+    error: null,
+  });
   const activeAttemptRef = React.useRef<string | null>(null);
 
   const cancelAttempt = React.useCallback((attemptID: string) => {
@@ -97,12 +95,24 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
       .catch(() => undefined);
   }, [integrationId, sdk]);
 
-  React.useEffect(() => () => {
-    const pending = activeAttemptRef.current;
-    if (pending) cancelAttempt(pending);
+  const unmountedRef = React.useRef(false);
+  React.useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      const pending = activeAttemptRef.current;
+      if (pending) cancelAttempt(pending);
+    };
   }, [cancelAttempt]);
 
   const activeMethodID = flow.phase === 'idle' ? null : flow.methodID;
+
+  const signInActive = flow.phase !== 'idle' && flow.phase !== 'failed';
+  React.useEffect(() => {
+    if (!signInActive || !onActiveChange) return undefined;
+    onActiveChange(true);
+    return () => onActiveChange(false);
+  }, [signInActive, onActiveChange]);
   const busy = flow.phase === 'connecting'
     || flow.phase === 'waiting'
     || (flow.phase === 'awaitingCode' && flow.submitting);
@@ -130,20 +140,16 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
     setFlow({ phase: 'failed', methodID, message: describeOAuthError(error, t, fallbackKey) });
   };
 
-  /**
-   * Polls an `auto` attempt to completion. Never throws: the user already has
-   * control in the browser, so a failure here is a flow state, not an exception
-   * to unwind. Stops as soon as the attempt is no longer the active one, which
-   * is how cancel and unmount tear it down.
-   */
-  const pollAttempt = async (methodID: string, attemptID: string) => {
+  const pollAttempt = async (methodID: string, { attemptID, paste }: OAuthAttempt) => {
     const client = sdk();
+    let pollInterval = STATUS_POLL_INTERVAL_MS;
     while (activeAttemptRef.current === attemptID) {
-      await new Promise((resolve) => setTimeout(resolve, STATUS_POLL_INTERVAL_MS));
+      await delay(pollInterval);
       if (activeAttemptRef.current !== attemptID) return;
       try {
         const { data: status } = await client.integration.oauth.status({ integrationID: integrationId, attemptID });
         if (activeAttemptRef.current !== attemptID) return;
+        pollInterval = STATUS_POLL_INTERVAL_MS;
         if (status.status === 'complete') {
           await succeed();
           return;
@@ -155,6 +161,10 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
         }
       } catch (error) {
         if (activeAttemptRef.current !== attemptID) return;
+        if (paste && isAmbiguousTransportFailure(normalizeOpencodeError('integration.oauth.status', error))) {
+          pollInterval = Math.min(pollInterval * 2, MAX_STATUS_POLL_RETRY_INTERVAL_MS);
+          continue;
+        }
         fail(methodID, error, 'settings.providers.page.toast.oauthCompleteFailed');
         return;
       }
@@ -164,7 +174,6 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
   const runExternalConnect = async (methodID: string, answer: Record<string, FormValue>) => {
     setFlow({ phase: 'connecting', methodID });
     try {
-      // OpenCode refuses an answer for a method without a form, even an empty one.
       await sdk().integration.connect.external({
         integrationID: integrationId,
         methodID,
@@ -186,23 +195,33 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
 
     let attempt: OAuthAttempt;
     try {
-      const { data } = await sdk().integration.oauth.connect({
+      const { data } = directory && nodeIdOfLocation(directory) ? await startMachineSignIn(directory, integrationId, method.id, answer) : await sdk().integration.oauth.connect({
         integrationID: integrationId,
         methodID: method.id,
+        label: label || undefined,
         ...(Object.keys(answer).length > 0 ? { answer } : {}),
       });
-      attempt = { attemptID: data.attemptID, mode: data.mode, url: data.url, instructions: data.instructions };
+      attempt = {
+        attemptID: data.attemptID,
+        mode: data.mode,
+        url: data.url,
+        instructions: data.instructions,
+        paste: data.paste === true,
+        machineCallback: 'machineCallback' in data && data.machineCallback === true,
+        machineOnly: !!nodeIdOfLocation(directory) && loopbackCallbackMode(data.url) === 'fragment',
+      };
     } catch (error) {
       fail(method.id, error, 'settings.providers.page.toast.oauthStartFailed');
       return;
     }
 
+    if (unmountedRef.current) {
+      cancelAttempt(attempt.attemptID);
+      return;
+    }
     activeAttemptRef.current = attempt.attemptID;
 
-    // Claude Code CLI owns its OAuth flow and opens the browser itself. Its
-    // integration URL is informational only; opening it creates a misleading
-    // docs tab alongside the real sign-in page.
-    if (shouldOpenAuthorizationUrl(integrationId, attempt.url)) {
+    if (!attempt.machineOnly && shouldOpenAuthorizationUrl(integrationId, attempt.url)) {
       void openExternalUrl(attempt.url);
     }
 
@@ -212,8 +231,10 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
       return;
     }
 
+    setRedirectInput('');
+    setRedirectSubmit({ submitting: false, error: null });
     setFlow({ phase: 'waiting', methodID: method.id, attempt });
-    await pollAttempt(method.id, attempt.attemptID);
+    await pollAttempt(method.id, attempt);
   };
 
   const beginConnect = (method: SignInMethod) => {
@@ -231,7 +252,6 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
     if (!autoStart || autoStartedRef.current || methods.length !== 1) return;
     autoStartedRef.current = true;
     beginConnect(methods[0]);
-    // Once per mount: a later render must not restart a sign-in the user cancelled.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoStart, methods]);
 
@@ -259,6 +279,7 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
       return;
     }
     const { methodID, attempt } = flow;
+    setCodeInput('');
     setFlow({ ...flow, submitting: true });
     try {
       await sdk().integration.oauth.complete({
@@ -267,17 +288,49 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
         code,
       });
       await succeed();
-    } catch (error) {
-      fail(methodID, error, 'settings.providers.page.toast.oauthCompleteFailed');
+    } catch {
+      activeAttemptRef.current = null;
+      setFlow({ phase: 'failed', methodID, message: t('settings.providers.page.toast.oauthCompleteFailed') });
     }
   };
 
-  /** Drops the attempt upstream so a half-finished sign-in cannot be resumed by accident. */
+  const submitRedirect = async () => {
+    if (flow.phase !== 'waiting') return;
+    const address = redirectInput.trim();
+    if (!address) return;
+    const { attemptID } = flow.attempt;
+    setRedirectInput('');
+    if (nodeIdOfLocation(directory) && URL.parse(address)?.hash) {
+      setFlow({ ...flow, attempt: { ...flow.attempt, machineOnly: true } });
+      return;
+    }
+    setRedirectSubmit({ submitting: true, error: null });
+    try {
+      if (directory && flow.attempt.machineCallback) {
+        const response = await runtimeFetch(`/api/integration/${encodeURIComponent(integrationId)}/connect/oauth/${encodeURIComponent(attemptID)}/callback`, {
+          method: 'POST', headers: { ...remoteDirectoryHeaders(directory), 'Content-Type': 'application/json' }, body: JSON.stringify({ code: address }),
+        });
+        if (!response.ok) throw new Error('Callback refused');
+      } else {
+        await sdk().integration.oauth.complete({ integrationID: integrationId, attemptID, code: address });
+      }
+    } catch {
+      if (activeAttemptRef.current !== attemptID) return;
+      setRedirectSubmit({
+        submitting: false,
+        error: t('settings.providers.page.toast.oauthCompleteFailed'),
+      });
+    }
+  };
+
   const cancel = () => {
+    setCodeInput('');
+    setRedirectInput('');
     if (flow.phase === 'waiting' || flow.phase === 'awaitingCode') {
       cancelAttempt(flow.attempt.attemptID);
     }
     setFlow(IDLE);
+    onCancel?.();
   };
 
   const renderAttemptDetails = (attempt: OAuthAttempt) => {
@@ -322,14 +375,14 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
               className="text-xs text-muted-foreground"
             />
             <div className="flex gap-1 shrink-0">
-              <Button
+              {!attempt.machineOnly && <Button
                 variant="outline"
                 size="xs"
                 className="!font-normal"
                 onClick={() => void openExternalUrl(attempt.url)}
               >
                 {t('settings.providers.page.actions.open')}
-              </Button>
+              </Button>}
               <Button
                 variant="outline"
                 size="xs"
@@ -356,18 +409,20 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
 
         return (
           <div key={method.id} className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="typography-ui-label text-foreground">{method.label}</div>
-              <Button
-                variant="outline"
-                size="xs"
-                className="!font-normal shrink-0"
-                onClick={() => beginConnect(method)}
-                disabled={busy}
-              >
-                {t('settings.providers.page.actions.connect')}
-              </Button>
-            </div>
+            {showStartButton ? (
+              <div className="flex items-center justify-between gap-2">
+                {showMethodLabels ? <div className="typography-ui-label text-foreground">{method.label}</div> : null}
+                <Button
+                  variant="outline"
+                  size="xs"
+                  className="!font-normal shrink-0"
+                  onClick={() => beginConnect(method)}
+                  disabled={busy}
+                >
+                  {connectLabel ?? t('settings.providers.page.actions.connect')}
+                </Button>
+              </div>
+            ) : null}
 
             {isActive && flow.phase === 'prompting' && (
               <div className="space-y-3">
@@ -377,7 +432,7 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
                   onChange={(key, value) => setFieldValues((prev) => ({ ...prev, [key]: value }))}
                 />
                 {flow.error && (
-                  <p className="typography-meta text-[var(--status-error)]">{flow.error}</p>
+                  <p dir="auto" className="typography-meta text-[var(--status-error)]">{flow.error}</p>
                 )}
                 <div className="flex items-center gap-2">
                   <Button size="xs" className="!font-normal" onClick={() => submitFields(method)}>
@@ -392,7 +447,7 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
 
             {isActive && flow.phase === 'connecting' && (
               <p className="typography-meta text-muted-foreground flex items-center gap-2">
-                <Icon name="loader" className="h-3.5 w-3.5 animate-spin" />
+                <Spinner className="h-3.5 w-3.5" />
                 {method.type === 'external'
                   ? t('settings.providers.page.auth.external.connecting')
                   : t('settings.providers.page.auth.oauth.starting')}
@@ -404,7 +459,7 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
                 {renderAttemptDetails(flow.attempt)}
                 <div className="flex items-center justify-between gap-2">
                   <p className="typography-meta text-muted-foreground flex items-center gap-2">
-                    <Icon name="loader" className="h-3.5 w-3.5 animate-spin" />
+                    <Spinner className="h-3.5 w-3.5" />
                     {t('settings.providers.page.auth.oauth.waiting')}
                   </p>
                   <Button variant="ghost" size="xs" className="!font-normal shrink-0" onClick={cancel}>
@@ -412,8 +467,39 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
                   </Button>
                 </div>
                 <p className="typography-meta text-muted-foreground">
-                  {t('settings.providers.page.auth.oauth.waitingHint')}
+                  {t(flow.attempt.machineOnly ? 'settings.providers.page.auth.oauth.onMachine' : 'settings.providers.page.auth.oauth.waitingHint')}
                 </p>
+                {flow.attempt.paste && !flow.attempt.machineOnly && (
+                  <div className="space-y-2">
+                    <p className="typography-meta text-muted-foreground">
+                      {t('settings.providers.page.auth.oauth.pasteRedirectHint')}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        value={redirectInput}
+                        onChange={(event) => setRedirectInput(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') void submitRedirect();
+                        }}
+                        placeholder={t('settings.providers.page.auth.oauth.pasteRedirectPlaceholder')}
+                        aria-label={t('settings.providers.page.auth.oauth.pasteRedirectPlaceholder')}
+                        className="font-mono text-xs"
+                        disabled={redirectSubmit.submitting}
+                      />
+                      <Button
+                        size="xs"
+                        className="!font-normal shrink-0"
+                        onClick={() => void submitRedirect()}
+                        disabled={redirectSubmit.submitting || redirectInput.trim().length === 0}
+                      >
+                        {t('settings.providers.page.actions.complete')}
+                      </Button>
+                    </div>
+                    <p className="typography-meta min-h-[1lh] text-[var(--status-error)]">
+                      {redirectSubmit.error}
+                    </p>
+                  </div>
+                )}
               </div>
             )}
 
@@ -456,15 +542,29 @@ export const ProviderOAuthMethods: React.FC<ProviderOAuthMethodsProps> = ({
 
             {isActive && flow.phase === 'failed' && (
               <div className="space-y-2">
-                <p className="typography-meta text-[var(--status-error)]">{flow.message}</p>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  className="!font-normal"
-                  onClick={() => beginConnect(method)}
-                >
-                  {t('settings.providers.page.actions.tryAgain')}
-                </Button>
+                <p dir="auto" className="typography-meta text-[var(--status-error)]">{flow.message}</p>
+                {showStartButton || onCancel ? (
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      className="!font-normal"
+                      onClick={() => beginConnect(method)}
+                    >
+                      {t('settings.providers.page.actions.tryAgain')}
+                    </Button>
+                    {onCancel ? (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="!font-normal"
+                        onClick={cancel}
+                      >
+                        {t('settings.providers.page.actions.cancel')}
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             )}
           </div>

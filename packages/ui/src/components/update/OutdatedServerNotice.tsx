@@ -12,12 +12,6 @@ type UpdateOffer =
   | { kind: 'available'; info: UpdateInfo }
   | { kind: 'manual'; info: UpdateInfo | null; error: string | null };
 
-/**
- * The connected server runs an OpenChamber this app cannot use. Offers the
- * server's own update through its update route, over the transport the app
- * already uses for it, so a relay or tunnel host can be updated from here too.
- * A server that cannot update itself gets the command to run on it.
- */
 export function OutdatedServerNotice({ version }: { version: string }) {
   const { t } = useI18n();
   const [offer, setOffer] = React.useState<UpdateOffer>({ kind: 'idle' });
@@ -40,8 +34,8 @@ export function OutdatedServerNotice({ version }: { version: string }) {
   return (
     <div className="flex w-full flex-col items-center gap-3">
       <div className="flex flex-col gap-2">
-        <h1 className="typography-title text-foreground">{t('startup.serverOutdated.title')}</h1>
-        <p className="typography-body text-muted-foreground">{t('startup.serverOutdated.description', { version })}</p>
+        <h1 className="typography-h1 text-foreground">{t('startup.serverOutdated.title')}</h1>
+        <p className="typography-markdown text-muted-foreground">{t('startup.serverOutdated.description', { version })}</p>
       </div>
       <Button type="button" onClick={() => void checkServer()} disabled={offer.kind === 'checking'}>
         <Icon name={offer.kind === 'checking' ? 'loader' : 'download'} className={offer.kind === 'checking' ? 'size-4 animate-spin' : 'size-4'} />
@@ -52,15 +46,23 @@ export function OutdatedServerNotice({ version }: { version: string }) {
           {!manual.info?.available && (
             <p className="typography-meta text-[var(--status-error)]">{t('startup.serverOutdated.noUpdate')}</p>
           )}
-          {manual.error && <p className="typography-meta text-muted-foreground">{manual.error}</p>}
-          {manual.info?.installBlocked === 'desktop-host' ? (
+          {manual.error && <p dir="auto" className="typography-meta text-muted-foreground">{manual.error}</p>}
+          {manual.info?.installBlocked === 'opencode-version' ? (
+            <p className="typography-meta text-[var(--status-warning)]">
+              {t('updateDialog.openCodeTooOld', {
+                version: manual.info.version || '',
+                required: manual.info.requiredOpenCodeVersion || '',
+                current: manual.info.openCodeVersion || '',
+              })}
+            </p>
+          ) : manual.info?.installBlocked === 'desktop-host' ? (
             <p className="typography-meta text-muted-foreground">
               {t('updateDialog.desktopHostInstall', { version: manual.info.version || '' })}
             </p>
           ) : (
             <>
               <p className="typography-meta text-muted-foreground">{t('onboarding.desktopRecovery.remoteIncompatible.manualUpdate')}</p>
-              <code className="block select-text rounded-md bg-[var(--surface-muted)] px-3 py-2 font-mono text-sm text-foreground">{manualCommand}</code>
+              <code dir="ltr" className="block select-text rounded-md bg-[var(--surface-muted)] px-3 py-2 font-mono text-sm text-foreground">{manualCommand}</code>
             </>
           )}
         </div>

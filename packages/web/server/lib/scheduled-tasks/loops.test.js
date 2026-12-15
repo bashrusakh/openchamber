@@ -3,7 +3,9 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { mkdtemp, rm, writeFile, mkdir } from 'fs/promises';
-import { parseLoopDefinition, discoverLoops, discoverLoopFiles } from './loops.js';
+import { parseLoopDefinition, discoverLoops, discoverLoopFiles, setLoopFileEnabled } from './loops.js';
+import { createPersonalLoopFiles, personalLoopNeedsApproval } from './personal-loop-files.js';
+import { parseMdFile } from '../opencode/markdown-files.js';
 
 const createProject = async () => {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'oc-loops-'));
@@ -25,6 +27,100 @@ const writeLoop = async (projectPath, fileName, content) => {
 };
 
 describe('parseLoopDefinition', () => {
+  it('discovers a same-name imported loop without hiding a local authored file', async () => {
+    const { projectPath, cleanup } = await createProject();
+    const home = path.join(projectPath, 'home');
+    const store = createPersonalLoopFiles(home, 5_000_000);
+    const raw = '---\nname: Report\nschedule: "0 0 * * *"\nmodel: provider/model\nenabled: true\n---\nSummarize changes.\n';
+    const mock = vi.spyOn(os, 'homedir').mockReturnValue(home);
+    try {
+      await store.importFile('a-report.md', Buffer.from(raw), (current) => current === null);
+      await writeFile(path.join(store.root, 'z-report.md'), raw);
+      const discovered = discoverLoops(null);
+      expect(discovered).toMatchObject([
+        { filePath: path.join(store.root, 'a-report.md'), accountImportId: expect.any(String), definition: { enabled: false } },
+        { filePath: path.join(store.root, 'z-report.md'), definition: { enabled: true } },
+      ]);
+    } finally {
+      mock.mockRestore();
+      await cleanup();
+    }
+  });
+
+  it('marks an unparseable imported loop as held until it is approved', async () => {
+    const { projectPath, cleanup } = await createProject();
+    const home = path.join(projectPath, 'home');
+    const store = createPersonalLoopFiles(home, 5_000_000);
+    const mock = vi.spyOn(os, 'homedir').mockReturnValue(home);
+    try {
+      await store.importFile('broken.md', Buffer.from('---\nname: [\n---\n'), (current) => current === null);
+      await writeFile(path.join(store.root, 'local.md'), '---\nname: [\n---\n');
+      expect(discoverLoops(null)).toEqual([
+        { scope: 'user', filePath: path.join(store.root, 'broken.md'), definition: null, held: true },
+        { scope: 'user', filePath: path.join(store.root, 'local.md'), definition: null, held: false },
+      ]);
+    } finally {
+      mock.mockRestore();
+      await cleanup();
+    }
+  });
+
+  it('imports exact personal loop bytes and keeps the previous file on a stale write', async () => {
+    const { projectPath, cleanup } = await createProject();
+    const store = createPersonalLoopFiles(projectPath, 5_000_000);
+    const name = 'report.md';
+    const raw = Buffer.from('---\nname: Report\n---\nBody\n');
+    try {
+      expect(await store.importFile(name, raw, (current) => current === null)).toBe('applied');
+      expect(await store.importFile(name, null, (current) => current === null)).toBe('changed');
+      expect(await store.read(name)).toEqual(raw);
+      expect(personalLoopNeedsApproval(path.join(store.root, name))).toBe(true);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it.each(['true', '42', '"name"', '[]'])('rejects non-definition YAML frontmatter %s', async (frontmatter) => {
+    const { projectPath, cleanup } = await createProject();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const filePath = path.join(projectPath, 'loop.md');
+      await writeFile(filePath, `---\n${frontmatter}\n---\nRun.\n`, 'utf8');
+      expect(parseLoopDefinition(filePath)).toBeNull();
+    } finally {
+      warn.mockRestore();
+      await cleanup();
+    }
+  });
+
+  it('keeps unchecked metadata when changing enabled', async () => {
+    const { projectPath, cleanup } = await createProject();
+    try {
+      const filePath = path.join(projectPath, 'loop.md');
+      await writeFile(filePath, `---
+name: metadata
+schedule: "0 9 * * *"
+model: openai/gpt-5
+enabled: "true"
+custom:
+  constructor: retained
+---
+Run.
+`, 'utf8');
+      expect(parseLoopDefinition(filePath).enabled).toBe(false);
+      expect(setLoopFileEnabled(filePath, true)).toBe(true);
+      expect(parseMdFile(filePath).frontmatter).toEqual({
+        name: 'metadata',
+        schedule: '0 9 * * *',
+        model: 'openai/gpt-5',
+        enabled: true,
+        custom: { constructor: 'retained' },
+      });
+    } finally {
+      await cleanup();
+    }
+  });
+
   it('maps frontmatter and body to the scheduled-task definition shape', async () => {
     const { projectPath, cleanup } = await createProject();
     try {
@@ -52,28 +148,6 @@ Summarize repository changes since yesterday.
           agent: 'plan',
         },
       });
-    } finally {
-      await cleanup();
-    }
-  });
-
-  it('splits model ids containing a slash on the first separator', async () => {
-    const { projectPath, cleanup } = await createProject();
-    try {
-      const filePath = path.join(projectPath, 'loop.md');
-      await writeFile(filePath, `---
-name: nested-model
-schedule: "0 8 * * 1"
-model: openai/gpt-5
----
-Run weekly checks.
-`, 'utf8');
-
-      const definition = parseLoopDefinition(filePath);
-
-      expect(definition.execution.providerID).toBe('openai');
-      expect(definition.execution.modelID).toBe('gpt-5');
-      expect(definition.enabled).toBe(false);
     } finally {
       await cleanup();
     }

@@ -8,37 +8,35 @@ const SWATCH_CLASS = 'flex h-6 w-6 shrink-0 items-center justify-center rounded-
 const SELECTED_CLASS = 'ring-2 ring-foreground ring-offset-2 ring-offset-background';
 
 type SettingsColorFieldLabels = {
-  /** What an empty value means for this setting ("Automatic", "No color"). */
   empty: string;
   swatch: (color: string) => string;
   custom: string;
   hex: string;
 };
 
-/**
- * A user colour stored as six-digit hex: empty, one of the presets, or a
- * custom colour from the system picker with its hex editable next to it.
- * `legacy` is a stored value the field cannot express as hex (a project
- * colour saved by an older build as a theme key); it shows as a selected
- * swatch painted with `legacyCss` until the user picks something else.
- */
+type SettingsColorPreset = { value: string; paint: string; title: string; label: string };
+
 export const SettingsColorField: React.FC<{
   value: string;
   onChange: (value: string) => void;
   labels: SettingsColorFieldLabels;
   legacyCss?: string | null;
-}> = ({ value, onChange, labels, legacyCss = null }) => {
+  presets?: readonly SettingsColorPreset[];
+  hexAlways?: boolean;
+}> = ({ value, onChange, labels, legacyCss = null, presets, hexAlways = false }) => {
   const selected = value.toLowerCase();
-  const isPreset = COLOR_PRESETS.some((color) => color === selected);
-  const isLegacy = selected !== '' && !isHexColor(selected) && legacyCss !== null;
+  const swatches = presets ?? COLOR_PRESETS.map((color) => ({ value: color, paint: color, title: color, label: labels.swatch(color) }));
+  const isPreset = swatches.some((preset) => preset.value === selected);
+  const isLegacy = selected !== '' && !isPreset && !isHexColor(selected) && legacyCss !== null;
   const isCustom = selected !== '' && !isPreset && !isLegacy;
   const pickerRef = React.useRef<HTMLInputElement>(null);
-  const [draft, setDraft] = React.useState(value);
-  React.useEffect(() => setDraft(value), [value]);
+  const [draft, setDraft] = React.useState(isCustom ? value : '');
+  React.useEffect(() => setDraft(isCustom ? value : ''), [value, isCustom]);
 
   const draftInvalid = draft.trim() !== '' && !isHexColor(draft.trim());
   const commitDraft = () => {
     const next = draft.trim();
+    if (next === '' && !isCustom) return;
     if (next === '' || isHexColor(next)) onChange(next.toLowerCase());
   };
 
@@ -57,16 +55,16 @@ export const SettingsColorField: React.FC<{
       {isLegacy ? (
         <span aria-hidden="true" className={cn(SWATCH_CLASS, SELECTED_CLASS)} style={{ backgroundColor: legacyCss }} />
       ) : null}
-      {COLOR_PRESETS.map((color) => (
+      {swatches.map((preset) => (
         <button
-          key={color}
+          key={preset.value}
           type="button"
-          onClick={() => onChange(color)}
-          aria-pressed={selected === color}
-          className={cn(SWATCH_CLASS, selected === color && SELECTED_CLASS)}
-          style={{ backgroundColor: color }}
-          title={color}
-          aria-label={labels.swatch(color)}
+          onClick={() => onChange(preset.value)}
+          aria-pressed={selected === preset.value}
+          className={cn(SWATCH_CLASS, selected === preset.value && SELECTED_CLASS)}
+          style={{ backgroundColor: preset.paint }}
+          title={preset.title}
+          aria-label={preset.label}
         />
       ))}
       <button
@@ -83,7 +81,6 @@ export const SettingsColorField: React.FC<{
       >
         {isCustom ? null : <Icon name="add" className="h-3.5 w-3.5" />}
       </button>
-      {/* The system picker, opened by the custom swatch. */}
       <input
         ref={pickerRef}
         type="color"
@@ -93,7 +90,7 @@ export const SettingsColorField: React.FC<{
         onChange={(event) => onChange(event.target.value.toLowerCase())}
         className="sr-only"
       />
-      {isCustom ? (
+      {isCustom || hexAlways ? (
         <Input
           value={draft}
           onChange={(event) => setDraft(event.target.value)}

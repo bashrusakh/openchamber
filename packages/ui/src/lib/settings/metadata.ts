@@ -31,7 +31,8 @@ export type SettingsPageSlug =
   | 'isolated-spaces'
   | 'about'
   | 'integrations'
-  | 'extensions';
+  | 'extensions'
+  | 'account';
 
 type SettingsPageGroup =
   | 'general'
@@ -44,12 +45,13 @@ export interface SettingsRuntimeContext {
   isWeb: boolean;
   isDesktop: boolean;
   isMobile: boolean;
-  /** Whether this runtime has Jev routing, which needs the OpenChamber server. */
   routingAvailable: boolean;
-  /** The server runs in enterprise mode: pages for what it refuses are hidden. */
   enterpriseMode: boolean;
-  /** Enterprise mode keeps Jev off (no administrator's endpoint), so pages that only configure Jev are hidden. */
   jevBlockedByEnterprise: boolean;
+  accountsAvailable: boolean;
+  remoteMachines?: boolean;
+  devicesBlocked?: boolean;
+  policyKnown?: boolean;
 }
 
 export interface SettingsPageMeta {
@@ -87,11 +89,11 @@ export const SETTINGS_PAGE_METADATA: readonly SettingsPageMeta[] = [
   },
   {
     slug: 'remote-instances',
-    title: 'Remote Instances',
+    title: 'Machines',
     group: 'projects',
     kind: 'single',
-    keywords: ['ssh', 'remote', 'instances', 'tunnels', 'forwarding', 'connection'],
-    isAvailable: (ctx) => !ctx.isVSCode,
+    keywords: ['machine', 'machines', 'computer', 'ssh', 'remote', 'instance', 'instances', 'tunnel', 'tunnels', 'forwarding', 'connection', 'hub'],
+    isAvailable: (ctx) => !ctx.isVSCode && (ctx.remoteMachines !== false || ctx.devicesBlocked !== true),
   },
   {
     slug: 'providers',
@@ -225,19 +227,19 @@ export const SETTINGS_PAGE_METADATA: readonly SettingsPageMeta[] = [
     keywords: ['prompt', 'templates', 'multi-run', 'strategy', 'approach'],
   },
 
+  { slug: 'account', title: 'Account', group: 'general', kind: 'single', keywords: ['account', 'sign in', 'sign out', 'login', 'profile', 'openchamber.dev'], isAvailable: (ctx) => !ctx.isVSCode && ctx.accountsAvailable },
   { slug: 'notifications', title: 'Notifications', group: 'general', kind: 'single', keywords: ['alerts', 'native', 'summary', 'summarization'], },
   { slug: 'voice', title: 'Voice', group: 'general', kind: 'single', keywords: ['tts', 'speech', 'voice'], isAvailable: (ctx) => !ctx.isVSCode },
-  { slug: 'tunnel', title: 'External Tunnel', group: 'projects', kind: 'single', keywords: ['tunnel', 'external', 'cloudflare', 'qr', 'remote', 'mobile', 'share'], isAvailable: (ctx) => !ctx.isVSCode && !ctx.enterpriseMode },
+  { slug: 'tunnel', title: 'External Tunnel', group: 'projects', kind: 'single', keywords: ['tunnel', 'external', 'cloudflare', 'tailscale', 'qr', 'remote', 'mobile', 'share'], isAvailable: (ctx) => !ctx.isVSCode && !ctx.enterpriseMode },
   {
     slug: 'isolated-spaces',
     title: 'Isolated spaces',
     group: 'projects',
     kind: 'single',
     keywords: ['isolated', 'space', 'spaces', 'container', 'docker', 'colima', 'sandbox', 'disk', 'clean up', 'image'],
-    // Never in VS Code (decision 16 of the design); before the feature's first release only with the key on.
     isAvailable: (ctx) => !ctx.isVSCode && isIsolatedSpacesPageVisible(),
   },
-  { slug: 'about', title: 'About', group: 'general', kind: 'single', keywords: ['about', 'version', 'updates', 'release', 'changelog'], isAvailable: (ctx) => ctx.isMobile && !ctx.isVSCode },
+  { slug: 'about', title: 'About', group: 'general', kind: 'single', keywords: ['about', 'version', 'updates', 'release', 'changelog', 'canary', 'channel'], isAvailable: (ctx) => !ctx.isVSCode },
   { slug: 'integrations', title: 'Integrations', group: 'general', kind: 'single', keywords: ['integration', 'connect', 'oauth', 'github', 'linear', 'extension', 'claude', 'plugin'], isAvailable: (ctx) => !ctx.isVSCode },
   {
     slug: 'extensions',
@@ -245,7 +247,7 @@ export const SETTINGS_PAGE_METADATA: readonly SettingsPageMeta[] = [
     group: 'general',
     kind: 'single',
     keywords: ['extension', 'extensions', 'guest', 'panel', 'rail', 'folder', 'zip', 'git', 'url'],
-    isAvailable: (ctx) => !ctx.isVSCode && !ctx.isMobile,
+    isAvailable: (ctx) => !ctx.isVSCode,
   },
 ] as const;
 
@@ -272,6 +274,7 @@ export function resolveSettingsSlug(value: string | null | undefined): SettingsP
     return 'home';
   }
 
+  if (normalized === 'machines') return 'remote-instances';
   const legacy = (LEGACY_SIDEBAR_SECTION_TO_SETTINGS_SLUG as Record<string, SettingsPageSlug>)[normalized];
   if (legacy) {
     return legacy;
@@ -285,9 +288,6 @@ export function resolveSettingsSlug(value: string | null | undefined): SettingsP
   return 'home';
 }
 
-// Lives here (not in SettingsView) so light consumers such as the command
-// palette can render settings entries without statically importing the whole
-// settings surface into the eager startup graph.
 export function getSettingsNavIcon(slug: SettingsPageSlug): IconName | null {
   switch (slug) {
     case 'general':
@@ -295,7 +295,7 @@ export function getSettingsNavIcon(slug: SettingsPageSlug): IconName | null {
     case 'projects':
       return 'folders';
     case 'remote-instances':
-      return 'computer';
+      return 'server';
     case 'appearance':
       return 'palette';
     case 'chat':
@@ -336,6 +336,8 @@ export function getSettingsNavIcon(slug: SettingsPageSlug): IconName | null {
     case 'git':
       return 'git-branch';
 
+    case 'account':
+      return 'user-3';
     case 'integrations':
       return 'plug';
     case 'extensions':
@@ -348,7 +350,7 @@ export function getSettingsNavIcon(slug: SettingsPageSlug): IconName | null {
     case 'tunnel':
       return 'home-office';
     case 'isolated-spaces':
-      return 'box-3';
+      return 'instance';
     case 'about':
       return 'information';
     case 'home':

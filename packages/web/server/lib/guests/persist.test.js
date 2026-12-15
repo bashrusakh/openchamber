@@ -1,8 +1,15 @@
 import { describe, expect, test } from 'bun:test';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import { extensionFixture } from '../account-sync/test-support/extension.fixture.js';
+import { importSyncedExtension, readPortableExtensions } from './sync-store.js';
+import { extensionSourceId } from './sync-source.js';
+import { installGuestFromZipBuffer } from './install.js';
+import { findInstalledGuest } from './catalog.js';
 import {
   extensionsPersistPath,
   guestCopiesDir,
@@ -14,6 +21,7 @@ import {
   writeExtensionStore,
   ensureGuestStorageIds,
   updateExtensionStore,
+  onExtensionStorePublished,
 } from './persist.js';
 
 describe('extensionsPersistPath', () => {
@@ -26,6 +34,32 @@ describe('extensionsPersistPath', () => {
 });
 
 describe('extension persist', () => {
+  test('imports through the installer with the original ID and keeps a concurrent store change', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-ext-import-'));
+    const a = extensionsPersistPath(path.join(dir, 'a'));
+    const b = extensionsPersistPath(path.join(dir, 'b'));
+    const publications = [];
+    const unsubscribe = onExtensionStorePublished((file, origin) => {
+      if (file === a || file === b) publications.push({ file, origin });
+    });
+    try {
+      const fixture = await extensionFixture(dir, 'demo');
+      expect(await installGuestFromZipBuffer(fixture.bytes, a)).toMatchObject({ ok: true });
+      const guest = await findInstalledGuest('demo', a);
+      await setCapabilityGrants('demo', a, ['filesystem'], { filesystem: ['~/notes/**'] }, guest.packageRoot);
+      const [item] = await readPortableExtensions(a);
+      const key = extensionSourceId(item.source);
+      expect(await importSyncedExtension({ persistPath: b }, key, item, (current) => current === null)).toEqual({ result: 'applied' });
+      expect(await findInstalledGuest('demo', b)).toMatchObject({ id: 'demo', capabilityGrants: ['filesystem'] });
+      expect(await importSyncedExtension({ persistPath: b }, key, null, (current) => current?.disabled === true)).toEqual({ result: 'changed' });
+      expect(await readPortableExtensions(b)).toEqual([item]);
+      expect(publications).toEqual([{ file: a, origin: 'user' }, { file: a, origin: 'user' }, { file: b, origin: undefined }]);
+    } finally {
+      unsubscribe();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('round-trips paths and treats a missing file as empty', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-ext-'));
     const file = extensionsPersistPath(dir);
@@ -57,6 +91,7 @@ describe('extension persist', () => {
       capabilityGrants: {},
       capabilityScopes: {},
       disabledGuests: {},
+      guestFolders: {},
       serviceSocketOverrides: {},
     });
     await writeExtensionStore(file, {
@@ -70,6 +105,7 @@ describe('extension persist', () => {
       capabilityGrants: {},
       capabilityScopes: {},
       disabledGuests: {},
+      guestFolders: {},
       serviceSocketOverrides: {},
     });
     await writeExtensionPaths(['/two'], file);
@@ -80,6 +116,7 @@ describe('extension persist', () => {
       capabilityGrants: {},
       capabilityScopes: {},
       disabledGuests: {},
+      guestFolders: {},
       serviceSocketOverrides: {},
     });
     expect(guestCopiesDir(file)).toBe(path.join(dir, 'extensions'));
@@ -104,6 +141,7 @@ describe('extension persist', () => {
       capabilityGrants: { docker: ['service'] },
       capabilityScopes: {},
       disabledGuests: {},
+      guestFolders: {},
       serviceSocketOverrides: {},
     });
     await fs.rm(dir, { recursive: true, force: true });
@@ -126,6 +164,7 @@ describe('extension persist', () => {
       capabilityGrants: { docker: ['service'] },
       capabilityScopes: {},
       disabledGuests: {},
+      guestFolders: {},
       serviceSocketOverrides: { docker: { docker: '/custom/docker.sock' } },
     });
     await writeExtensionPaths(['/one'], file);
@@ -136,6 +175,7 @@ describe('extension persist', () => {
       capabilityGrants: { docker: ['service'] },
       capabilityScopes: {},
       disabledGuests: {},
+      guestFolders: {},
       serviceSocketOverrides: { docker: { docker: '/custom/docker.sock' } },
     });
     await fs.rm(dir, { recursive: true, force: true });
@@ -156,6 +196,7 @@ describe('extension persist', () => {
       capabilityGrants: {},
       capabilityScopes: {},
       disabledGuests: { docker: true },
+      guestFolders: {},
       serviceSocketOverrides: {},
     });
     await fs.rm(dir, { recursive: true, force: true });
@@ -239,6 +280,59 @@ describe('extension persist', () => {
 });
 
 describe('concurrent store changes', () => {
+  test('an import sees an enable change committed by another host under the store lock', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-ext-shared-'));
+    const file = extensionsPersistPath(dir);
+    const childScript = `
+      import { updateExtensionStore } from ${JSON.stringify(new URL('./persist.ts', import.meta.url).href)};
+      await updateExtensionStore(process.argv[1], async (store) => {
+        console.log('writing');
+        await new Promise((resolve) => process.stdin.on('end', resolve).resume());
+        return { ...store, disabledGuests: { demo: true } };
+      });
+    `;
+    let child;
+    let exit;
+    try {
+      const fixture = await extensionFixture(dir, 'demo');
+      expect(await installGuestFromZipBuffer(fixture.bytes, file)).toMatchObject({ ok: true });
+      const [item] = await readPortableExtensions(file);
+      expect(await findInstalledGuest('demo', file)).toMatchObject({ enabled: true });
+      const register = new URL('../../../scripts/register-server-sources.mjs', import.meta.url);
+      child = spawn('node', ['--import', register.href, '--input-type=module', '-e', childScript, file], { stdio: ['pipe', 'pipe', 'inherit'] });
+      exit = once(child, 'exit');
+      const state = await Promise.race([once(child.stdout, 'data').then(() => 'writing'), exit.then(() => 'exited')]);
+      expect(state).toBe('writing');
+      const waiting = Promise.withResolvers();
+      const open = fs.open;
+      fs.open = async (target, flags, ...args) => {
+        try {
+          return await open(target, flags, ...args);
+        } catch (error) {
+          if (target === `${file}.write.lock` && flags === 'wx') waiting.resolve(error.code);
+          throw error;
+        }
+      };
+      const attempt = importSyncedExtension({ persistPath: file }, extensionSourceId(item.source), null,
+        (current) => current?.disabled === false);
+      try {
+        expect(await Promise.race([attempt, waiting.promise])).toBe('EEXIST');
+      } finally {
+        fs.open = open;
+        child.stdin.end();
+        await exit;
+        await attempt;
+      }
+      expect(await attempt).toEqual({ result: 'changed' });
+      expect(await findInstalledGuest('demo', file)).toMatchObject({ enabled: false });
+      expect((await readExtensionStore(file)).pendingSyncRemovals).toBeUndefined();
+    } finally {
+      if (child?.exitCode === null) child.kill();
+      await exit;
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('does not mint a stale installation identity and preserves unrelated concurrent changes', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-guest-persist-'));
     const file = extensionsPersistPath(dir);
@@ -311,6 +405,101 @@ describe('concurrent store changes', () => {
       }));
       const store = await readExtensionStore(file);
       expect(store.capabilityScopes).toEqual({ beta: { apiOrigin: 'https://api.example' } });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('session event scopes', () => {
+  test('round-trips the service grant\'s session events scope', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-guest-persist-'));
+    const file = extensionsPersistPath(dir);
+    try {
+      const scope = { service: { exec: [], sockets: [], sessionEvents: { events: ['question-asked', 'turn-finished'], content: true } } };
+      await writeExtensionStore(file, {
+        paths: ['/a'],
+        sources: {},
+        gitOrigins: {},
+        capabilityGrants: { alpha: ['service', 'transcript'] },
+        capabilityScopes: { alpha: scope },
+      });
+      expect((await readExtensionStore(file)).capabilityScopes).toEqual({ alpha: scope });
+      // A malformed subscription drops that guest's scope, as any other malformed scope does.
+      await fs.writeFile(file, JSON.stringify({
+        paths: ['/a'],
+        capabilityGrants: { alpha: ['service'] },
+        capabilityScopes: { alpha: { service: { exec: [], sockets: [], sessionEvents: { events: 'turn-finished', content: true } } } },
+      }));
+      expect((await readExtensionStore(file)).capabilityScopes).toEqual({});
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('notification channel scopes', () => {
+  test('round-trips the service grant\'s channel scope', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-guest-persist-'));
+    const file = extensionsPersistPath(dir);
+    try {
+      const scope = { service: { exec: [], sockets: [], notifications: { kind: 'fixed', origin: 'https://slack.com' } } };
+      await writeExtensionStore(file, { paths: ['/a'], sources: {}, gitOrigins: {}, capabilityGrants: { alpha: ['service'] }, capabilityScopes: { alpha: scope } });
+      expect((await readExtensionStore(file)).capabilityScopes).toEqual({ alpha: scope });
+      const typed = { service: { exec: [], sockets: [], notifications: { kind: 'user' } } };
+      await writeExtensionStore(file, { paths: ['/a'], sources: {}, gitOrigins: {}, capabilityGrants: { alpha: ['service'] }, capabilityScopes: { alpha: typed } });
+      expect((await readExtensionStore(file)).capabilityScopes).toEqual({ alpha: typed });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('quota scopes', () => {
+  test('round-trips the service grant\'s quota scope, an empty list included', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-guest-persist-'));
+    const file = extensionsPersistPath(dir);
+    try {
+      const scope = { service: { exec: [], sockets: [], quota: { providers: ['deepinfra', 'openrouter'] } } };
+      await writeExtensionStore(file, { paths: ['/a'], sources: {}, gitOrigins: {}, capabilityGrants: { alpha: ['service'] }, capabilityScopes: { alpha: scope } });
+      expect((await readExtensionStore(file)).capabilityScopes).toEqual({ alpha: scope });
+      const empty = { service: { exec: [], sockets: [], quota: { providers: [] } } };
+      await writeExtensionStore(file, { paths: ['/a'], sources: {}, gitOrigins: {}, capabilityGrants: { alpha: ['service'] }, capabilityScopes: { alpha: empty } });
+      expect((await readExtensionStore(file)).capabilityScopes).toEqual({ alpha: empty });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('tracker scopes', () => {
+  test('round-trips the service grant\'s tracker scope', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-guest-persist-'));
+    const file = extensionsPersistPath(dir);
+    try {
+      const scope = { service: { exec: [], sockets: [], tracker: { instances: { kind: 'fixed', origin: 'https://acme.atlassian.net' }, oauth: { authorizeUrl: 'https://auth.example/a', tokenUrl: 'https://auth.example/t' }, urls: ['/browse/{id}'] } } };
+      await writeExtensionStore(file, { paths: ['/a'], sources: {}, gitOrigins: {}, capabilityGrants: { alpha: ['service'] }, capabilityScopes: { alpha: scope } });
+      expect((await readExtensionStore(file)).capabilityScopes).toEqual({ alpha: scope });
+      const typed = { service: { exec: [], sockets: [], tracker: { instances: { kind: 'user' }, oauth: null, urls: ['/issue/{id}'] } } };
+      await writeExtensionStore(file, { paths: ['/a'], sources: {}, gitOrigins: {}, capabilityGrants: { alpha: ['service'] }, capabilityScopes: { alpha: typed } });
+      expect((await readExtensionStore(file)).capabilityScopes).toEqual({ alpha: typed });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('links scopes', () => {
+  test('round-trips the links scope, with and without link templates', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-guest-persist-'));
+    const file = extensionsPersistPath(dir);
+    try {
+      const scope = { links: { action: 'open', keys: ['DEMO'], origin: 'https://tasks.example.com', identifier: 'key-number', urls: ['/tasks/{id}'] } };
+      await writeExtensionStore(file, { paths: ['/a'], sources: {}, gitOrigins: {}, capabilityGrants: { alpha: ['links'] }, capabilityScopes: { alpha: scope } });
+      expect((await readExtensionStore(file)).capabilityScopes).toEqual({ alpha: scope });
+      const textOnly = { links: { action: 'open', keys: ['DEMO'], origin: null, identifier: null, urls: [] } };
+      await writeExtensionStore(file, { paths: ['/a'], sources: {}, gitOrigins: {}, capabilityGrants: { alpha: ['links'] }, capabilityScopes: { alpha: textOnly } });
+      expect((await readExtensionStore(file)).capabilityScopes).toEqual({ alpha: textOnly });
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

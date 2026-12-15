@@ -5,6 +5,7 @@ import { useI18n } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { testClassifier, type ClassifierTestResult, type CustomEndpointInput } from '@/lib/routing/routingApi';
 import { useClassifierSourceName } from './classifierSources';
+import { ClassificationTarget } from './classification-target';
 
 type TestState =
   | { kind: 'idle' }
@@ -12,17 +13,13 @@ type TestState =
   | { kind: 'done'; result: ClassifierTestResult }
   | { kind: 'failed'; error: string };
 
-/**
- * Sends one Jev request and says what happened, so a wrong URL, model or key
- * shows up here instead of as a feature that quietly falls back. `draft`
- * tests endpoint fields before they are saved; without it the provider
- * answering now is tested. Nothing is saved.
- */
 export const ClassifierTestButton: React.FC<{
   disabled?: boolean;
   draft?: () => CustomEndpointInput | null;
-}> = ({ disabled = false, draft }) => {
+  savedCustom?: boolean;
+}> = ({ disabled = false, draft, savedCustom }) => {
   const { t } = useI18n();
+  const { directory } = React.useContext(ClassificationTarget);
   const [state, setState] = React.useState<TestState>({ kind: 'idle' });
   const result = state.kind === 'done' ? state.result : null;
   const providerName = useClassifierSourceName(result?.source ?? null) ?? '';
@@ -32,7 +29,7 @@ export const ClassifierTestButton: React.FC<{
     if (custom === null) return;
     setState({ kind: 'running' });
     try {
-      setState({ kind: 'done', result: await testClassifier(custom) });
+      setState({ kind: 'done', result: await testClassifier(custom, directory, savedCustom) });
     } catch (error) {
       setState({ kind: 'failed', error: error instanceof Error ? error.message : String(error) });
     }

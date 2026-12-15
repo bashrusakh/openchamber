@@ -9,67 +9,70 @@ import { useFreshestSourceControlVisualSummaryForBranch } from '@/stores/useGitH
 import { useSessionMessages } from '@/sync/sync-context';
 import { useContextWindowLimits } from '@/hooks/useContextWindowLimits';
 import { useUIStore } from '@/stores/useUIStore';
-import { useProjectsStore } from '@/stores/useProjectsStore';
-import { resolveProjectForSessionDirectory } from '@/lib/projectResolution';
-import { useSessionUIStore } from '@/sync/session-ui-store';
+import { useSpaceNameOf } from '@/lib/spaces/space-mark';
+import { useSessionProjectLabel } from '@/components/session/useSessionProjectLabel';
+import { useDraftRemoteTarget } from '@/lib/locations/useDraftRemoteTarget';
+import { nodeIdOfLocation } from '@/lib/locations/location';
+import { useNodeMark } from '@/lib/locations/nodes-store';
+import { panelContentDirectory } from '@/lib/spaces/space-creation-requests';
 import { resolveUsageTone } from '@/lib/quota';
 import { sessionEvents } from '@/lib/sessionEvents';
 import { normalizePath } from '@/lib/pathNormalization';
-import { computeContextUsage } from './contextUsage';
+import { computeContextUsage, computeLastReplyCacheHit } from './contextUsage';
 import { formatCost } from './subagentCost';
 import { useSubagentCostRollup } from './useSubagentCostRollup';
+import { SESSION_COST_LEVEL_COLOR, sessionCostLevel } from './sessionCostLevel';
+import { selectSessionCostSettings, useSessionCostSettingsStore } from '@/stores/useSessionCostSettingsStore';
 import {
   WorkStatusCallout,
   WorkStatusMeter,
+  WorkStatusNote,
   WorkStatusPill,
   WorkStatusRow,
   WorkStatusSection,
   WorkStatusValue,
 } from './WorkStatusPrimitives';
 import { useReportWorkStatusPresence } from './presenceContext';
+import { WorkStatusWarmingToggle } from './WorkStatusWarmingToggle';
 import { changeRequestCopy } from '@/lib/source-control/changeRequestCopy';
-import { formatChangeRequestReference } from '@/lib/source-control/identity';
-import { ProjectActionsButton } from '@/components/layout/ProjectActionsButton';
-import { OpenInAppButton } from '@/components/desktop/OpenInAppButton';
-import { useProjectActionsContext } from '@/hooks/useProjectActionsContext';
+import { formatChangeRequestReference } from '@/lib/source-control/providers/terminology';
+import { useSourceControlProvider } from '@/lib/source-control/providers/registry';
+import { PrChecksValue } from './PrChecksValue';
+import { useMobileAppActions } from '@/apps/mobileAppContext';
+import { useOpenTrackerItem } from '@/components/sourceBoard/openTrackerItem';
+import { useLeaveWorkStatus } from './leaveWorkStatus';
+import { prChecksTooltip } from './prChecks';
+import { resolvePrRowTarget } from './prRowTarget';
+import { isVSCodeRuntime } from '@/lib/desktop';
+import { openExternalUrl } from '@/lib/url';
+import { DiffCount } from '@/components/ui/diff-count';
 
 type Props = {
   sessionId: string | null;
   directory: string | null;
-  /** Rendered first inside the Session section; owns its own dialog. */
   goalRow: React.ReactNode;
   showSession: boolean;
   showRepository: boolean;
-  /** Lets the panel place the two readouts independently without duplicating their subscriptions. */
   children: (sections: { session: React.ReactNode; repository: React.ReactNode }) => React.ReactNode;
 };
 
-// Matches the header readout exactly: one decimal, capped the same way, so the
-// two places that report context fill never disagree by a rounding step.
 const formatPercent = (percent: number): string => `${Math.min(percent, 999).toFixed(1)}%`;
-/** Shown after a compaction, until a response reports how much the window holds. */
 const UNKNOWN_PERCENT = '\u2014';
 
-/**
- * The persistent readouts — how full the context is, what the working tree and
- * the pull request look like. All of it stays true for as long as the session
- * is open, so it sits above anything episodic.
- */
 export const WorkStatusPrimaryGroup: React.FC<Props> = ({ sessionId, directory, goalRow, showSession, showRepository, children }) => {
   const { t } = useI18n();
-  const projectActionsContext = useProjectActionsContext();
+  const mobile = useMobileAppActions();
+  const isVSCode = isVSCodeRuntime();
+  const leaveWorkStatus = useLeaveWorkStatus();
+  const openTrackerItem = useOpenTrackerItem();
   const { git } = useRuntimeAPIs();
   const ensureStatus = useGitStore((state) => state.ensureStatus);
   const fetchStatus = useGitStore((state) => state.fetchStatus);
   const clearDiffCache = useGitStore((state) => state.clearDiffCache);
 
-  // The repository the readouts describe. Same resolution as the Git tab: the
-  // session directory itself when it is a repository, otherwise the nested
-  // repository selected (or auto-selected) for it, so a session in a plain
-  // folder of repositories still reports the branch and changes the Git tab
-  // shows. Navigation below stays keyed on `directory` — context-panel tabs
-  // are per project root.
-  const { gitDirectory } = useNestedGitDirectory(directory, { enabled: showRepository });
+  const draftSpace = useDraftRemoteTarget();
+  const repositoryDirectory = sessionId ? directory : panelContentDirectory(draftSpace, directory);
+  const { gitDirectory } = useNestedGitDirectory(repositoryDirectory, { enabled: showRepository });
 
   const gitStatus = useGitStore(
     React.useCallback(
@@ -78,20 +81,11 @@ export const WorkStatusPrimaryGroup: React.FC<Props> = ({ sessionId, directory, 
     ),
   );
 
-  // A worktree that is still being created transiently looks dirty until its
-  // setup commands and initial git reset finish. Those files are not changes
-  // on the branch, so the changed-files readout stays hidden while the
-  // bootstrap runs — and stays hidden until one fresh status fetch completes
-  // afterwards, because the shared cache may still hold a snapshot captured
-  // mid-creation (refresh hints fire while setup commands touch files) and
-  // lifting the gate onto it would flash the transient state.
   const worktreeCreationPending = useWorktreeBootstrapPending(gitDirectory);
   const [postBootstrapRefreshDirectory, setPostBootstrapRefreshDirectory] = React.useState<string | null>(null);
   const awaitingPostBootstrapStatus = postBootstrapRefreshDirectory !== null
     && postBootstrapRefreshDirectory === gitDirectory;
 
-  // Warm the shared git cache through the background-network gate so the panel
-  // never competes with the chat's own bootstrap traffic for sockets.
   React.useEffect(() => {
     if (!showRepository || !gitDirectory || !git) return;
     if (worktreeCreationPending) {
@@ -118,10 +112,6 @@ export const WorkStatusPrimaryGroup: React.FC<Props> = ({ sessionId, directory, 
     void runBackgroundNetworkTask(() => ensureStatus(gitDirectory, git));
   }, [gitDirectory, git, ensureStatus, fetchStatus, showRepository, worktreeCreationPending, awaitingPostBootstrapStatus]);
 
-  // Own the live invalidation for the repository readout. The desktop
-  // composer's changed-files row no longer renders, so this panel must not
-  // depend on ChatInput (or an opened Git surface) to refresh the shared cache
-  // on its behalf.
   React.useEffect(() => {
     if (!showRepository || !gitDirectory || !git) return;
     return sessionEvents.onGitRefreshHint((hint) => {
@@ -135,74 +125,68 @@ export const WorkStatusPrimaryGroup: React.FC<Props> = ({ sessionId, directory, 
 
   const branch = gitStatus?.current?.trim() || null;
 
-  // Which repository under the project the branch belongs to. Only meaningful
-  // when the readouts come from a nested repository; for a project that is a
-  // repository itself the section header already names it.
   const nestedRepoLabel = React.useMemo(() => {
-    if (!directory || !gitDirectory || gitDirectory === directory) return null;
-    const rootPrefix = `${directory}/`;
+    if (!repositoryDirectory || !gitDirectory || gitDirectory === repositoryDirectory) return null;
+    const rootPrefix = `${repositoryDirectory}/`;
     return gitDirectory.startsWith(rootPrefix) ? gitDirectory.slice(rootPrefix.length) : gitDirectory;
-  }, [directory, gitDirectory]);
+  }, [gitDirectory, repositoryDirectory]);
 
-  const availableWorktreesByProject = useSessionUIStore((state) => state.availableWorktreesByProject);
-  // Worktrees normally sit beside rather than beneath their project directory,
-  // so a prefix match alone cannot find their owning project. Reuse the shared
-  // session-directory resolver, which consults the discovered worktree map.
-  const projectLabel = useProjectsStore(
-    React.useCallback((state) => {
-      const project = resolveProjectForSessionDirectory(
-        state.projects,
-        availableWorktreesByProject,
-        directory,
-      );
-      if (!project) return null;
-      return project.label?.trim()
-        || project.path.split('/').filter(Boolean).pop()
-        || project.path;
-    }, [availableWorktreesByProject, directory]),
-  );
+  const spaceName = useSpaceNameOf(directory);
+  const machineMark = useNodeMark(nodeIdOfLocation(directory));
+  const machineName = machineMark ? machineMark.name || t('sessions.sidebar.grouping.machineUnnamed') : null;
+  const projectLabel = useSessionProjectLabel(sessionId, directory);
 
-  // Read-only: PR watching is owned by the background tracker. Starting a watch
-  // here would multiply GitHub requests per open session, which is exactly the
-  // fan-out the PR-status concurrency gate exists to prevent.
   const prSummary = useFreshestSourceControlVisualSummaryForBranch(gitDirectory, branch);
+  const prUrl = prSummary?.url ?? null;
+  const prDescriptor = useSourceControlProvider(prSummary?.provider);
+  const prTerm = prDescriptor.terminology.changeRequest;
 
   const sessionMessages = useSessionMessages(sessionId ?? '', directory ?? undefined);
   const { context: contextLimit } = useContextWindowLimits(sessionId, directory ?? undefined);
 
-  // Computed from this session's own messages rather than the header's
-  // reading, which reads the *current* directory's store and so loses the
-  // readout for any session held elsewhere. See `contextUsage.ts`.
   const contextUsage = React.useMemo(
     () => computeContextUsage(sessionMessages, contextLimit),
     [sessionMessages, contextLimit],
   );
 
+  const lastReplyCacheHit = React.useMemo(() => computeLastReplyCacheHit(sessionMessages), [sessionMessages]);
+
   const openContextSurface = useUIStore((state) => state.openContextSurface);
   const openContextOverview = useUIStore((state) => state.openContextOverview);
   const openContextPanelTab = useUIStore((state) => state.openContextPanelTab);
   const openSurface = React.useCallback(
-    (mode: 'git' | 'pr') => { if (directory) openContextSurface(directory, mode); },
-    [directory, openContextSurface],
+    (mode: 'git' | 'pr') => {
+      if (!directory) return;
+      if (isVSCode) {
+        if (mode === 'pr' && prUrl) void openExternalUrl(prUrl);
+        return;
+      }
+      if (mobile) {
+        if (mode === 'git') mobile.openChanges();
+        else if (prUrl) {
+          openTrackerItem(prUrl, directory);
+          leaveWorkStatus?.();
+        }
+        return;
+      }
+      if (mode === 'pr') openContextPanelTab(directory, { mode: 'pr' });
+      else openContextSurface(directory, mode);
+    },
+    [directory, isVSCode, leaveWorkStatus, mobile, openContextPanelTab, openContextSurface, openTrackerItem, prUrl],
   );
-  // Working-tree diff without a target path: the panel opens on the whole
-  // change set rather than picking a file on the user's behalf.
-  // Same destination as the header's context readout.
+  const openPr = resolvePrRowTarget({ directory, prUrl, mobile: Boolean(mobile), vscode: isVSCode })
+    ? () => openSurface('pr')
+    : undefined;
   const openContext = React.useCallback(() => {
     if (directory) openContextOverview(directory);
   }, [directory, openContextOverview]);
 
   const openChanges = React.useCallback(() => {
-    if (directory) openContextPanelTab(directory, { mode: 'diff', diffScope: 'working' });
-  }, [directory, openContextPanelTab]);
+    if (!directory) return;
+    if (mobile) mobile.openChanges();
+    else openContextPanelTab(directory, { mode: 'diff', diffScope: 'working' });
+  }, [directory, mobile, openContextPanelTab]);
 
-  // Working-tree changes, from the same git status the Git panel reads.
-  //
-  // `Session.summary` looks like the natural source and is not: OpenCode resets
-  // it to zeros at the start of every turn and only ever fills per-message
-  // `summary.diffs`, so session-level totals are always 0/0/0. The `session.diff`
-  // event is reset to an empty array too, and carries real content only on
-  // revert. Git status is the one authoritative, already-cached answer.
   const changed = React.useMemo(() => {
     if (worktreeCreationPending || awaitingPostBootstrapStatus) return null;
     const files = gitStatus?.files ?? [];
@@ -230,70 +214,70 @@ export const WorkStatusPrimaryGroup: React.FC<Props> = ({ sessionId, directory, 
             : null;
 
   const usagePercent = contextUsage?.state === 'measured' ? contextUsage.percent : null;
-  // Colour threshold uses the rounded percentage, matching what the header
-  // feeds `resolveUsageTone`; the displayed number stays unrounded.
   const usageTone = usagePercent === null ? null : resolveUsageTone(Math.round(usagePercent));
-  // Same tone ramp as the header's context icon — healthy is success, not
-  // primary, so a full bar reads as a warning rather than as brand colour.
   const meterColor = usageTone === 'critical' ? 'var(--status-error)'
     : usageTone === 'warn' ? 'var(--status-warning)'
-      : 'var(--status-success)';
+      : 'var(--muted-foreground)';
 
-  // Rollup total: own cost plus every descendant subagent's cost, recursively
-  // (see useSubagentCostRollup). Shown here instead of session.cost alone, so
-  // spend that ran in a spawned subagent doesn't hide from the reader.
   const { totalCost, ownCost, subagentCost, subagentCount } = useSubagentCostRollup(sessionId);
   const cost = totalCost !== null && totalCost > 0 ? totalCost : null;
-  // The total answers "what has this cost"; the split answers "why is it more
-  // than the session I am looking at". Only worth a line once subagents exist —
-  // without them the total *is* the session's own cost and the row would
-  // restate the number directly above it.
+  const costSettings = useSessionCostSettingsStore(selectSessionCostSettings);
+  const costLevel = cost !== null && costSettings.sessionCostAlertsEnabled
+    ? sessionCostLevel(cost, { warn: costSettings.sessionCostWarnThreshold, critical: costSettings.sessionCostCriticalThreshold })
+    : null;
   const showCostBreakdown = cost !== null && subagentCount > 0 && subagentCost > 0;
   const hasSession = showSession && (contextUsage !== null || cost !== null || Boolean(goalRow));
-  const hasRepository = showRepository && Boolean(branch || changed || prSummary || attentionLabel || projectActionsContext);
+  const hasRepository = showRepository && Boolean(spaceName || machineName || branch || changed || prSummary || attentionLabel);
 
   useReportWorkStatusPresence('session-repository', hasSession || hasRepository);
 
   return children({
       session: hasSession ? (
-        <WorkStatusSection title={t('chat.workStatus.section.session')}>
+        <WorkStatusSection title={t('chat.workStatus.section.session')} icon="chat-4">
           {contextUsage !== null ? (
             <>
               <WorkStatusRow
                 icon="donut-chart"
-                onClick={directory ? openContext : undefined}
+                onClick={directory && !mobile && !isVSCode ? openContext : undefined}
                 ariaLabel={t('chat.workStatus.action.openContext')}
                 label={t('chat.workStatus.context.label')}
                 value={(
                   <>
-                    <WorkStatusValue>{usagePercent !== null ? formatPercent(usagePercent) : UNKNOWN_PERCENT}</WorkStatusValue>
-                    {/* No icon of its own: the sprite has no currency glyph, and
-                        spend belongs with consumption anyway. The `$` labels it. */}
-                    {cost !== null ? <WorkStatusValue tone="muted">{formatCost(cost)}</WorkStatusValue> : null}
+                    <WorkStatusWarmingToggle sessionId={sessionId} directory={directory} />
+                    <WorkStatusValue>
+                      {usagePercent !== null ? formatPercent(usagePercent) : UNKNOWN_PERCENT}
+                      {cost !== null ? (
+                        <>
+                          {' · '}
+                          <span style={costLevel ? { color: SESSION_COST_LEVEL_COLOR[costLevel] } : undefined}>{formatCost(cost)}</span>
+                        </>
+                      ) : null}
+                    </WorkStatusValue>
                   </>
                 )}
               />
               <WorkStatusMeter percent={usagePercent ?? 0} color={meterColor} />
               {contextUsage.state === 'compacted' ? (
-                <p className="mx-1 mb-1 text-[11px] leading-4 text-muted-foreground">
-                  {t('contextUsage.compacted.description')}
-                </p>
+                <WorkStatusNote tooltip={t('contextUsage.compacted.description')}>{t('contextUsage.compacted.short')}</WorkStatusNote>
               ) : null}
-              {/* Caption, not a row: it explains the figure above it rather
-                  than reporting a reading of its own, so it carries no icon
-                  and no label column. */}
               {showCostBreakdown ? (
-                <p className="mx-1 mb-1 truncate text-[11px] leading-4 text-muted-foreground tabular-nums">
+                <WorkStatusNote truncate>
                   {t('chat.workStatus.cost.breakdown', {
                     session: formatCost(ownCost),
                     subagents: formatCost(subagentCost),
                   })}
-                </p>
+                </WorkStatusNote>
               ) : null}
             </>
           ) : null}
-          {/* Below the context readout: the goal is a standing instruction,
-              while context is the live number the reader came for. */}
+          {lastReplyCacheHit !== null ? (
+            <WorkStatusRow
+              icon="database-2"
+              label={t('chat.workStatus.replyCacheHit')}
+              tooltip={t('chat.workStatus.replyCacheHitDescription')}
+              value={<WorkStatusValue>{`${lastReplyCacheHit.toFixed(1)}%`}</WorkStatusValue>}
+            />
+          ) : null}
           {goalRow}
         </WorkStatusSection>
       ) : null,
@@ -301,21 +285,21 @@ export const WorkStatusPrimaryGroup: React.FC<Props> = ({ sessionId, directory, 
       repository: hasRepository ? (
         <WorkStatusSection
           title={t('chat.workStatus.section.project')}
+          icon="folder"
           subject={projectLabel}
-          summary={projectActionsContext?.directory
-            ? <OpenInAppButton directory={projectActionsContext.directory} />
-            : null}
         >
           {attentionLabel ? <WorkStatusCallout>{attentionLabel}</WorkStatusCallout> : null}
 
-          {/* Branch first: the changes below are the changes *on it*, and the
-              row reads as a caption to the branch rather than a loose number. */}
+          {spaceName ? <WorkStatusRow icon="instance" label={spaceName} labelDir="auto" tooltip={t('sessions.sidebar.group.space')} /> : null}
+          {machineName ? <WorkStatusRow icon="server" label={machineName} labelDir="auto" tooltip={t('sessions.sidebar.group.machine')} /> : null}
+
           {branch ? (
             <WorkStatusRow
               icon="git-branch"
-              onClick={directory ? () => openSurface('git') : undefined}
+              onClick={directory && !isVSCode ? () => openSurface('git') : undefined}
               ariaLabel={t('chat.workStatus.action.openGit')}
               label={branch}
+              labelDir="ltr"
               value={(gitStatus?.ahead ?? 0) > 0 || (gitStatus?.behind ?? 0) > 0 ? (
                 <>
                   {(gitStatus?.ahead ?? 0) > 0
@@ -330,9 +314,10 @@ export const WorkStatusPrimaryGroup: React.FC<Props> = ({ sessionId, directory, 
           {nestedRepoLabel ? (
             <WorkStatusRow
               icon="folder"
-              onClick={directory ? () => openSurface('git') : undefined}
+              onClick={directory && !isVSCode ? () => openSurface('git') : undefined}
               ariaLabel={t('chat.workStatus.action.openGit')}
               label={nestedRepoLabel}
+              labelDir="ltr"
               muted
             />
           ) : null}
@@ -340,21 +325,13 @@ export const WorkStatusPrimaryGroup: React.FC<Props> = ({ sessionId, directory, 
           {changed ? (
             <WorkStatusRow
               icon="file-edit"
-              onClick={directory ? openChanges : undefined}
+              onClick={directory && !isVSCode ? openChanges : undefined}
               ariaLabel={t('chat.workStatus.action.openChanges')}
-              // The count names the row, matching the composer's changed-files
-              // bar; the diffstat stays the trailing value.
               label={changed.files === 1
                 ? t('chat.workStatus.git.changedFileSingle', { count: changed.files })
                 : t('chat.workStatus.git.changedFilePlural', { count: changed.files })}
               value={changed.hasStats && (changed.additions > 0 || changed.deletions > 0) ? (
-                <>
-                  <WorkStatusValue tone="success">{`+${changed.additions}`}</WorkStatusValue>
-                  {/* Neutral separator: colouring it would imply it carries a
-                      status of its own. */}
-                  <WorkStatusValue tone="muted">/</WorkStatusValue>
-                  <WorkStatusValue tone="error">{`−${changed.deletions}`}</WorkStatusValue>
-                </>
+                <DiffCount added={changed.additions} removed={changed.deletions} />
               ) : undefined}
             />
           ) : null}
@@ -363,52 +340,33 @@ export const WorkStatusPrimaryGroup: React.FC<Props> = ({ sessionId, directory, 
             <>
               <WorkStatusRow
                 icon="git-pull-request"
-                onClick={directory ? () => openSurface('pr') : undefined}
-                ariaLabel={t(changeRequestCopy('chat.workStatus.action.openPr', prSummary.provider))}
+                onClick={openPr}
+                ariaLabel={t(changeRequestCopy('chat.workStatus.action.openPr', prTerm))}
                 iconColor={`var(--pr-${prSummary.visualState})`}
-                label={prSummary.title ?? t(changeRequestCopy('chat.workStatus.pr.untitled', prSummary.provider))}
+                label={prSummary.title ?? t(changeRequestCopy('chat.workStatus.pr.untitled', prTerm))}
+                labelDir={prSummary.title ? 'auto' : undefined}
                 value={(
                   <WorkStatusPill
                     color={`var(--pr-${prSummary.visualState})`}
                     background={`color-mix(in srgb, var(--pr-${prSummary.visualState}) 18%, transparent)`}
                   >
-                    {prSummary.draft ? t('chat.workStatus.pr.draft') : formatChangeRequestReference(prSummary.provider, prSummary.number)}
+                    {prSummary.draft ? t('chat.workStatus.pr.draft') : formatChangeRequestReference(prDescriptor, prSummary.number)}
                   </WorkStatusPill>
                 )}
               />
               {prSummary.checks && prSummary.checks.total > 0 ? (
                 <WorkStatusRow
                   icon="checkbox-circle"
-                  onClick={directory ? () => openSurface('pr') : undefined}
-                  ariaLabel={t(changeRequestCopy('chat.workStatus.action.openPr', prSummary.provider))}
+                  onClick={openPr}
+                  ariaLabel={t(changeRequestCopy('chat.workStatus.action.openPr', prTerm))}
                   label={t('chat.workStatus.pr.checks')}
                   muted
-                  value={(
-                    <>
-                      {prSummary.checks.failure > 0 ? (
-                        <WorkStatusValue tone="error">
-                          {t('chat.workStatus.pr.checksFailed', { count: prSummary.checks.failure })}
-                        </WorkStatusValue>
-                      ) : null}
-                      {prSummary.checks.pending > 0 ? (
-                        <WorkStatusValue tone="warning">
-                          {t('chat.workStatus.pr.checksPending', { count: prSummary.checks.pending })}
-                        </WorkStatusValue>
-                      ) : null}
-                      {prSummary.checks.failure === 0 && prSummary.checks.pending === 0 ? (
-                        <WorkStatusValue tone="success">
-                          {t('chat.workStatus.pr.checksPassed', { count: prSummary.checks.success })}
-                        </WorkStatusValue>
-                      ) : null}
-                    </>
-                  )}
+                  tooltip={prChecksTooltip(prSummary.checks, t)}
+                  value={<PrChecksValue checks={prSummary.checks} />}
                 />
               ) : null}
             </>
           ) : null}
-
-          {/* Last: the readouts above describe the project, this runs something in it. */}
-          {projectActionsContext ? <ProjectActionsButton /> : null}
         </WorkStatusSection>
       ) : null,
   });

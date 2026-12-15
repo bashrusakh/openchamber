@@ -2,18 +2,17 @@ import React from 'react';
 import { Button } from '@/components/ui/button';
 import { toast } from '@/components/ui';
 import { Icon } from '@/components/icon/Icon';
+import { Spinner } from '@/components/ui/spinner';
 import { useI18n } from '@/lib/i18n';
-import { usePluginsStore } from '@/stores/usePluginsStore';
+import { usePluginStore as usePluginsStore } from '@/hooks/usePluginPageStore';
 import type { PluginRuntimeTarget } from './pluginLoadState';
 import { usePluginPackageUpdate, usePluginRuntimeStatus } from './usePluginRuntimeStatus';
 
 interface PluginStatusBannerProps {
   target: PluginRuntimeTarget | null;
-  /** How the plugin is named in toasts. */
   name: string;
 }
 
-/** What OpenCode reports for the selected plugin, plus the update OpenCode can install for it. */
 export const PluginStatusBanner: React.FC<PluginStatusBannerProps> = ({ target, name }) => {
   const { t } = useI18n();
   const status = usePluginRuntimeStatus(target);
@@ -80,7 +79,7 @@ export const PluginStatusBanner: React.FC<PluginStatusBannerProps> = ({ target, 
             <Icon name="error-warning" className="h-5 w-5 text-[var(--status-error)] shrink-0 mt-0.5" />
             <div className="flex-1 min-w-0">
               <p className="typography-label text-[var(--status-error)]">{t('settings.plugins.status.failed.title')}</p>
-              <p className="typography-micro font-mono text-foreground mt-1 whitespace-pre-wrap break-words">
+              <p dir="ltr" className="typography-micro font-mono text-foreground mt-1 whitespace-pre-wrap break-words">
                 {load.error}
               </p>
               {load.ref ? (
@@ -123,7 +122,7 @@ export const PluginStatusBanner: React.FC<PluginStatusBannerProps> = ({ target, 
           <Button variant="default" size="sm" onClick={() => void handleUpdate()} disabled={isUpdating}>
             {isUpdating ? (
               <>
-                <Icon name="loader-4" className="size-4 animate-spin" />
+                <Spinner className="size-4" />
                 {t('settings.plugins.update.running')}
               </>
             ) : (

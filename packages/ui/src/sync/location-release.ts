@@ -1,25 +1,20 @@
+import { isLocationBusyOnServer } from "@/lib/opencode/location-work"
 import { normalizePath } from "@/lib/pathNormalization"
 import { normalizeProjectPath } from "@/lib/projectResolution"
+import { findIntegrateCheckout } from "@/lib/worktrees/integrateCheckouts"
+import { findWorktreeHoldingDirectory } from "@/lib/worktrees/worktreePaths"
 import type { WorktreeMetadata } from "@/types/worktree"
 import { directoriesWithRunningShells } from "./background-shells"
 import { useGlobalSessionStatusStore } from "./global-session-status"
+import { hasPendingSessionAssist } from "./pending-session-assists"
 import type { State } from "./types"
 
-// OpenCode 2 keeps a location for every directory it serves, and each location
-// runs its own copy of the user's local MCP servers until OpenCode's hour-long
-// inactivity sweep. Once the user has left a managed chat or a worktree and
-// nothing runs there, ask OpenCode to drop that location sooner. Project roots
-// are never released: the user returns to them most, and the server keeps
-// reading the last-used one.
 
-/** Long enough that flicking between chats does not restart their MCP servers. */
 export const CHAT_LOCATION_RELEASE_DELAY_MS = 30_000
 
-/**
- * Worktrees are a place the user works in and comes back to through the day,
- * and coming back after a release waits for the MCP servers to start again.
- */
 export const WORKTREE_LOCATION_RELEASE_DELAY_MS = 5 * 60_000
+
+export const PROJECT_LOCATION_RELEASE_DELAY_MS = 15 * 60_000
 
 type Timers<T> = {
   set: (run: () => void, ms: number) => T
@@ -31,34 +26,31 @@ const realTimers: Timers<ReturnType<typeof setTimeout>> = {
   clear: (timer) => clearTimeout(timer),
 }
 
-/**
- * `busy`: work or a question for the user still holds the location.
- * `unknown`: this window cannot see the directory's sessions, so it leaves
- * the location to OpenCode's own sweep.
- */
 export type DirectoryUse = "free" | "busy" | "unknown"
 
 type LocationReleaseDeps<T> = {
-  /** How long after leaving `directory` to release it; null never releases it. */
-  releaseDelayMs: (directory: string) => number | null
+  releaseDelayMs: (directory: string) => number
   isCurrentDirectory: (directory: string) => boolean
   directoryUse: (directory: string) => DirectoryUse
+  isBusyOnServer: (directory: string) => Promise<boolean | null>
   release: (directory: string) => Promise<void>
   timers: Timers<T>
 }
 
 export type LocationRelease = {
-  /** The user moved from `previous` to `next`. */
   directoryChanged: (previous: string | null | undefined, next: string | null | undefined) => void
+  recheck: (matches: (directory: string) => boolean) => void
   dispose: () => void
 }
 
 export function createLocationRelease<T>(deps: LocationReleaseDeps<T>): LocationRelease {
   const { timers } = deps
   const pending = new Map<string, T>()
+  const rechecking = new Map<string, number>()
   let disposed = false
 
   const cancel = (directory: string) => {
+    rechecking.delete(directory)
     const timer = pending.get(directory)
     if (timer === undefined) return
     timers.clear(timer)
@@ -70,20 +62,36 @@ export function createLocationRelease<T>(deps: LocationReleaseDeps<T>): Location
     pending.set(directory, timers.set(() => attempt(directory, delayMs), delayMs))
   }
 
+  const recheckLater = (directory: string, delayMs: number) => {
+    schedule(directory, delayMs)
+    rechecking.set(directory, delayMs)
+  }
+
+  const releaseUnlessBusyOnServer = async (directory: string, delayMs: number) => {
+    const busyOnServer = await deps.isBusyOnServer(directory)
+    if (disposed || busyOnServer === null || pending.has(directory) || deps.isCurrentDirectory(directory)) return
+    const use = busyOnServer ? "busy" : deps.directoryUse(directory)
+    if (use === "unknown") return
+    if (use === "busy") {
+      recheckLater(directory, delayMs)
+      return
+    }
+    await deps.release(directory).catch(() => {
+      // Nothing to undo: OpenCode's own inactivity sweep still drops it.
+    })
+  }
+
   const attempt = (directory: string, delayMs: number) => {
     pending.delete(directory)
+    rechecking.delete(directory)
     if (disposed || deps.isCurrentDirectory(directory)) return
     const use = deps.directoryUse(directory)
     if (use === "unknown") return
-    // Work still running, or waiting on the user, is looked at again later:
-    // it usually finishes while the user is elsewhere.
     if (use === "busy") {
-      schedule(directory, delayMs)
+      recheckLater(directory, delayMs)
       return
     }
-    void deps.release(directory).catch(() => {
-      // Nothing to undo: OpenCode's own inactivity sweep still drops it.
-    })
+    void releaseUnlessBusyOnServer(directory, delayMs)
   }
 
   return {
@@ -91,22 +99,25 @@ export function createLocationRelease<T>(deps: LocationReleaseDeps<T>): Location
       if (disposed || previous === next) return
       if (next) cancel(next)
       if (!previous) return
-      const delayMs = deps.releaseDelayMs(previous)
-      if (delayMs !== null) schedule(previous, delayMs)
+      schedule(previous, deps.releaseDelayMs(previous))
+    },
+    recheck: (matches) => {
+      if (disposed) return
+      for (const [directory, delayMs] of [...rechecking]) {
+        if (!matches(directory)) continue
+        cancel(directory)
+        attempt(directory, delayMs)
+      }
     },
     dispose: () => {
       disposed = true
       for (const timer of pending.values()) timers.clear(timer)
       pending.clear()
+      rechecking.clear()
     },
   }
 }
 
-/**
- * Whether anything in `directory` still needs its location: a running or
- * retrying session, a pending permission or form, or a background command.
- * `state` is the directory's store; without one the answer is unknown.
- */
 export function directoryUse(
   directory: string,
   state: Pick<State, "session_status" | "permission" | "form"> | undefined,
@@ -117,6 +128,7 @@ export function directoryUse(
   }
   if (Object.values(state.permission).some((requests) => requests.length > 0)) return "busy"
   if (Object.values(state.form).some((requests) => requests.length > 0)) return "busy"
+  if (hasPendingSessionAssist(directory)) return "busy"
 
   const scope = normalizeProjectPath(directory) ?? directory
   for (const entry of useGlobalSessionStatusStore.getState().statusById.values()) {
@@ -129,7 +141,6 @@ export function directoryUse(
   return shellRuns ? "busy" : "free"
 }
 
-/** Whether `directory` is a known worktree of a project, not the project root itself. */
 export function isWorktreeDirectory(
   directory: string,
   availableWorktreesByProject: ReadonlyMap<string, readonly WorktreeMetadata[]>,
@@ -138,14 +149,15 @@ export function isWorktreeDirectory(
   if (!target) return false
   const projectRoots = [...availableWorktreesByProject.keys()].map((projectPath) => normalizePath(projectPath))
   if (projectRoots.includes(target)) return false
+  if (findIntegrateCheckout(target)) return true
   for (const worktrees of availableWorktreesByProject.values()) {
-    if (worktrees.some((worktree) => normalizePath(worktree.path) === target)) return true
+    if (findWorktreeHoldingDirectory(worktrees, target)) return true
   }
   return false
 }
 
 export function createRealLocationRelease(
-  deps: Omit<LocationReleaseDeps<ReturnType<typeof setTimeout>>, "timers">,
+  deps: Omit<LocationReleaseDeps<ReturnType<typeof setTimeout>>, "timers" | "isBusyOnServer">,
 ): LocationRelease {
-  return createLocationRelease({ ...deps, timers: realTimers })
+  return createLocationRelease({ ...deps, isBusyOnServer: isLocationBusyOnServer, timers: realTimers })
 }

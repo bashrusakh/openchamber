@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 
 import { pluginPanelI18n } from './plugin-panel.i18n';
 
-const locales = ['en', 'de', 'fr', 'nl', 'es', 'ja', 'pt-BR', 'uk', 'ko', 'pl', 'zh-CN', 'zh-TW', 'tr'] as const;
+const locales = ['en', 'de', 'fr', 'nl', 'es', 'ja', 'pt-BR', 'uk', 'ko', 'pl', 'zh-CN', 'zh-TW', 'tr', 'it', 'gl'] as const;
 
 const requiredKeys = [
   'chat.chatInput.toast.guestHasNoPanel',
@@ -28,16 +28,17 @@ const requiredKeys = [
   'contextPanel.plugin.sessionLink.noSession',
   'contextPanel.plugin.sessionLink.failed',
   'contextPanel.plugin.sessionLink.linked',
-  'chat.chatInput.linked.guest.openInBrowserAria',
-  'chat.chatInput.linked.guest.removeAria',
-  'chat.chatInput.linked.guest.pr.number',
   'chat.workStatus.linkedIssues.openGuest',
   'session.newWorktree.actions.startFromGuest',
   'contextPanel.plugin.actionDialog.description',
+  'contextPanel.plugin.toolDialog.description',
+  'chat.toolPart.cardOpenFailed',
   'contextRail.surface.plugin.badgeAriaSingle',
   'contextRail.surface.plugin.badgeAriaPlural',
   'contextRail.surface.plugin.badgeTooltipSingle',
   'contextRail.surface.plugin.badgeTooltipPlural',
+  'contextRail.surface.plugin.listeningAria',
+  'contextRail.surface.plugin.listeningTooltip',
   'chat.chatInput.toast.guestCommandNothing',
   'chat.chatInput.toast.guestCommandFailed',
   'chat.chatInput.toast.guestCommandUnavailable',
@@ -47,7 +48,6 @@ const requiredKeys = [
 const sameInEveryLocale = new Set<string>([
   'contextPanel.plugin.toast.ok',
   'contextRail.surface.plugin',
-  'chat.chatInput.linked.guest.pr.number',
   // "item" is the same word in Portuguese, so the singular forms match English there.
   'contextRail.surface.plugin.badgeAriaSingle',
   'contextRail.surface.plugin.badgeTooltipSingle',

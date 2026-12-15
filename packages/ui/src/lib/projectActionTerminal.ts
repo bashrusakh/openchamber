@@ -17,6 +17,7 @@ type CreateProjectActionTerminalSessionOptions = {
 type StopProjectActionTerminalSessionOptions = {
   terminal: TerminalAPI;
   sessionId: string;
+  directory: string;
   isExecutionStillCurrent: () => boolean;
   markStopping: () => void;
   restoreRunning: () => void;
@@ -31,17 +32,16 @@ const PROJECT_ACTION_PURPOSE_UNSUPPORTED_ERROR = 'PROJECT_ACTION_PURPOSE_UNSUPPO
 
 const createProjectActionTerminalError = (message: string): Error => new Error(message);
 
-const closeTerminalSession = async (terminal: TerminalAPI, sessionId: string): Promise<void> => {
+const closeTerminalSession = async (terminal: TerminalAPI, sessionId: string, directory: string): Promise<void> => {
   try {
-    await terminal.close(sessionId);
+    await terminal.close(sessionId, directory);
   } catch {
     // noop
   }
 };
 
-const rejectCreatedSession = async (terminal: TerminalAPI, session: TerminalSession, requestedExecutionId: string, errorMessage: string): Promise<never> => {
-  // A deduplicated response belongs to the peer that created it.
-  if (session.sessionId === requestedExecutionId) await closeTerminalSession(terminal, session.sessionId);
+const rejectCreatedSession = async (terminal: TerminalAPI, session: TerminalSession, directory: string, requestedExecutionId: string, errorMessage: string): Promise<never> => {
+  if (session.sessionId === requestedExecutionId) await closeTerminalSession(terminal, session.sessionId, directory);
   throw createProjectActionTerminalError(errorMessage);
 };
 
@@ -101,15 +101,15 @@ export const createProjectActionTerminalSession = async ({
   });
 
   if (!isCommandTerminalSession(created)) {
-    await rejectCreatedSession(terminal, created, purpose.executionId, COMMAND_MODE_UNSUPPORTED_ERROR);
+    await rejectCreatedSession(terminal, created, createOptions.cwd, purpose.executionId, COMMAND_MODE_UNSUPPORTED_ERROR);
   }
 
   if (!isMatchingProjectActionPurpose(created.purpose, purpose.actionId)) {
-    await rejectCreatedSession(terminal, created, purpose.executionId, PROJECT_ACTION_PURPOSE_UNSUPPORTED_ERROR);
+    await rejectCreatedSession(terminal, created, createOptions.cwd, purpose.executionId, PROJECT_ACTION_PURPOSE_UNSUPPORTED_ERROR);
   }
 
   if (!isRunStillExpected()) {
-    await rejectCreatedSession(terminal, created, purpose.executionId, PROJECT_ACTION_RUN_CANCELLED_ERROR);
+    await rejectCreatedSession(terminal, created, createOptions.cwd, purpose.executionId, PROJECT_ACTION_RUN_CANCELLED_ERROR);
   }
 
   return created;
@@ -118,6 +118,7 @@ export const createProjectActionTerminalSession = async ({
 export const waitForTerminalExit = (
   terminal: TerminalAPI,
   sessionId: string,
+  directory: string,
   timeoutMs: number,
 ): Promise<boolean> => new Promise((resolve) => {
   let settled = false;
@@ -135,7 +136,7 @@ export const waitForTerminalExit = (
       if (event.type === 'exit' || (event.type === 'snapshot' && event.status === 'exited')) finish(true);
     },
     onError: (_error, fatal) => { if (fatal) finish(true); },
-  });
+  }, directory);
   if (settled) subscription.close();
   else timeout = setTimeout(() => finish(false), timeoutMs);
 });
@@ -143,6 +144,7 @@ export const waitForTerminalExit = (
 export const stopProjectActionTerminalSession = async ({
   terminal,
   sessionId,
+  directory,
   isExecutionStillCurrent,
   markStopping,
   restoreRunning,
@@ -152,11 +154,11 @@ export const stopProjectActionTerminalSession = async ({
 }: StopProjectActionTerminalSessionOptions): Promise<void> => {
   markStopping();
 
-  const exitPromise = waitForTerminalExit(terminal, sessionId, timeoutMs);
+  const exitPromise = waitForTerminalExit(terminal, sessionId, directory, timeoutMs);
 
   try {
     if (isExecutionStillCurrent()) {
-      await terminal.sendInput(sessionId, '\x03');
+      await terminal.sendInput(sessionId, '\x03', directory);
     }
   } catch {
     // noop
@@ -172,7 +174,7 @@ export const stopProjectActionTerminalSession = async ({
     if (terminal.forceKill) {
       try {
         if (isExecutionStillCurrent()) {
-          await terminal.forceKill({ sessionId });
+          await terminal.forceKill({ sessionId, cwd: directory });
         }
       } catch {
         terminationFailed = true;
@@ -180,7 +182,7 @@ export const stopProjectActionTerminalSession = async ({
     } else {
       try {
         if (isExecutionStillCurrent()) {
-          await terminal.close(sessionId);
+          await terminal.close(sessionId, directory);
         }
       } catch {
         terminationFailed = true;
@@ -248,7 +250,6 @@ export const reconcileTerminalSessionAuthority = (
 };
 
 
-/** Groups a whole-server listing into the directory keys the terminal store uses. */
 export const groupTerminalSessionsByDirectory = (sessions: TerminalServerSession[]): Map<string, TerminalServerSession[]> => {
   const groups = new Map<string, TerminalServerSession[]>();
   for (const session of sessions) {

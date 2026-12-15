@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { attachmentHint, createRoutingRuntime, readOpenCodeKeys, requestTextOf, routingRequestTextOf } from './runtime.js';
 import { resolveEffectiveConfig } from './store.js';
 import { excerptHead, excerptHeadTail, turnsToHistory } from './history.js';
 import { createJevClient, decidePermission, decideRouting } from './jev.js';
-import { classifierEndpoint, parseCustomEndpointUrl, resolveClassifier } from './classifier.js';
+import { SAFETY_RISKY_CATEGORIES } from './defaults.js';
+import { classifierEndpoint, parseCustomEndpointUrl, readPinnedCustomEndpoint, resolveClassifier } from './classifier.js';
 
 const AUTO = { providerID: 'openchamber', id: 'auto' };
 const FALLBACK = { model: { providerID: 'anthropic', modelID: 'claude-sonnet-5' }, variant: 'medium' };
@@ -20,10 +21,17 @@ const readyConfig = () => {
 };
 
 const makeRuntime = ({
-  config = readyConfig(), token = 'key', classifierSource = null, customEndpoint = null, providerKeys = {}, zenPromotionActive = true,
+  config = readyConfig(), token = 'key', classifierSource = null, customEndpoint = null, geminiKey = null, providerKeys = {}, zenPromotionActive = true,
   enterprise = false, pinned = null, catalog = [], answers, askError, lastAnswer = null, configEntries = [], nowMs = 1_000_000_000,
+  warmSessions = [],
+  // The agent OpenCode holds per session; tests switch it the way a send does.
+  sessionAgents = {},
+  // Tool calls by id, as the message the hook event names holds them; an Error makes the read fail.
+  toolCalls = {},
+  afterAgentSwitch = null,
 } = {}) => {
   const events = [];
+  const clock = { now: nowMs };
   const store = {
     readConfig: vi.fn(async () => config),
     writeConfig: vi.fn(async (next) => next),
@@ -35,6 +43,9 @@ const makeRuntime = ({
     readCustomEndpoint: vi.fn(async () => customEndpoint),
     writeCustomEndpoint: vi.fn(async () => undefined),
     clearCustomEndpoint: vi.fn(async () => undefined),
+    readGeminiKey: vi.fn(async () => geminiKey),
+    writeGeminiKey: vi.fn(async () => undefined),
+    clearGeminiKey: vi.fn(async () => undefined),
   };
   const jev = { ask: vi.fn(async () => { if (askError) throw askError; return { answers, ms: 12 }; }) };
   const readConfigEntries = vi.fn(async () => {
@@ -48,7 +59,7 @@ const makeRuntime = ({
     broadcastGlobalUiEvent: (event) => events.push(event),
     store,
     jev,
-    readProviderKeys: () => ({ zenKey: null, openrouterKey: null, vercelKey: null, ...providerKeys }),
+    readProviderKeys: () => ({ zenKey: null, openrouterKey: null, vercelKey: null, geminiKey: null, ...providerKeys }),
     zenPromotionActive,
     enterpriseMode: () => enterprise,
     readPinnedEndpoint: () => pinned,
@@ -58,9 +69,19 @@ const makeRuntime = ({
     },
     readSessionHistory: async () => ({ history: [], lastAnswer }),
     readConfigEntries,
-    now: () => nowMs,
+    readSessionAgent: async ({ sessionId }) => {
+      if (sessionAgents.unreadable) throw new Error('OpenCode down');
+      return sessionAgents[sessionId] ?? null;
+    },
+    isSessionWarm: (sessionId) => warmSessions.includes(sessionId),
+    afterAgentSwitch,
+    readToolCall: async ({ id }) => {
+      if (toolCalls instanceof Error) throw toolCalls;
+      return toolCalls[id] ?? null;
+    },
+    now: () => clock.now,
   });
-  return { runtime, store, jev, events, readConfigEntries };
+  return { runtime, store, jev, events, readConfigEntries, clock };
 };
 
 describe('requestTextOf', () => {
@@ -73,6 +94,12 @@ describe('requestTextOf', () => {
   it('keeps the command name when it has no arguments', () => {
     expect(requestTextOf({ name: 'review', text: '' })).toBe('/review');
     expect(requestTextOf({ name: 'review' })).toBe('/review');
+  });
+});
+
+describe('requestTextOf a form reply', () => {
+  it('is the values the user filled in', () => {
+    expect(requestTextOf({ answer: { q1: 'refactor the parser', q2: ['tests', 'docs'], q3: true } })).toBe('refactor the parser\ntests\ndocs\ntrue');
   });
 });
 
@@ -142,10 +169,19 @@ describe('decisions', () => {
     expect(decideRouting({ choice: 'hard', confidence: 0.4 }, { categories, minConfidence: 0.6 })).toMatchObject({ category: null, reason: 'low-confidence' });
     expect(decideRouting({ choice: 'nope', confidence: 0.99 }, { categories, minConfidence: 0.6 })).toMatchObject({ category: null, reason: 'unknown-category' });
   });
-  it('holds a permission at or above the threshold', () => {
-    expect(decidePermission({ ask: { noul: 0.61 }, kind: { choice: 'git_history' } }, { threshold: 0.6 })).toEqual({ hold: true, score: 0.61, kind: 'git_history' });
-    expect(decidePermission({ ask: { noul: 0.2 }, kind: { choice: 'read_only' } }, { threshold: 0.6 }).hold).toBe(false);
-    expect(() => decidePermission({}, { threshold: 0.6 })).toThrow(/ask score/);
+  it('holds a permission by its category: everything but routine work', () => {
+    expect(decidePermission({ kind: { choice: 'rewrite_history', confidence: 0.4 } })).toEqual({ hold: true, category: 'rewrite_history', kind: 'git_history' });
+    expect(decidePermission({ kind: { choice: 'logins_and_secrets' } })).toEqual({ hold: true, category: 'logins_and_secrets', kind: null });
+    expect(decidePermission({ kind: { choice: 'remote_change' } })).toEqual({ hold: true, category: 'remote_change', kind: 'external_side_effect' });
+    for (const category of Object.keys(SAFETY_RISKY_CATEGORIES)) expect(decidePermission({ kind: { choice: category } }).hold, category).toBe(true);
+    expect(decidePermission({ kind: { choice: 'routine' } })).toEqual({ hold: false, category: 'routine', kind: null });
+    expect(decidePermission({ kind: { choice: 'own_pull_request' } })).toEqual({ hold: false, category: 'own_pull_request', kind: null });
+    expect(decidePermission({ kind: { choice: 'github_write' } })).toEqual({ hold: true, category: 'github_write', kind: 'external_side_effect' });
+  });
+  it('refuses an answer that names no category, so the action waits', () => {
+    for (const answers of [{}, { kind: {} }, { kind: { choice: '' } }, { kind: { choice: 'read_only' } }, { kind: { choice: 'toString' } }, { kind: { choice: true } }, { ask: { noul: 0.01 } }]) {
+      expect(() => decidePermission(answers), JSON.stringify(answers)).toThrow(/no usable answer/);
+    }
   });
 });
 
@@ -165,6 +201,16 @@ describe('resolveAutoSelection', () => {
     expect(resolved.agent).toBe('plan');
     expect(resolved.decision).toMatchObject({ category: 'hard', reason: 'routed', confidence: 0.97 });
     expect(events.at(-1)).toMatchObject({ type: 'openchamber:routing.decision', properties: { sessionId: 's1', category: 'hard' } });
+  });
+
+  it('asks with the instructions as one string, the form the Test probe uses and Kev accepts (#4175)', async () => {
+    const { runtime, jev } = makeRuntime({ answers: { category: { choice: 'hard', confidence: 0.97 } } });
+    await runtime.resolveAutoSelection(send());
+    await runtime.testClassifier();
+    const [routing, probe] = jev.ask.mock.calls.map(([request]) => request);
+    expect(routing.questions.category.instructions).toEqual(expect.any(String));
+    expect(routing.questions.category.instructions).toContain('The thing to classify is `request`');
+    expect(probe.questions.probe.instructions).toEqual(expect.any(String));
   });
 
   it('uses the fallback pair and keeps the composer agent when the category has no model', async () => {
@@ -225,6 +271,98 @@ describe('resolveAutoSelection', () => {
   });
 });
 
+describe('the agent a category set', () => {
+  // `hard` runs as plan, `trivial` names no agent.
+  const route = async (made, choice, agent = null) => {
+    made.answers.category = { choice, confidence: 0.95 };
+    const resolved = await made.runtime.resolveAutoSelection({ sessionId: 's1', model: AUTO, agent, requestText: 'go' });
+    if (resolved.agent) made.sessionAgents.s1 = resolved.agent;
+    return resolved;
+  };
+  const setup = (sessionAgents = { s1: 'build' }) => {
+    const answers = {};
+    return { ...makeRuntime({ answers, sessionAgents }), answers, sessionAgents };
+  };
+
+  it('goes back to the agent before routing when the next category names none (#6392)', async () => {
+    const made = setup();
+    expect((await route(made, 'hard')).agent).toBe('plan');
+    // In Auto the composer shows the session's agent, so a queued send names plan.
+    expect((await route(made, 'trivial', 'plan')).agent).toBe('build');
+    expect((await route(made, 'trivial')).agent).toBeNull();
+    expect(made.sessionAgents.s1).toBe('build');
+  });
+
+  it('does not hold the routed category for a queued send while the cache is warm', async () => {
+    const answers = {};
+    const sessionAgents = { s1: 'build' };
+    const lastAnswer = { providerID: 'openai', modelID: 'gpt-6-astra', completed: 1_000_000_000 - 60_000 };
+    const made = { ...makeRuntime({ answers, sessionAgents, lastAnswer }), answers, sessionAgents };
+    await route(made, 'hard');
+    const resolved = await route(made, 'trivial', 'plan');
+    expect(resolved.decision.cacheHold).toBeUndefined();
+    expect(resolved.agent).toBe('build');
+  });
+
+  it('goes back on a classifier failure too', async () => {
+    const made = setup();
+    await route(made, 'hard');
+    made.jev.ask.mockRejectedValueOnce(new Error('Jev down'));
+    const resolved = await made.runtime.resolveAutoSelection({ sessionId: 's1', model: AUTO, agent: null, requestText: 'go' });
+    expect(resolved.decision.reason).toBe('error');
+    expect(resolved.agent).toBe('build');
+  });
+
+  it('keeps an agent the user chose, before Auto or since', async () => {
+    const chosenBefore = setup({ s1: 'plan' });
+    expect((await route(chosenBefore, 'hard')).agent).toBe('plan');
+    expect((await route(chosenBefore, 'trivial')).agent).toBeNull();
+
+    const switchedSince = setup();
+    await route(switchedSince, 'hard');
+    switchedSince.sessionAgents.s1 = 'review';
+    expect((await route(switchedSince, 'trivial')).agent).toBeNull();
+
+    const leftAuto = setup();
+    await route(leftAuto, 'hard');
+    leftAuto.runtime.noteModelSelection('s1', { providerID: 'anthropic', id: 'claude-opus-5' });
+    expect((await route(leftAuto, 'trivial')).agent).toBeNull();
+  });
+
+  it('follows a composer agent other than the routed one', async () => {
+    const made = setup();
+    await route(made, 'hard');
+    expect((await route(made, 'trivial', 'review')).agent).toBe('review');
+    expect((await route(made, 'trivial')).agent).toBeNull();
+  });
+
+  it('remembers the first agent across several routed agents', async () => {
+    const config = readyConfig();
+    config.categories = config.categories.map((c) => (c.id === 'research' ? { ...c, agent: 'review' } : c));
+    const answers = {};
+    const sessionAgents = { s1: 'build' };
+    const made = { ...makeRuntime({ config, answers, sessionAgents }), answers, sessionAgents };
+    await route(made, 'hard');
+    expect((await route(made, 'research')).agent).toBe('review');
+    expect((await route(made, 'trivial')).agent).toBe('build');
+  });
+
+  it('retries the switch back when it did not take, and leaves the agent when it cannot read it', async () => {
+    const made = setup();
+    await route(made, 'hard');
+    made.answers.category = { choice: 'trivial', confidence: 0.95 };
+    const send = { sessionId: 's1', model: AUTO, agent: null, requestText: 'go' };
+    // The caller's switch failed, so the session is still on plan.
+    expect((await made.runtime.resolveAutoSelection(send)).agent).toBe('build');
+    expect((await made.runtime.resolveAutoSelection(send)).agent).toBe('build');
+
+    made.sessionAgents.unreadable = true;
+    expect((await made.runtime.resolveAutoSelection(send)).agent).toBeNull();
+    made.sessionAgents.unreadable = false;
+    expect((await made.runtime.resolveAutoSelection(send)).agent).toBe('build');
+  });
+});
+
 describe('preserving the prompt cache', () => {
   const NOW = 1_000_000_000;
   const MINUTE = 60_000;
@@ -236,8 +374,8 @@ describe('preserving the prompt cache', () => {
     return config;
   };
   const answeredBy = (model, minutesAgo) => ({ ...model, completed: NOW - minutesAgo * MINUTE });
-  const route = async ({ choice, config = cacheConfig(), lastAnswer, configEntries, agent = 'build' }) => {
-    const made = makeRuntime({ config, lastAnswer, configEntries, nowMs: NOW, answers: { category: { choice, confidence: 0.95 } } });
+  const route = async ({ choice, config = cacheConfig(), lastAnswer, configEntries, agent = 'build', warmSessions }) => {
+    const made = makeRuntime({ config, lastAnswer, configEntries, warmSessions, nowMs: NOW, answers: { category: { choice, confidence: 0.95 } } });
     const resolved = await made.runtime.resolveAutoSelection({ sessionId: 's1', model: AUTO, agent, requestText: 'push it' });
     return { ...made, resolved };
   };
@@ -269,6 +407,12 @@ describe('preserving the prompt cache', () => {
 
     const turnedOff = [{ info: { warming: true } }, { info: { warming: false } }];
     expect((await route({ choice: 'trivial', lastAnswer: answeredBy(HARD, 20), configEntries: turnedOff })).resolved.decision.category).toBe('trivial');
+  });
+
+  it('holds a session OpenChamber keeps warm without reading the OpenCode config', async () => {
+    const { resolved, readConfigEntries } = await route({ choice: 'trivial', lastAnswer: answeredBy(HARD, 50), warmSessions: ['s1'] });
+    expect(resolved.decision.category).toBe('hard');
+    expect(readConfigEntries).not.toHaveBeenCalled();
   });
 
   it('treats the cache as cold when the OpenCode config cannot be read', async () => {
@@ -339,6 +483,16 @@ describe('jev endpoint', () => {
     expect(vercel.body.model).toBe('typesafe-ai/jev');
   });
 
+  it('sends a Gemini key to Google in x-goog-api-key, never as a bearer or in the URL, in Google\'s request shape', async () => {
+    const gemini = await capture('gemini', { geminiKey: 'g-secret' });
+    expect(gemini.url).toBe('https://generativelanguage.googleapis.com/v1beta/decisions');
+    expect(gemini.url).not.toContain('g-secret');
+    expect(gemini.headers['x-goog-api-key']).toBe('g-secret');
+    expect(gemini.headers.authorization).toBeUndefined();
+    expect(gemini.headers['x-opencode-client']).toBeUndefined();
+    expect(gemini.body).toEqual({ input: '"x"', questions: {}, model: 'gemini-decision-1' });
+  });
+
   it('sends a custom endpoint its own URL and model, with the key as a bearer only when one is saved', async () => {
     const url = 'https://jev.example.com/v1/systemone';
     const keyed = await capture('custom', { customEndpoint: { url, model: 'jev-1.13', key: 'own-secret' } });
@@ -349,6 +503,22 @@ describe('jev endpoint', () => {
 
     const keyless = await capture('custom', { customEndpoint: { url, model: 'jev-latest' } });
     expect(keyless.headers.authorization).toBeUndefined();
+
+    const decisionsUrl = 'https://gateway.example.com/v1/decisions';
+    let decisionsCall = null;
+    const decisionsFetch = async (callUrl, init) => {
+      decisionsCall = { url: callUrl, headers: init.headers, body: JSON.parse(init.body) };
+      return { ok: true, status: 200, text: async () => JSON.stringify({ model: 'openai/gpt-5-mini', answers: [] }) };
+    };
+    await createJevClient({ fetchImpl: decisionsFetch }).ask(
+      { state: 'x', questions: {} },
+      classifierEndpoint('custom', { customEndpoint: { url: decisionsUrl, model: 'openai/gpt-5-mini', key: 'gw-key', format: 'decisions' } }),
+    );
+    expect(decisionsCall).toEqual({
+      url: decisionsUrl,
+      headers: { authorization: 'Bearer gw-key', 'content-type': 'application/json' },
+      body: { model: 'openai/gpt-5-mini', input: [{ role: 'user', content: [{ type: 'input_text', text: JSON.stringify('x') }] }], questions: [] },
+    });
   });
 });
 
@@ -386,6 +556,15 @@ describe('resolveClassifier', () => {
     expect(resolveClassifier({ selected: 'vercel', typesafeKey: null, openrouterKey: 'o', zenPromotionActive: true }).effective).toBe('openrouter');
   });
 
+  it('keeps a usable Gemini pick, and never falls back to Gemini that was not picked', () => {
+    expect(resolveClassifier({ selected: 'gemini', typesafeKey: 'k', geminiKey: 'g', zenPromotionActive: true }).effective).toBe('gemini');
+    expect(resolveClassifier({ selected: 'gemini', geminiKey: null, zenKey: 'z', zenPromotionActive: true }).effective).toBe('zen-key');
+    expect(resolveClassifier({ selected: 'zen-promo', geminiKey: 'g', zenKey: 'z', zenPromotionActive: false }).effective).toBe('zen-key');
+    expect(resolveClassifier({ selected: 'zen-promo', geminiKey: 'g', zenPromotionActive: false }).effective).toBeNull();
+    expect(resolveClassifier({ selected: 'vercel', geminiKey: 'g', zenPromotionActive: true }).effective).toBeNull();
+    expect(resolveClassifier({ selected: 'off', geminiKey: 'g', zenPromotionActive: true }).effective).toBeNull();
+  });
+
   it('keeps a usable OpenRouter or Vercel pick', () => {
     expect(resolveClassifier({ selected: 'openrouter', typesafeKey: 'k', openrouterKey: 'o', zenPromotionActive: true }).effective).toBe('openrouter');
     expect(resolveClassifier({ selected: 'vercel', vercelKey: 'v', zenPromotionActive: true }).effective).toBe('vercel');
@@ -411,13 +590,54 @@ describe('readOpenCodeKeys', () => {
       openrouter: { type: 'api', key: 'or-saved' },
       vercel: { type: 'oauth', access: 'a', refresh: 'r', expires: 0 },
     });
-    expect(await readOpenCodeKeys({ readAuth, env })).toEqual({ zenKey: 'zen', openrouterKey: 'or-saved', vercelKey: 'gw-env' });
+    expect(await readOpenCodeKeys({ readAuth, env })).toEqual({ zenKey: 'zen', openrouterKey: 'or-saved', vercelKey: 'gw-env', geminiKey: null });
   });
 
   it('keeps the variables when the credential store cannot be read, and ignores blank ones', async () => {
     const readAuth = () => { throw new Error('locked'); };
-    expect(await readOpenCodeKeys({ readAuth, env })).toEqual({ zenKey: null, openrouterKey: 'or-env', vercelKey: 'gw-env' });
-    expect(await readOpenCodeKeys({ readAuth: () => ({}), env: { OPENROUTER_API_KEY: '  ' } })).toEqual({ zenKey: null, openrouterKey: null, vercelKey: null });
+    expect(await readOpenCodeKeys({ readAuth, env })).toEqual({ zenKey: null, openrouterKey: 'or-env', vercelKey: 'gw-env', geminiKey: null });
+    expect(await readOpenCodeKeys({ readAuth: () => ({}), env: { OPENROUTER_API_KEY: '  ' } })).toEqual({ zenKey: null, openrouterKey: null, vercelKey: null, geminiKey: null });
+  });
+
+  it('reads the Google key saved in OpenCode before the variables, which it takes in OpenCode\'s order', async () => {
+    const googleEnv = { GOOGLE_API_KEY: ' ', GOOGLE_GENERATIVE_AI_API_KEY: 'g-env', GEMINI_API_KEY: 'gemini-env' };
+    expect((await readOpenCodeKeys({ readAuth: () => ({ google: { type: 'api', key: 'g-saved' } }), env: googleEnv })).geminiKey).toBe('g-saved');
+    expect((await readOpenCodeKeys({ readAuth: () => ({}), env: googleEnv })).geminiKey).toBe('g-env');
+    expect((await readOpenCodeKeys({ readAuth: () => ({}), env: { GEMINI_API_KEY: 'gemini-env' } })).geminiKey).toBe('gemini-env');
+    // A Google sign-in is OAuth, not a key the Decisions API takes.
+    expect((await readOpenCodeKeys({ readAuth: () => ({ google: { type: 'oauth', access: 'a', refresh: 'r', expires: 0 } }), env: {} })).geminiKey).toBeNull();
+  });
+
+  it('counts a Google key that cannot go in a header as absent', async () => {
+    const broken = { GOOGLE_API_KEY: 'g-env\nsecret', GEMINI_API_KEY: 'gemini-env' };
+    expect((await readOpenCodeKeys({ readAuth: () => ({ google: { type: 'api', key: 'g saved' } }), env: broken })).geminiKey).toBe('gemini-env');
+    expect((await readOpenCodeKeys({ readAuth: () => ({}), env: { GEMINI_API_KEY: 'g\u0007env' } })).geminiKey).toBeNull();
+  });
+});
+
+describe('routeSend', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('switches a form reply onto the routed model and agent, judged on the answer', async () => {
+    const calls = [];
+    vi.stubGlobal('fetch', vi.fn(async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      const body = input instanceof Request ? await input.clone().text() : init?.body;
+      calls.push({ path: url.pathname, body: JSON.parse(body) });
+      return new Response(null, { status: 204 });
+    }));
+    const afterAgentSwitch = vi.fn(async () => { calls.push({ path: 'after the agent switch' }); });
+    const { runtime, jev } = makeRuntime({ answers: { category: { choice: 'hard', confidence: 0.97 } }, afterAgentSwitch });
+
+    await runtime.routeSend({ sessionId: 's1', directory: '/repo', body: { answer: { plan: 'rewrite the scheduler' } } });
+
+    expect(jev.ask.mock.calls[0][0].state.request).toBe('rewrite the scheduler');
+    expect(calls).toEqual([
+      { path: '/api/session/s1/model', body: { model: { providerID: 'openai', id: 'gpt-6-astra', variant: 'high' } } },
+      { path: '/api/session/s1/agent', body: { agent: 'plan' } },
+      { path: 'after the agent switch' },
+    ]);
+    expect(afterAgentSwitch).toHaveBeenCalledWith('s1', '/repo');
   });
 });
 
@@ -432,66 +652,148 @@ describe('auto sessions', () => {
   });
 });
 
-describe('evaluatePermission', () => {
-  // The v2 shape permission auto-accept hands over: `action` and `resources`.
-  const permission = { id: 'p1', sessionID: 's1', action: 'bash', resources: ['git push --force'], metadata: { command: 'git push --force origin main' } };
-
-  it('tells Jev what the request does and to what', async () => {
-    const { runtime, jev } = makeRuntime({ answers: { ask: { noul: 0.1 }, kind: { choice: 'read_only' } } });
-    await runtime.evaluatePermission(permission, '/repo');
-    expect(jev.ask.mock.calls[0][0].state.permission).toEqual({
-      type: 'bash',
-      patterns: ['git push --force'],
-      metadata: { command: 'git push --force origin main' },
-    });
-  });
-
-  it('holds a risky permission and remembers the decision', async () => {
-    const { runtime, jev, events } = makeRuntime({ answers: { ask: { noul: 0.9 }, kind: { choice: 'git_history' } } });
-    expect(await runtime.evaluatePermission(permission, '/repo')).toEqual({ action: 'hold', score: 0.9, kind: 'git_history' });
-    expect(await runtime.evaluatePermission(permission, '/repo')).toEqual({ action: 'hold', score: 0.9, kind: 'git_history' });
-    expect(jev.ask).toHaveBeenCalledTimes(1);
-    expect(events.filter((e) => e.type === 'openchamber:routing.permission-held')).toHaveLength(1);
-    expect(runtime.heldPermissions()).toEqual([{ permissionId: 'p1', score: 0.9, kind: 'git_history' }]);
-    runtime.forgetPermission('p1');
-    expect(runtime.heldPermissions()).toEqual([]);
-  });
-
-  it('accepts a safe permission', async () => {
-    const { runtime } = makeRuntime({ answers: { ask: { noul: 0.1 }, kind: { choice: 'read_only' } } });
-    expect(await runtime.evaluatePermission(permission, '/repo')).toEqual({ action: 'accept', score: 0.1, kind: 'read_only' });
-  });
-
-  it('holds when Jev is unreachable, tells the UI why, and asks again next time', async () => {
-    const { runtime, events, jev } = makeRuntime({ askError: Object.assign(new Error('Jev timed out after 4000ms'), { code: 'timeout' }) });
-    expect(await runtime.evaluatePermission(permission, '/repo')).toEqual({ action: 'hold', skipped: 'Jev timed out after 4000ms' });
-    expect(events.at(-1)).toMatchObject({ type: 'openchamber:routing.safety-skipped', properties: { permissionId: 'p1', error: 'Jev timed out after 4000ms' } });
-    await runtime.evaluatePermission(permission, '/repo');
-    expect(jev.ask).toHaveBeenCalledTimes(2);
-    expect(runtime.heldPermissions()).toEqual([]);
-  });
-
-  it('holds quietly without asking when no classification provider is usable', async () => {
-    const { runtime, jev, events } = makeRuntime({ token: null, zenPromotionActive: false, answers: {} });
-    expect(await runtime.evaluatePermission(permission, '/repo')).toEqual({ action: 'hold', unavailable: true });
-    expect(jev.ask).not.toHaveBeenCalled();
-    expect(events).toEqual([]);
-  });
-
-  it('works whether or not Auto routing is on', async () => {
-    const config = readyConfig();
-    config.enabled = false;
-    config.safetyNet.enabled = false;
-    const { runtime, jev } = makeRuntime({ config, answers: { ask: { noul: 0.9 } } });
-    expect(await runtime.evaluatePermission(permission, '/repo')).toMatchObject({ action: 'hold', score: 0.9 });
-    expect(jev.ask).toHaveBeenCalledTimes(1);
-  });
-
+describe('legacySafetyNetEnabled', () => {
   it('reads the old global safety-net switch for the policy conversion', async () => {
     expect(await makeRuntime({ answers: {} }).runtime.legacySafetyNetEnabled()).toBe(true);
     const off = readyConfig();
     off.safetyNet.enabled = false;
     expect(await makeRuntime({ config: off, answers: {} }).runtime.legacySafetyNetEnabled()).toBe(false);
+  });
+});
+
+describe('evaluateHookPermission', () => {
+  // What OpenCode's permission.evaluate hook hands over for `cd . && git push --force origin main | head -3`:
+  // the parts it parsed, without `cd .`; the message holds the call with the full command.
+  const COMMAND = 'cd . && git push --force origin main | head -3';
+  const shellEvent = (overrides = {}) => ({
+    sessionID: 's1', action: 'shell', resources: ['git push --force origin main', 'head -3'],
+    source: { messageID: 'm1', id: 'call_1' }, effect: 'allow', ...overrides,
+  });
+  const calls = { call_1: { name: 'shell', input: { command: COMMAND, description: 'push' } } };
+  const hold = { kind: { choice: 'rewrite_history', confidence: 0.9 } };
+  const routine = { kind: { choice: 'routine', confidence: 0.9 } };
+
+  it('judges the full command the tool call carries, and stops with the reason on the card', async () => {
+    const { runtime, jev, events } = makeRuntime({ answers: hold, toolCalls: calls });
+    expect(await runtime.evaluateHookPermission(shellEvent())).toEqual({
+      effect: 'ask', reason: 'classifier', kind: 'git_history', category: 'rewrite_history', message: 'Held by safety net · git_history',
+    });
+    expect(jev.ask.mock.calls[0][0].state).toEqual({ permission: { type: 'bash', metadata: { command: COMMAND } } });
+    expect(events).toEqual([]);
+  });
+
+  it('lets a routine action run', async () => {
+    const { runtime } = makeRuntime({ answers: routine, toolCalls: calls });
+    expect(await runtime.evaluateHookPermission(shellEvent())).toEqual({ effect: 'allow', reason: 'classifier', kind: null, category: 'routine' });
+  });
+
+  it('lets an update of the agent\'s own pull request run without a card', async () => {
+    const edit = { call_1: { name: 'shell', input: { command: 'gh pr edit 42 --title "Fix"' } } };
+    const event = { sessionID: 's1', action: 'shell', resources: ['gh pr edit 42 --title "Fix"'], source: { messageID: 'm1', id: 'call_1' }, effect: 'ask' };
+    const { runtime } = makeRuntime({ answers: { kind: { choice: 'own_pull_request', confidence: 0.9 } }, toolCalls: edit });
+    expect(await runtime.evaluateHookPermission(event)).toEqual({ effect: 'allow', reason: 'classifier', kind: null, category: 'own_pull_request' });
+  });
+
+  it('keeps a comment on a pull request waiting for the user', async () => {
+    const comment = { call_1: { name: 'shell', input: { command: 'gh pr comment 42 --body "Done"' } } };
+    const event = { sessionID: 's1', action: 'shell', resources: ['gh pr comment 42 --body "Done"'], source: { messageID: 'm1', id: 'call_1' }, effect: 'ask' };
+    const { runtime } = makeRuntime({ answers: { kind: { choice: 'github_write', confidence: 0.9 } }, toolCalls: comment });
+    expect(await runtime.evaluateHookPermission(event)).toEqual({ effect: 'ask', reason: 'classifier', kind: 'external_side_effect', category: 'github_write', message: 'Held by safety net · external_side_effect' });
+  });
+
+  it('keeps the action waiting and says the check failed when the answer names no category', async () => {
+    const { runtime, jev, events } = makeRuntime({ answers: { kind: { choice: 'something_else', confidence: 0.99 } }, toolCalls: calls });
+    expect(await runtime.evaluateHookPermission(shellEvent())).toMatchObject({ effect: 'ask', reason: 'error', kind: null });
+    expect(events.map((event) => event.type)).toEqual(['openchamber:routing.safety-skipped']);
+    await runtime.evaluateHookPermission(shellEvent());
+    expect(jev.ask).toHaveBeenCalledTimes(2);
+  });
+
+  it('holds a category that has no label of its own with the plain line on the card', async () => {
+    const { runtime } = makeRuntime({ answers: { kind: { choice: 'logins_and_secrets' } }, toolCalls: calls });
+    expect(await runtime.evaluateHookPermission(shellEvent())).toMatchObject({ effect: 'ask', reason: 'classifier', kind: null, message: 'Held by safety net' });
+  });
+
+  it('classifies one action once while OpenCode evaluates it again, and again once the answer is old', async () => {
+    const { runtime, jev, clock } = makeRuntime({ answers: hold, toolCalls: calls });
+    await Promise.all([runtime.evaluateHookPermission(shellEvent()), runtime.evaluateHookPermission(shellEvent())]);
+    await runtime.evaluateHookPermission(shellEvent({ effect: 'ask' }));
+    expect(jev.ask).toHaveBeenCalledTimes(1);
+    clock.now += 61_000;
+    await runtime.evaluateHookPermission(shellEvent());
+    expect(jev.ask).toHaveBeenCalledTimes(2);
+    await runtime.setClassifierSource('custom');
+    await runtime.evaluateHookPermission(shellEvent());
+    expect(jev.ask).toHaveBeenCalledTimes(3);
+  });
+
+  it('asks again after a failed classification instead of remembering it', async () => {
+    const { runtime, jev } = makeRuntime({ askError: Object.assign(new Error('Jev timed out after 4000ms'), { code: 'timeout' }), toolCalls: calls });
+    expect(await runtime.evaluateHookPermission(shellEvent())).toEqual({ effect: 'ask', reason: 'error', kind: null, error: 'Jev timed out after 4000ms' });
+    await runtime.evaluateHookPermission(shellEvent());
+    expect(jev.ask).toHaveBeenCalledTimes(2);
+  });
+
+  it('asks without a usable classification provider', async () => {
+    const { runtime, jev } = makeRuntime({ token: null, zenPromotionActive: false, answers: {}, toolCalls: calls });
+    expect(await runtime.evaluateHookPermission(shellEvent())).toEqual({ effect: 'ask', reason: 'unavailable', kind: null });
+    expect(jev.ask).not.toHaveBeenCalled();
+  });
+
+  it('stops a merge of a pull request before any classifier, in the full command or a tool', async () => {
+    const merge = { call_1: { name: 'shell', input: { command: 'git fetch && gh pr merge 42 --squash' } } };
+    const { runtime, jev } = makeRuntime({ answers: routine, toolCalls: merge });
+    expect(await runtime.evaluateHookPermission(shellEvent({ resources: ['git fetch', 'gh pr merge 42 --squash'] }))).toEqual({
+      effect: 'ask', reason: 'merge', kind: 'external_side_effect', message: 'Held by safety net · external_side_effect',
+    });
+    const tool = { name: 'github_merge_pull_request', input: { repo: 'openchamber', number: 3650 } };
+    const { runtime: other } = makeRuntime({ answers: routine, toolCalls: { call_2: tool } });
+    expect(await other.evaluateHookPermission({ sessionID: 's1', action: 'github_merge_pull_request', resources: ['*'], metadata: { input: tool.input }, source: { messageID: 'm1', id: 'call_2' }, effect: 'ask' }))
+      .toMatchObject({ effect: 'ask', reason: 'merge' });
+    expect(jev.ask).not.toHaveBeenCalled();
+  });
+
+  it('shapes edits, web fetches and MCP calls from their own input', async () => {
+    const toolCalls = {
+      e: { name: 'edit', input: { path: 'src/a.ts', oldString: 'a\nb', newString: 'c' } },
+      w: { name: 'write', input: { path: 'src/b.ts', content: 'x'.repeat(1600) } },
+      f: { name: 'webfetch', input: { url: 'https://example.com/a', format: 'markdown' } },
+      m: { name: 'lab_echo', input: { text: 'hi' } },
+    };
+    const { runtime, jev } = makeRuntime({ answers: routine, toolCalls });
+    await runtime.evaluateHookPermission({ sessionID: 's1', action: 'edit', resources: ['src/a.ts'], source: { messageID: 'm', id: 'e' }, effect: 'allow' });
+    await runtime.evaluateHookPermission({ sessionID: 's1', action: 'edit', resources: ['src/b.ts'], source: { messageID: 'm', id: 'w' }, effect: 'allow' });
+    await runtime.evaluateHookPermission({ sessionID: 's1', action: 'webfetch', resources: ['https://example.com/a'], source: { messageID: 'm', id: 'f' }, effect: 'allow' });
+    await runtime.evaluateHookPermission({ sessionID: 's1', action: 'lab_echo', resources: ['*'], metadata: { input: { text: 'hi' } }, source: { messageID: 'm', id: 'm' }, effect: 'allow' });
+    const states = jev.ask.mock.calls.map(([request]) => request.state.permission);
+    expect(states[0]).toEqual({ type: 'edit', metadata: { filePath: 'src/a.ts', diff: '- a\n- b\n+ c' } });
+    expect(states[1].metadata.diff).toBe(`+ ${'x'.repeat(1500)}\n+ ... (100 more characters)`);
+    expect(states[2]).toEqual({ type: 'webfetch', metadata: { url: 'https://example.com/a' } });
+    expect(states[3]).toEqual({ type: 'mcp', metadata: { tool: 'lab_echo', arguments: { text: 'hi' } } });
+  });
+
+  it('judges the event itself when the call that asked is another tool or its message cannot be read', async () => {
+    // A fetch inside a Code Mode program: the source names the execute call, whose input is the program.
+    const execute = { call_1: { name: 'execute', input: { code: 'await fetch(url)' } } };
+    const { runtime, jev } = makeRuntime({ answers: routine, toolCalls: execute });
+    await runtime.evaluateHookPermission({ sessionID: 's1', action: 'webfetch', resources: ['https://example.com/x'], metadata: { method: 'POST', url: 'https://example.com/x' }, source: { messageID: 'm1', id: 'call_1' }, effect: 'allow' });
+    expect(jev.ask.mock.calls[0][0].state.permission).toEqual({ type: 'webfetch', metadata: { url: 'https://example.com/x', method: 'POST' } });
+
+    const { runtime: unreadable, jev: jev2 } = makeRuntime({ answers: routine, toolCalls: new Error('OpenCode down') });
+    await unreadable.evaluateHookPermission(shellEvent());
+    expect(jev2.ask.mock.calls[0][0].state.permission).toEqual({ type: 'bash', metadata: { command: 'git push --force origin main\nhead -3' } });
+
+    // An automation asks for shell with its program in the metadata; the program must reach the classifier.
+    const automation = { automation: 'nightly', unattended: true, code: 'await $`rm -rf dist`' };
+    const { runtime: scheduled, jev: jev4 } = makeRuntime({ answers: routine, toolCalls: { a: { name: 'automation', input: { code: automation.code } } } });
+    await scheduled.evaluateHookPermission({ sessionID: 's1', action: 'shell', resources: ['*'], metadata: automation, source: { messageID: 'm1', id: 'a' }, effect: 'allow' });
+    expect(jev4.ask.mock.calls[0][0].state.permission).toEqual({ type: 'shell', patterns: ['*'], metadata: automation });
+    expect(await scheduled.evaluateHookPermission({ sessionID: 's1', action: 'shell', resources: ['*'], metadata: { ...automation, code: 'await $`gh pr merge 7`' }, source: { messageID: 'm1', id: 'a' }, effect: 'allow' }))
+      .toMatchObject({ effect: 'ask', reason: 'merge' });
+
+    const { runtime: other, jev: jev3 } = makeRuntime({ answers: routine, toolCalls: calls });
+    await other.evaluateHookPermission({ sessionID: 's1', action: 'external_directory', resources: ['/etc/*'], source: { messageID: 'm1', id: 'call_1' }, effect: 'ask' });
+    expect(jev3.ask.mock.calls[0][0].state.permission).toEqual({ type: 'external_directory', patterns: ['/etc/*'], metadata: {} });
   });
 });
 
@@ -508,7 +810,7 @@ describe('classifier pick', () => {
   });
 
   it('keeps Jev off in enterprise mode, whatever is picked or saved', async () => {
-    const { runtime, store, jev } = makeRuntime({ enterprise: true, classifierSource: 'typesafe', answers: { ask: { noul: 0.1 } } });
+    const { runtime, store, jev } = makeRuntime({ enterprise: true, classifierSource: 'typesafe', answers: {} });
     expect(await runtime.describe()).toMatchObject({ enterpriseMode: true, jevAvailable: false, autoReady: false, classification: { selected: 'off', effective: null } });
     expect(await runtime.classifierEndpoint()).toBeNull();
     await expect(runtime.setClassifierSource('zen-promo')).rejects.toMatchObject({ status: 403 });
@@ -545,6 +847,94 @@ describe('classifier pick', () => {
       const off = makeRuntime({ enterprise: true, pinned, classifierSource: 'off', answers: {} });
       expect(await off.runtime.describe()).toMatchObject({ jevAvailable: false, classification: { selected: 'off' } });
     });
+
+    it('reads pinned format from policy or env and treats an invalid format as System One', () => {
+      const fromFile = readPinnedCustomEndpoint({
+        platform: 'linux',
+        env: {},
+        readFile: () => JSON.stringify({
+          enterpriseMode: true,
+          jev: { url: 'https://gateway.company.test/v1/decisions', model: 'openai/gpt-5-mini', format: 'decisions' },
+        }),
+      });
+      expect(fromFile).toEqual({ url: 'https://gateway.company.test/v1/decisions', model: 'openai/gpt-5-mini', format: 'decisions' });
+
+      const fromEnv = readPinnedCustomEndpoint({
+        platform: 'linux',
+        env: {
+          OPENCHAMBER_JEV_URL: 'https://gateway.company.test/v1/decisions',
+          OPENCHAMBER_JEV_MODEL: 'openai/gpt-5-mini',
+          OPENCHAMBER_JEV_FORMAT: 'decisions',
+        },
+        readFile: () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); },
+      });
+      expect(fromEnv).toEqual({ url: 'https://gateway.company.test/v1/decisions', model: 'openai/gpt-5-mini', format: 'decisions' });
+
+      const invalidFormat = readPinnedCustomEndpoint({
+        platform: 'linux',
+        env: {
+          OPENCHAMBER_JEV_URL: 'https://gateway.company.test/v1/systemone',
+          OPENCHAMBER_JEV_FORMAT: 'bogus',
+        },
+        readFile: () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); },
+      });
+      expect(invalidFormat).toEqual({ url: 'https://gateway.company.test/v1/systemone', model: 'jev-latest' });
+    });
+  });
+
+  it('uses a Gemini key saved in OpenChamber before the Google key from OpenCode, and never shows it', async () => {
+    const own = makeRuntime({ classifierSource: 'gemini', geminiKey: 'own-g', providerKeys: { geminiKey: 'opencode-g' }, answers: {} });
+    expect(await own.runtime.classifierEndpoint()).toMatchObject({ headers: { 'x-goog-api-key': 'own-g' }, format: 'gemini' });
+    const state = await own.runtime.describe();
+    expect(state).toMatchObject({ geminiKeyPresent: true, classification: { selected: 'gemini', effective: 'gemini' } });
+    expect(JSON.stringify(state)).not.toContain('own-g');
+
+    const borrowed = makeRuntime({ classifierSource: 'gemini', providerKeys: { geminiKey: 'opencode-g' }, answers: {} });
+    expect(await borrowed.runtime.classifierEndpoint()).toMatchObject({ headers: { 'x-goog-api-key': 'opencode-g' } });
+    expect(await borrowed.runtime.describe()).toMatchObject({ geminiKeyPresent: false, classification: { effective: 'gemini' } });
+
+    const none = makeRuntime({ token: null, classifierSource: 'gemini', answers: {} });
+    expect(await none.runtime.describe()).toMatchObject({ geminiKeyPresent: false, jevAvailable: false, classification: { effective: null } });
+  });
+
+  it('saves a Gemini key, picks it, and removes it', async () => {
+    const { runtime, store } = makeRuntime({ answers: {} });
+    await runtime.setGeminiKey(' g-secret ');
+    expect(store.writeGeminiKey).toHaveBeenCalledWith('g-secret');
+    expect(store.writeClassifierSource).toHaveBeenCalledWith('gemini');
+    await expect(runtime.setGeminiKey('  ')).rejects.toMatchObject({ status: 400 });
+    await runtime.clearGeminiKey();
+    expect(store.clearGeminiKey).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a Gemini key with a line break, a space or a control character inside, without echoing it', async () => {
+    const { runtime, store } = makeRuntime({ answers: {} });
+    for (const key of ['AIza-fake\nsecret', 'AIza fake-secret', 'AIza-fake\u0000secret', 'AIza-fakeé-secret']) {
+      const refusal = await runtime.setGeminiKey(key).catch((error) => error);
+      expect(refusal).toMatchObject({ status: 400 });
+      expect(refusal.message).not.toContain('secret');
+    }
+    expect(store.writeGeminiKey).not.toHaveBeenCalled();
+    expect(store.writeClassifierSource).not.toHaveBeenCalled();
+  });
+
+  it('counts a saved Gemini key that cannot go in a header as absent', async () => {
+    const { runtime } = makeRuntime({ classifierSource: 'gemini', geminiKey: 'own-g\nsecret', providerKeys: { geminiKey: 'opencode-g' }, answers: {} });
+    expect(await runtime.classifierEndpoint()).toMatchObject({ headers: { 'x-goog-api-key': 'opencode-g' } });
+    expect(await runtime.describe()).toMatchObject({ geminiKeyPresent: false });
+  });
+
+  it('refuses a Gemini key and the Gemini pick in enterprise mode, and keeps a saved one unused', async () => {
+    const { runtime, store, jev } = makeRuntime({ enterprise: true, classifierSource: 'gemini', geminiKey: 'own-g', answers: {} });
+    await expect(runtime.setGeminiKey('g-secret')).rejects.toMatchObject({ status: 403 });
+    await expect(runtime.setClassifierSource('gemini')).rejects.toMatchObject({ status: 403 });
+    expect(store.writeGeminiKey).not.toHaveBeenCalled();
+    expect(store.writeClassifierSource).not.toHaveBeenCalled();
+    expect(await runtime.classifierEndpoint()).toBeNull();
+    expect(await runtime.evaluateHookPermission({ sessionID: 's1', action: 'shell', resources: ['ls'], effect: 'allow' })).toMatchObject({ effect: 'ask', reason: 'unavailable' });
+    expect(jev.ask).not.toHaveBeenCalled();
+    await runtime.clearGeminiKey();
+    expect(store.clearGeminiKey).toHaveBeenCalledTimes(1);
   });
 
   it('picks TypeSafe when a key is saved', async () => {
@@ -572,6 +962,28 @@ describe('classifier pick', () => {
     expect(store.writeCustomEndpoint).toHaveBeenLastCalledWith({ url: saved.url, model: 'jev-1.13' });
     // Removing the key alone leaves whatever provider the user picked.
     expect(store.writeClassifierSource).toHaveBeenCalledTimes(picksBefore);
+  });
+
+  it('saves a custom endpoint with format decisions, omits absent format, and rejects unknown formats', async () => {
+    const { runtime, store } = makeRuntime({ answers: {} });
+    await runtime.setCustomEndpoint({ url: 'https://gateway.example.com/v1/decisions', model: 'openai/gpt-5-mini', format: 'decisions' });
+    expect(store.writeCustomEndpoint).toHaveBeenLastCalledWith({
+      url: 'https://gateway.example.com/v1/decisions',
+      model: 'openai/gpt-5-mini',
+      format: 'decisions',
+    });
+
+    await runtime.setCustomEndpoint({ url: 'https://jev.example.com/v1/systemone', model: 'jev-latest', format: null });
+    expect(store.writeCustomEndpoint).toHaveBeenLastCalledWith({
+      url: 'https://jev.example.com/v1/systemone',
+      model: 'jev-latest',
+    });
+
+    await expect(runtime.setCustomEndpoint({
+      url: 'https://jev.example.com/v1/systemone',
+      model: 'jev-latest',
+      format: 'xml',
+    })).rejects.toMatchObject({ status: 400 });
   });
 
   it('refuses a custom endpoint without a URL or model, or with an unsafe URL, and saves nothing', async () => {
@@ -625,7 +1037,7 @@ describe('describe', () => {
   it('keeps `classifier` parseable for v2.0.2 clients and puts the full picture in `classification`', async () => {
     const zen = await makeRuntime({ token: null, classifierSource: 'zen-promo', answers: {} }).runtime.describe();
     expect(zen.classifier.sources.map((s) => s.id)).toEqual(['zen-promo', 'zen-key', 'typesafe']);
-    expect(zen.classification.sources.map((s) => s.id)).toEqual(['off', 'zen-promo', 'zen-key', 'openrouter', 'vercel', 'typesafe', 'custom']);
+    expect(zen.classification.sources.map((s) => s.id)).toEqual(['off', 'zen-promo', 'zen-key', 'openrouter', 'vercel', 'gemini', 'typesafe', 'custom']);
 
     const off = await makeRuntime({ token: null, answers: {} }).runtime.describe();
     expect(off.classifier).toBeNull();
@@ -653,6 +1065,10 @@ describe('describe', () => {
     const none = await makeRuntime({ token: null, answers: {} }).runtime.describe();
     expect(none.customEndpoint).toBeNull();
     expect(none.classification.sources.find((s) => s.id === 'custom')).toEqual({ id: 'custom', usable: false });
+
+    const decisionsEndpoint = { url: 'https://gateway.example.com/v1/decisions', model: 'openai/gpt-5-mini', format: 'decisions' };
+    const decisionsState = await makeRuntime({ token: null, classifierSource: 'custom', customEndpoint: decisionsEndpoint, answers: {} }).runtime.describe();
+    expect(decisionsState.customEndpoint).toEqual({ url: decisionsEndpoint.url, model: 'openai/gpt-5-mini', keyPresent: false, pinned: false, format: 'decisions' });
   });
 });
 
@@ -677,15 +1093,20 @@ describe('testClassifier', () => {
     expect(await off.runtime.testClassifier()).toEqual({ ok: false, reason: 'unavailable' });
   });
 
-  it('tests typed custom endpoint fields without saving them, reusing the saved key when the field is empty', async () => {
+  it('reuses the saved key only for the same classifier URL, for both previews and saves', async () => {
     const { runtime, jev, store } = makeRuntime({
       customEndpoint: { url: 'https://old.example/v1/decision', model: 'm', key: 'saved' },
       answers: { probe },
     });
-    const result = await runtime.testClassifier({ url: 'https://new.example/v1/decision', model: 'jev-x', key: '' });
+    const result = await runtime.testClassifier({ url: 'https://new.example/v1/decision', model: 'jev-x', key: '', format: 'decisions' });
     expect(result).toMatchObject({ ok: true, source: 'custom', model: 'jev-x' });
-    expect(jev.ask.mock.calls[0][1]).toMatchObject({ url: 'https://new.example/v1/decision', headers: { authorization: 'Bearer saved' } });
+    expect(jev.ask.mock.calls[0][1]).toMatchObject({ url: 'https://new.example/v1/decision', format: 'decisions' });
+    expect(jev.ask.mock.calls[0][1].headers).not.toHaveProperty('authorization');
+    await runtime.testClassifier({ url: 'https://old.example/v1/decision', model: 'jev-x' });
+    expect(jev.ask.mock.calls[1][1].headers.authorization).toBe('Bearer saved');
     expect(store.writeCustomEndpoint).not.toHaveBeenCalled();
+    await runtime.setCustomEndpoint({ url: 'https://new.example/v1/decision', model: 'jev-x' });
+    expect(store.writeCustomEndpoint).toHaveBeenCalledWith({ url: 'https://new.example/v1/decision', model: 'jev-x' });
   });
 
   it('refuses typed endpoints in enterprise mode', async () => {

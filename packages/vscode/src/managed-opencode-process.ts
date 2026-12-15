@@ -1,14 +1,39 @@
+import * as net from 'node:net';
 import { spawnOwnedProcess } from './owned-process';
-import { registerManagedProcess, unregisterManagedProcess } from './opencodeProcessRegistry';
+import type { ManagedProcessRegistry } from './opencodeProcessRegistry';
+
+export async function allocateManagedOpenCodePort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const server = net.createServer();
+
+    server.once('error', (error) => {
+      reject(error);
+    });
+
+    server.once('listening', () => {
+      const address = server.address();
+      const port = address && typeof address === 'object' ? address.port : 0;
+      server.close(() => {
+        if (port > 0) {
+          resolve(port);
+          return;
+        }
+        reject(new Error('Failed to allocate OpenCode port'));
+      });
+    });
+
+    server.listen(0, '127.0.0.1');
+  });
+}
 
 export function spawnManagedOpenCodeProcess(
   binary: string,
   args: string[],
-  options: { cwd: string; env: NodeJS.ProcessEnv; port: number; timeoutMs: number; signal: AbortSignal; sourceBinary: string; appBundleHint: string },
+  options: { registry: ManagedProcessRegistry; cwd: string; env: NodeJS.ProcessEnv; port: number; timeoutMs: number; signal: AbortSignal; sourceBinary: string; appBundleHint: string; stdinLeaseGraceMs?: number },
 ) {
   options.signal.throwIfAborted();
-  const owned = spawnOwnedProcess(binary, args, { cwd: options.cwd, env: options.env });
-  const registration = registerManagedProcess({
+  const owned = spawnOwnedProcess(binary, args, { cwd: options.cwd, env: options.env, stdinLeaseGraceMs: options.stdinLeaseGraceMs });
+  const registration = options.registry.registerManagedProcess({
     pid: owned.child.pid, ownerPid: process.pid, port: options.port, binary: options.sourceBinary, runtime: 'vscode',
   });
   let closing: Promise<void> | null = null;
@@ -16,7 +41,7 @@ export function spawnManagedOpenCodeProcess(
     if (!closing) closing = (async () => {
       await registration;
       await owned.terminate();
-      await unregisterManagedProcess(owned.child.pid);
+      await options.registry.unregisterManagedProcess(owned.child.pid);
     })();
     return closing;
   };
@@ -34,7 +59,6 @@ export function spawnManagedOpenCodeProcess(
       options.signal.removeEventListener('abort', onAbort);
       owned.child.stdout.off('data', onStdout);
       owned.child.stderr.off('data', capture);
-      // Continue draining after readiness without retaining server output.
       owned.child.stdout.resume();
       owned.child.stderr.resume();
       if (error) reject(error);
@@ -47,9 +71,8 @@ export function spawnManagedOpenCodeProcess(
       const lines = stdout.split('\n');
       stdout = (lines.pop() ?? '').slice(-32 * 1024);
       for (const line of lines) {
-        // OpenCode 2.x prints `server listening on http://host:port`; 1.x
-        // prefixed the same line with `opencode `. Anything else is noise.
-        const match = line.match(/(?:^|\s)server listening on\s+(https?:\/\/[^\s]+)/);
+        const match = line.match(/(?:^|\s)server listening on\s+(https?:\/\/[^\s]+)/)
+          ?? line.match(/^\s*\{"url":"(https?:\/\/[^"\s]+)"\}\s*$/);
         if (!match) continue;
         url = match[1];
         finish();

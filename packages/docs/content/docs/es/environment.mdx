@@ -50,6 +50,10 @@ Inicia OpenChamber en modo headless cuando vale `true` o `1`. Las rutas API sigu
 
 Orígenes que pueden mostrar OpenChamber dentro de un frame en su propia página, separados por espacios, por ejemplo `https://dash.example.com`. `*` permite cualquier sitio. Por defecto solo OpenChamber y sus apps de escritorio y móvil pueden incrustarlo, para que ningún otro sitio pueda superponer sus botones.
 
+### `OPENCHAMBER_TRUSTED_PROXIES`
+
+Direcciones de proxies inversos que se ejecutan en otra máquina o en otro contenedor, separadas por comas, como `192.168.1.10` o `172.18.0.0/16`. OpenChamber limita los intentos de inicio de sesión fallidos por cliente y solo lee la dirección del cliente de `X-Forwarded-For` cuando la petición llega desde esta máquina o desde una dirección de esta lista. Un proxy que no está en la lista cuenta como un único cliente, así que los intentos fallidos de una persona pueden impedir durante un rato que todos los que están detrás inicien sesión.
+
 ### `OPENCHAMBER_DATA_DIR`
 
 Cambia el directorio de datos de OpenChamber. Por defecto es `~/.config/openchamber`.
@@ -78,11 +82,19 @@ Cambia el endpoint de comprobación de actualizaciones. La mayoría de usuarios 
 
 Fuerza el gestor de paquetes usado para actualizar cuando la detección automática se equivoca.
 
+## Informes de uso
+
+### `DO_NOT_TRACK`
+
+Desactiva el informe de uso anónimo cuando tiene cualquier valor distinto de `0` o `false`, como `DO_NOT_TRACK=1`. Las comprobaciones de actualizaciones siguen funcionando para que te lleguen las correcciones de seguridad, pero ya no envían el ID de instalación anónimo. **Enviar informes anónimos de uso** aparece desactivado en Ajustes, con el motivo.
+
 ## Proxy
 
 ### `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`
 
 Envía a través de un proxy las solicitudes salientes propias de OpenChamber, como los límites de uso y los catálogos de skills. También funcionan los nombres en minúsculas. Los hosts de `NO_PROXY` se conectan directamente, y `localhost`, `127.0.0.1` y `::1` siempre lo hacen, así que las devoluciones de inicio de sesión y el servidor local de OpenCode siguen funcionando.
+
+**Ajustes > General > Proxy de salida** se aplica a las consultas de cuota y uso de OpenChamber, los metadatos de models.dev, los catálogos de skills (incluido Git con la identidad del sistema) y las comprobaciones de actualización del servidor. Introduce una URL de proxy HTTP o HTTPS sin credenciales ni ruta. Las solicitudes nuevas la usan de inmediato y fallan si el proxy no responde. Borra el campo y guarda para volver al entorno de inicio. El ajuste está oculto en la aplicación móvil, la interfaz web móvil y VS Code.
 
 ## Servidor OpenCode
 
@@ -102,6 +114,22 @@ Evita que OpenChamber arranque su propio servidor OpenCode cuando vale `true`.
 
 Hostname para el servidor OpenCode gestionado por OpenChamber. Por defecto es `127.0.0.1`.
 
+### `OPENCHAMBER_OPENCODE_HEALTH_TIMEOUT_MS`
+
+Tiempo límite de una comprobación de estado de OpenCode, en milisegundos. El valor predeterminado es `5000`.
+
+### `OPENCHAMBER_OPENCODE_HEALTH_CONSECUTIVE_FAILURES`
+
+Fallos consecutivos contabilizados antes de que OpenChamber reinicie un proceso de OpenCode administrado que sigue en ejecución. El valor predeterminado es `20`. Las sesiones ocupadas pueden retrasar el reinicio.
+
+### `OPENCHAMBER_OPENCODE_HEALTH_INTERVAL_MS`
+
+Sobrescribe el intervalo de comprobación de estado de OpenCode administrado, en milisegundos. También establece el tiempo mínimo entre fallos contabilizados. El valor predeterminado es `0`, que conserva el intervalo del servidor de `15000` milisegundos.
+
+### `OPENCHAMBER_OPENCODE_HEALTH_CACHE_MS`
+
+Tiempo en milisegundos durante el que OpenChamber reutiliza el resultado de una comprobación de estado de OpenCode administrado, incluidos los fallos. El valor predeterminado es `750`.
+
 ### `OPENCODE_BINARY`
 
 Ruta al ejecutable `opencode` que debe usar OpenChamber.
@@ -117,14 +145,6 @@ Ruta al directorio de configuración de OpenCode para agents, skills, snippets y
 ### `OPENCODE_DATA_DIR`
 
 Directorio de datos personalizado para el servidor OpenCode gestionado.
-
-### `OPENCODE_WSL_DISTRO`
-
-Elige la distro WSL usada para la integración con OpenCode en Windows.
-
-### `OPENCHAMBER_OPENCODE_WSL_DISTRO`
-
-Alias específico de OpenChamber para elegir la distro WSL. `OPENCODE_WSL_DISTRO` tiene prioridad si ambas están definidas.
 
 ### `OPENCODE_JWT_SECRET`
 

@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import express from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { registerSkillRoutes } from './skill-routes.js';
+import { parseSkillRepoSource } from '../skills-catalog/source.js';
 import {
   createSkill,
   deleteSkill,
@@ -14,13 +15,8 @@ import {
   renameSkill,
   updateSkill,
 } from './skills.js';
-import {
-  SKILL_DIR,
-  SKILL_SCOPE,
-  deleteSkillSupportingFile,
-  readSkillSupportingFile,
-  writeSkillSupportingFile,
-} from './shared.js';
+import { SKILL_DIR, SKILL_SCOPE } from './config-files.js';
+import { deleteSkillSupportingFile, readSkillSupportingFile, writeSkillSupportingFile } from './skill-files.js';
 
 const createTempProject = () => {
   const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-skill-routes-'));
@@ -28,7 +24,7 @@ const createTempProject = () => {
   return projectRoot;
 };
 
-const startSkillsApp = ({ projectRoot, overrides = {} }) => {
+const startSkillsApp = async ({ projectRoot, overrides = {} }) => {
   const app = express();
   app.use(express.json());
 
@@ -54,6 +50,7 @@ const startSkillsApp = ({ projectRoot, overrides = {} }) => {
     buildOpenCodeUrl: () => 'http://127.0.0.1:9/',
     getOpenCodeAuthHeaders: () => ({}),
     getOpenCodePort: () => 0,
+    getManagedOpenCodeProcessEnv: () => ({}),
     getSkillSources,
     discoverSkills,
     mergeDiscoveredSkills,
@@ -79,7 +76,11 @@ const startSkillsApp = ({ projectRoot, overrides = {} }) => {
     ...overrides,
   });
 
-  const server = app.listen(0);
+  const server = await new Promise((resolve, reject) => {
+    const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
+    listening.once('error', reject);
+  });
+  expect(server.address().address).toBe('127.0.0.1');
   const { port } = server.address();
   return {
     baseUrl: `http://127.0.0.1:${port}`,
@@ -96,6 +97,7 @@ describe('skill-routes directory soft fallback', () => {
   let appHandle = null;
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     if (appHandle) {
       await appHandle.close();
       appHandle = null;
@@ -108,7 +110,7 @@ describe('skill-routes directory soft fallback', () => {
 
   it('lists repository-local .agents skills after create even when list omits directory', async () => {
     projectRoot = createTempProject();
-    appHandle = startSkillsApp({ projectRoot });
+    appHandle = await startSkillsApp({ projectRoot });
 
     const createResponse = await fetch(`${appHandle.baseUrl}/api/config/skills/repo-local-skill`, {
       method: 'POST',
@@ -150,7 +152,7 @@ describe('skill-routes directory soft fallback', () => {
       'utf8',
     );
 
-    appHandle = startSkillsApp({ projectRoot });
+    appHandle = await startSkillsApp({ projectRoot });
     const listResponse = await fetch(`${appHandle.baseUrl}/api/config/skills`);
     expect(listResponse.status).toBe(200);
     const payload = await listResponse.json();
@@ -193,7 +195,7 @@ describe('skill-routes directory soft fallback', () => {
     );
 
     try {
-      appHandle = startSkillsApp({ projectRoot });
+      appHandle = await startSkillsApp({ projectRoot });
       const listResponse = await fetch(
         `${appHandle.baseUrl}/api/config/skills?directory=${encodeURIComponent(projectRoot)}`,
       );
@@ -246,20 +248,28 @@ describe('skill-routes directory soft fallback', () => {
             description: 'v2 built-in skill with a synthetic path',
           },
           {
+            id: 'report',
+            name: 'Report',
+            path: 'skill://report/SKILL.md',
+            description: 'Built-in skill as OpenCode 2.2.7 reports it',
+            content: '# Report\n\nCollect diagnostics.',
+          },
+          {
             id: 'unlocated-skill',
             name: 'unlocated-skill',
             description: 'Has neither field; must be dropped',
           },
+          { id: 'checkout:docs', name: 'checkout:docs', path: 'skill://checkout:docs/SKILL.md' },
         ],
       });
     });
     const stubServer = await new Promise((resolve) => {
-      const server = stub.listen(0, () => resolve(server));
+      const server = stub.listen(0, '127.0.0.1', () => resolve(server));
     });
     const stubPort = stubServer.address().port;
 
     try {
-      appHandle = startSkillsApp({
+      appHandle = await startSkillsApp({
         projectRoot,
         overrides: {
           buildOpenCodeUrl: () => `http://127.0.0.1:${stubPort}/`,
@@ -276,6 +286,13 @@ describe('skill-routes directory soft fallback', () => {
       const byName = new Map(payload.skills.map((skill) => [skill.name, skill]));
 
       expect(byName.has('v2-path-skill')).toBe(true);
+      const globalResponse = await fetch(`${appHandle.baseUrl}/api/config/skills?machineOnly=1`);
+      expect(globalResponse.status).toBe(200);
+      const globalNames = (await globalResponse.json()).skills.map((skill) => skill.name);
+      expect(globalNames).not.toContain('v2-path-skill');
+      expect(byName.has('checkout:docs')).toBe(true);
+      expect(globalNames).not.toContain('checkout:docs');
+      expect(globalNames).toContain('OpenCode');
       expect(byName.get('v2-path-skill').path).toContain('v2-path-skill');
 
       expect(byName.has('v1-location-skill')).toBe(true);
@@ -283,6 +300,16 @@ describe('skill-routes directory soft fallback', () => {
 
       expect(byName.get('OpenCode')?.path).toBe('<built-in>');
       expect(byName.get('OpenCode')?.renamable).toBe(false);
+
+      // A `skill://` built-in has no file: it is marked built-in, so Settings
+      // shows the content OpenCode sent, read-only.
+      expect(byName.get('Report')).toMatchObject({ id: 'report', path: '<built-in>', renamable: false });
+      const detailResponse = await fetch(
+        `${appHandle.baseUrl}/api/config/skills/Report?directory=${encodeURIComponent(projectRoot)}`,
+      );
+      expect(detailResponse.status).toBe(200);
+      const detail = await detailResponse.json();
+      expect(detail.sources.md).toMatchObject({ exists: true, path: null, instructions: '# Report\n\nCollect diagnostics.' });
 
       expect(byName.has('unlocated-skill')).toBe(false);
     } finally {
@@ -292,7 +319,7 @@ describe('skill-routes directory soft fallback', () => {
   it('hides a curated source\'s excluded skills from its catalog listing', async () => {
     projectRoot = createTempProject();
     const scanItem = (skillName) => ({ repoSource: 'acme/skills', skillDir: `skills/${skillName}`, skillName, installable: true });
-    appHandle = startSkillsApp({
+    appHandle = await startSkillsApp({
       projectRoot,
       overrides: {
         getCuratedSkillsSources: () => [
@@ -332,14 +359,14 @@ describe('skill-routes directory soft fallback', () => {
       }));
 
       const scanItem = (repoSource) => ({ repoSource, skillDir: 'skills/skill-creator', skillName: 'skill-creator', installable: true });
-      appHandle = startSkillsApp({
+      appHandle = await startSkillsApp({
         projectRoot,
         overrides: {
           getCuratedSkillsSources: () => [
             { id: 'acme', label: 'Acme', source: 'acme/skills', defaultSubpath: 'skills' },
             { id: 'other', label: 'Other', source: 'other/skills', defaultSubpath: 'skills' },
           ],
-          parseSkillRepoSource: () => ({ ok: true, host: 'github.com', normalizedRepo: 'owner/repo' }),
+          parseSkillRepoSource,
           scanSkillsRepository: async (input) => ({ ok: true, items: [scanItem(input?.source === 'other/skills' ? 'other/skills' : 'acme/skills')] }),
         },
       });
@@ -375,15 +402,15 @@ describe('skill-routes directory soft fallback', () => {
     const previousDataDir = process.env.OPENCHAMBER_DATA_DIR;
     process.env.OPENCHAMBER_DATA_DIR = dataDir;
     try {
-      appHandle = startSkillsApp({
+      appHandle = await startSkillsApp({
         projectRoot,
         overrides: {
           resolveCatalogGitIdentity: async () => ({ ok: true, identity: { transport: 'https', credentialId: 'ref', endpoint: 'https://github.com/owner/repo.git' } }),
-          installSkillsFromRepository: async () => ({
-            ok: true,
-            installed: [{ skillName: 'skill-creator', skillDir: 'skills/skill-creator', scope: 'user', source: 'opencode' }],
-            skipped: [],
-          }),
+          installSkillsFromRepository: async ({ recordInstall }) => {
+            const entry = { skillName: 'skill-creator', skillDir: 'skills/skill-creator', scope: 'user', source: 'opencode', commit: 'a'.repeat(40) };
+            recordInstall(entry);
+            return { ok: true, installed: [entry], skipped: [] };
+          },
         },
       });
 
@@ -406,12 +433,152 @@ describe('skill-routes directory soft fallback', () => {
         skillDir: 'skills/skill-creator',
         sourceId: 'acme',
         sourceRef: 'owner/repo',
+        commit: 'a'.repeat(40),
       }));
     } finally {
       if (previousDataDir === undefined) delete process.env.OPENCHAMBER_DATA_DIR;
       else process.env.OPENCHAMBER_DATA_DIR = previousDataDir;
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+
+  it('probes skill sources without synchronous filesystem calls', async () => {
+    projectRoot = createTempProject();
+    const skillDir = path.join(projectRoot, '.opencode', 'skill', 'probe-skill');
+    fs.mkdirSync(skillDir, { recursive: true });
+    const skillPath = path.join(skillDir, 'SKILL.md');
+    fs.writeFileSync(skillPath, '---\nname: probe-skill\ndescription: Legacy path\n---\nBody\n');
+    const discovered = { name: 'probe-skill', path: skillPath, scope: 'project', source: 'opencode' };
+    const exists = vi.spyOn(fs, 'existsSync');
+    const stat = vi.spyOn(fs, 'statSync');
+
+    const sources = await getSkillSources('probe-skill', projectRoot, discovered, { includeSupportingFiles: false });
+
+    expect(sources.projectMd.path).toBe(skillPath);
+    expect(sources.projectMd.exists).toBe(true);
+    expect(sources.md.instructions).toBe('Body');
+    expect(exists).not.toHaveBeenCalled();
+    expect(stat).not.toHaveBeenCalled();
+  });
+
+  it('reads each skill file once per list request and refreshes on the next request', async () => {
+    projectRoot = createTempProject();
+    const paths = [];
+    for (let index = 0; index < 72; index += 1) {
+      const name = `read-once-${index}`;
+      const skillDir = path.join(projectRoot, '.agents', 'skills', name);
+      fs.mkdirSync(skillDir, { recursive: true });
+      const skillPath = path.join(skillDir, 'SKILL.md');
+      fs.writeFileSync(skillPath, `---\nname: ${name}\ndescription: Read once\n---\nBody\n`);
+      paths.push(skillPath);
+    }
+    appHandle = await startSkillsApp({ projectRoot });
+    const read = vi.spyOn(fs.promises, 'readFile');
+    const url = `${appHandle.baseUrl}/api/config/skills?directory=${encodeURIComponent(projectRoot)}`;
+    const response = await fetch(url);
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.skills.filter((skill) => skill.name.startsWith('read-once-'))).toHaveLength(paths.length);
+    expect(read.mock.calls.filter(([file]) => paths.includes(file))).toHaveLength(paths.length);
+    for (const skillPath of paths) {
+      expect(read.mock.calls.filter(([file]) => file === skillPath)).toHaveLength(1);
+    }
+
+    fs.writeFileSync(paths[0], '---\nname: read-once-0\ndescription: Updated\n---\nNew body\n');
+    const refreshed = await (await fetch(url)).json();
+    expect(refreshed.skills.find((skill) => skill.name === 'read-once-0').sources.md.instructions).toBe('New body');
+    for (const skillPath of paths) {
+      expect(read.mock.calls.filter(([file]) => file === skillPath)).toHaveLength(2);
+    }
+  });
+
+  it('keeps the serialized list response for duplicate names in different roots', async () => {
+    projectRoot = createTempProject();
+    const name = 'duplicate-response';
+    const claudePath = path.join(projectRoot, '.claude', 'skills', name, 'SKILL.md');
+    const projectPath = path.join(projectRoot, '.opencode', 'skills', name, 'SKILL.md');
+    for (const [file, description] of [[claudePath, 'Claude copy'], [projectPath, 'Project copy']]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `---\nname: ${name}\ndescription: ${description}\ndisable-model-invocation: true\n---\n${description} body\n`);
+    }
+    appHandle = await startSkillsApp({
+      projectRoot,
+      overrides: {
+        discoverSkills: async (directory, options) => (await discoverSkills(directory, options))
+          .filter((skill) => skill.name === name),
+      },
+    });
+    const response = await fetch(`${appHandle.baseUrl}/api/config/skills`);
+    expect(response.status).toBe(200);
+    // Captured against the unchanged implementation; key order is intentional.
+    const expected = {
+      skills: [{
+        name, path: projectPath, scope: 'project', source: 'opencode', description: 'Project copy',
+        sources: {
+          md: {
+            exists: true, path: projectPath, dir: path.dirname(projectPath), scope: 'project', source: 'opencode',
+            fields: ['name', 'description', 'disable-model-invocation', 'instructions'], name,
+            description: 'Project copy', instructions: 'Project copy body', disableModelInvocation: true,
+          },
+          projectMd: { exists: true, path: projectPath, dir: path.dirname(projectPath) },
+          claudeMd: { exists: true, path: claudePath, dir: path.dirname(claudePath) },
+          userMd: { exists: false, path: path.join(SKILL_DIR, name, 'SKILL.md'), dir: null },
+          userClaudeMd: { exists: false, path: path.join(os.homedir(), '.claude', 'skills', name, 'SKILL.md'), dir: null },
+          userAgentsMd: { exists: false, path: path.join(os.homedir(), '.agents', 'skills', name, 'SKILL.md'), dir: null },
+        },
+        renamable: true,
+      }],
+      externalSkills: {
+        claudeDisabled: false,
+      },
+      openCodeSkillsUnavailable: true,
+    };
+    expect(await response.text()).toBe(JSON.stringify(expected));
+  });
+
+  it('reports the external-skill switches the managed OpenCode was started with, and none for an external one', async () => {
+    projectRoot = createTempProject();
+    let managedEnv = { OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: '1' };
+    appHandle = await startSkillsApp({
+      projectRoot,
+      overrides: { getManagedOpenCodeProcessEnv: () => managedEnv },
+    });
+    const read = async () => (await (await fetch(`${appHandle.baseUrl}/api/config/skills`)).json()).externalSkills;
+    expect(await read()).toEqual({ claudeDisabled: true });
+
+    for (const value of ['TRUE', 'yes', ' true ', '0']) {
+      managedEnv = { OPENCODE_DISABLE_CLAUDE_CODE: value };
+      expect(await read()).toEqual({ claudeDisabled: value === 'TRUE' });
+    }
+
+    managedEnv = null;
+    expect(await read()).toBeUndefined();
+  });
+
+  it('reuses the parsed copy at OpenCode\'s path when local discovery selects another root', async () => {
+    projectRoot = createTempProject();
+    const name = 'authoritative-copy';
+    const claudePath = path.join(projectRoot, '.claude', 'skills', name, 'SKILL.md');
+    const projectPath = path.join(projectRoot, '.opencode', 'skills', name, 'SKILL.md');
+    for (const [file, description] of [[claudePath, 'Claude copy'], [projectPath, 'Project copy']]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `---\nname: ${name}\ndescription: ${description}\n---\n${description} body\n`);
+    }
+    const parsedFiles = new Map();
+    const local = (await discoverSkills(projectRoot, { parsedFiles })).find((skill) => skill.name === name);
+    expect(local.path).toBe(projectPath);
+    const authoritative = { ...local, path: claudePath, source: 'claude' };
+    const read = vi.spyOn(fs.promises, 'readFile');
+    const sources = await getSkillSources(name, projectRoot, authoritative, { includeSupportingFiles: false, parsedFiles });
+    expect(sources.md.path).toBe(claudePath);
+    expect(sources.md.description).toBe('Claude copy');
+    expect(sources.md.instructions).toBe('Claude copy body');
+    expect(read).not.toHaveBeenCalled();
+
+    fs.unlinkSync(claudePath);
+    const missing = await getSkillSources(name, projectRoot, authoritative, { includeSupportingFiles: false, parsedFiles });
+    expect(missing.md.exists).toBe(false);
+    expect(missing.md.path).toBeNull();
   });
 
   it('leaves supporting files out of the list and keeps them in the skill detail', async () => {
@@ -424,7 +591,7 @@ describe('skill-routes directory soft fallback', () => {
     );
     fs.writeFileSync(path.join(skillDir, 'references', 'guide.md'), '# Guide\n');
 
-    appHandle = startSkillsApp({ projectRoot });
+    appHandle = await startSkillsApp({ projectRoot });
     const query = `?directory=${encodeURIComponent(projectRoot)}`;
 
     const list = await (await fetch(`${appHandle.baseUrl}/api/config/skills${query}`)).json();
@@ -458,12 +625,12 @@ describe('skill-routes directory soft fallback', () => {
       res.json({ data: [] });
     });
     const stubServer = await new Promise((resolve) => {
-      const server = stub.listen(0, () => resolve(server));
+      const server = stub.listen(0, '127.0.0.1', () => resolve(server));
     });
     const stubPort = stubServer.address().port;
 
     try {
-      appHandle = startSkillsApp({
+      appHandle = await startSkillsApp({
         projectRoot,
         overrides: {
           buildOpenCodeUrl: () => `http://127.0.0.1:${stubPort}/`,
@@ -487,13 +654,13 @@ describe('skill-routes directory soft fallback', () => {
 
   it('resolves account-token identities for scan and install', async () => {
     projectRoot = createTempProject();
-    const account = { provider: 'github', instance: 'github.com', accountId: 'account-one' };
+    const account = { provider: 'github', instance: 'github.com', accountId: 'account-one', credentialRevision: 2 };
     const profile = { id: 'work', transport: 'account', account };
     const credentialResolver = { resolve: async () => ({}) };
     const resolved = [];
     const scanResponse = { ok: true, items: [] };
     const installResponse = { ok: true, installed: [], skipped: [] };
-    appHandle = startSkillsApp({
+    appHandle = await startSkillsApp({
       projectRoot,
       overrides: {
         getProfile: () => profile,
@@ -566,7 +733,7 @@ describe('skill-routes directory soft fallback', () => {
   it('uses the managed SSH identity and endpoint for catalog scans', async () => {
     projectRoot = createTempProject();
     let scanInput;
-    appHandle = startSkillsApp({
+    appHandle = await startSkillsApp({
       projectRoot,
       overrides: {
         getProfile: () => ({
@@ -603,7 +770,7 @@ describe('skill-routes directory soft fallback', () => {
   it('keeps the System identity on the server Git configuration', async () => {
     projectRoot = createTempProject();
     let scanInput;
-    appHandle = startSkillsApp({
+    appHandle = await startSkillsApp({
       projectRoot,
       overrides: {
         parseSkillRepoSource: () => ({
@@ -630,7 +797,7 @@ describe('skill-routes directory soft fallback', () => {
   it('refuses to fall back when the selected account identity is unavailable', async () => {
     projectRoot = createTempProject();
     let scanned = false;
-    appHandle = startSkillsApp({
+    appHandle = await startSkillsApp({
       projectRoot,
       overrides: {
         getProfile: () => ({
@@ -687,7 +854,7 @@ describe('skill-routes delete location', () => {
 
   it('deletes only the copy at the given scope and source', async () => {
     projectRoot = createTempProject();
-    appHandle = startSkillsApp({ projectRoot });
+    appHandle = await startSkillsApp({ projectRoot });
     const agentsCopy = writeProjectSkill(projectRoot, '.agents', 'located-skill');
     const claudeCopy = writeProjectSkill(projectRoot, '.claude', 'located-skill');
     const query = `directory=${encodeURIComponent(projectRoot)}`;
@@ -701,7 +868,7 @@ describe('skill-routes delete location', () => {
 
   it('fails without touching other copies when the given location has none', async () => {
     projectRoot = createTempProject();
-    appHandle = startSkillsApp({ projectRoot });
+    appHandle = await startSkillsApp({ projectRoot });
     const claudeCopy = writeProjectSkill(projectRoot, '.claude', 'elsewhere-skill');
     const query = `directory=${encodeURIComponent(projectRoot)}`;
 
@@ -713,7 +880,7 @@ describe('skill-routes delete location', () => {
 
   it('rejects an unknown location', async () => {
     projectRoot = createTempProject();
-    appHandle = startSkillsApp({ projectRoot });
+    appHandle = await startSkillsApp({ projectRoot });
 
     const response = await fetch(`${appHandle.baseUrl}/api/config/skills/any-skill?scope=user&source=elsewhere`, { method: 'DELETE' });
 

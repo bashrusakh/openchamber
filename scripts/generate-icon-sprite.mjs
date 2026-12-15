@@ -12,15 +12,89 @@ import { readFileSync, writeFileSync, readdirSync, statSync } from "node:fs"
 import { resolve, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
 
+import { glyphInner } from "./brand/geometry.mjs"
+import { leadBotGlyphs } from "./icons/lead-bots.mjs"
+import { openInAppGlyphs } from "./icons/open-in-apps.mjs"
+
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, "..")
 const remixPath = resolve(repoRoot, "node_modules/@remixicon/react/index.mjs")
 const outPath = resolve(repoRoot, "packages/ui/src/components/icon/sprite.ts")
 
 const customIconData = new Map([
+  ...openInAppGlyphs,
+  ...leadBotGlyphs,
+  // The OpenChamber glyph from scripts/brand, scaled from its 32 grid to 24.
+  // Its brand stroke turns hairline at row size next to Remixicon's 2px
+  // lines, so the sprite draws it heavier.
+  ["openchamber", `<g transform="scale(0.75)">${glyphInner({ stroke: 2.1 })}</g>`],
+  // OpenCode's mark (packages/identity/mark.svg in the OpenCode repository):
+  // a 4:5 frame with the lower half of its opening filled, drawn as a 2px line
+  // to sit beside Remixicon's line glyphs.
   [
-    "openchamber",
-    `<polygon points="12 2.5 3.5 7.4 3.5 17.2 12 22.1 20.5 17.2 20.5 7.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><polyline points="3.5 7.4 12 12.3 20.5 7.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><line x1="12" y1="12.3" x2="12" y2="22.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="m12 5.5 3.7 2.1L12 9.7 8.3 7.6 12 5.5Zm0 1.5-1 .6 1 .6 1-.6-1-.6Z" fill="currentColor" fill-rule="evenodd"/>`,
+    "opencode",
+    `<path fill="none" stroke="currentColor" stroke-width="2" d="M6 4.5h12v15H6Z"/><path fill="currentColor" d="M9 10.5h6v6H9Z"/>`,
+  ],
+  // Worktree: Remixicon has none. Its folder with the bottom-right corner cut
+  // away for an emblem, as `folder-shared` does, holding a three-node branch
+  // in 2px lines like `git-branch`.
+  [
+    "worktree",
+    `<path fill="currentColor" d="M22 11H20V7H11.5858L9.58579 5H4V19H11V21H3C2.44772 21 2 20.5523 2 20V4C2 3.44772 2.44772 3 3 3H10.4142L12.4142 5H21C21.5523 5 22 5.44772 22 6V11Z"/><path fill="none" stroke="currentColor" stroke-width="2" d="M15.5 14V21M21 14V14.5C21 16.4 19.9 17.5 18 17.5H17.5C16.4 17.5 15.5 18.4 15.5 19.5"/><circle fill="currentColor" cx="15.5" cy="14" r="2"/><circle fill="currentColor" cx="21" cy="14" r="2"/><circle fill="currentColor" cx="15.5" cy="21" r="2"/>`,
+  ],
+  // The center zone of the context panel window: Remixicon has a left, right
+  // and bottom panel but no middle one. `layout-left` and `layout-right`
+  // combined, so the three zone icons in a menu read as one set.
+  [
+    "layout-center",
+    `<path fill="currentColor" d="M21 3C21.5523 3 22 3.44772 22 4V20C22 20.5523 21.5523 21 21 21H3C2.44772 21 2 20.5523 2 20V4C2 3.44772 2.44772 3 3 3H21ZM7 5H4V19H7V5ZM15 5H9V19H15V5ZM20 5H17V19H20V5Z"/>`,
+  ],
+  // Grouped calls in the transcript: one family, a sheet with another behind it, and inside it what
+  // the calls did. The single call's own icon in its place read as another call.
+  [
+    "group-run",
+    `<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6.5 4H17.5"/><rect fill="none" stroke="currentColor" stroke-width="2" x="3" y="8" width="18" height="13" rx="2"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M7.5 12L10 14.5L7.5 17M12.5 17H16.5"/>`,
+  ],
+  [
+    "group-edit",
+    `<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6.5 4H17.5"/><rect fill="none" stroke="currentColor" stroke-width="2" x="3" y="8" width="18" height="13" rx="2"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M6.5 14.5H10.5M8.5 12.5V16.5M13.5 14.5H17.5"/>`,
+  ],
+  [
+    "group-explore",
+    `<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6.5 4H17.5"/><rect fill="none" stroke="currentColor" stroke-width="2" x="3" y="8" width="18" height="13" rx="2"/><circle fill="none" stroke="currentColor" stroke-width="1.8" cx="11.2" cy="13.8" r="2.6"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M13.2 15.8L15.5 18"/>`,
+  ],
+  [
+    "group-other",
+    `<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6.5 4H17.5"/><rect fill="none" stroke="currentColor" stroke-width="2" x="3" y="8" width="18" height="13" rx="2"/><circle fill="currentColor" cx="8" cy="14.5" r="1.3"/><circle fill="currentColor" cx="12" cy="14.5" r="1.3"/><circle fill="currentColor" cx="16" cy="14.5" r="1.3"/>`,
+  ],
+  // Lead: an agent's head in 2px lines with its work branching down to three
+  // sessions, what a lead does. Remixicon has no agent mark; the head keeps
+  // it apart from `organization-chart` and `node-tree`, and it stays clear at
+  // 14px in the sidebar's chevron slot. An earlier summit with a pennant read
+  // as a coat hanger at that size.
+  [
+    "lead",
+    `<rect fill="none" stroke="currentColor" stroke-width="2" x="6" y="2" width="12" height="9" rx="2.5"/><circle fill="currentColor" cx="10" cy="6.5" r="1.3"/><circle fill="currentColor" cx="14" cy="6.5" r="1.3"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="M12 11v6M5 17v-3h14v3"/><circle fill="currentColor" cx="5" cy="19.5" r="2.2"/><circle fill="currentColor" cx="12" cy="19.5" r="2.2"/><circle fill="currentColor" cx="19" cy="19.5" r="2.2"/>`,
+  ],
+  // The Session card toggle: a window whose upper right corner is fenced off
+  // as a card. Drawn from the maintainer's mockup, a 2-unit stroke turned into
+  // the sprite's filled form: the frame is a rounded rectangle (radius 2 on
+  // the stroke's centre, so 3 outside and 1 inside), more rounded than
+  // `layout-left`'s, as wide as the `computer` monitor's screen and as tall as
+  // the monitor with its stand and placed as it is (x 2-22, y 3-22), so the
+  // header's icons match in optical size and its edges land on whole pixels
+  // at 16px; the fence is two straight lines, down from the top edge at x 13.5
+  // to y 13 and across to the right edge, meeting in a square corner and
+  // joining the frame square.
+  [
+    "panel-card",
+    `<path fill="currentColor" fill-rule="evenodd" d="M5 3H19A3 3 0 0 1 22 6V19A3 3 0 0 1 19 22H5A3 3 0 0 1 2 19V6A3 3 0 0 1 5 3ZM5 5A1 1 0 0 0 4 6V19A1 1 0 0 0 5 20H19A1 1 0 0 0 20 19V6A1 1 0 0 0 19 5ZM12.5 5H14.5V12H20V14H12.5Z"/>`,
+  ],
+  // The left sidebar toggle, the Session card toggle's pair: the same rounded
+  // frame, with `layout-left`'s full-height divider (x 7-9).
+  [
+    "panel-left",
+    `<path fill="currentColor" fill-rule="evenodd" d="M5 3H19A3 3 0 0 1 22 6V19A3 3 0 0 1 19 22H5A3 3 0 0 1 2 19V6A3 3 0 0 1 5 3ZM5 5A1 1 0 0 0 4 6V19A1 1 0 0 0 5 20H19A1 1 0 0 0 20 19V6A1 1 0 0 0 19 5ZM7 5H9V20H7Z"/>`,
   ],
   // Command Code — corner squares + center square (official logo geometry).
   [
@@ -38,6 +112,8 @@ const customIconData = new Map([
     `<g transform="translate(0.2 0.2) scale(0.18)"><path fill="currentColor" d="M87.295 89.022c.763-2.617.472-5.015-.8-6.796-1.163-1.635-3.125-2.58-5.488-2.689l-44.737-.581c-.291 0-.545-.145-.691-.363s-.182-.509-.109-.8c.145-.436.581-.763 1.054-.8l45.137-.581c5.342-.254 11.157-4.579 13.192-9.885l2.58-6.723c.109-.291.145-.581.073-.872-2.906-13.158-14.644-22.97-28.672-22.97-12.938 0-23.913 8.359-27.838 19.952a13.35 13.35 0 0 0-9.267-2.58c-6.215.618-11.193 5.597-11.811 11.811-.145 1.599-.036 3.162.327 4.615C10.104 70.051 2 78.337 2 88.549c0 .909.073 1.817.182 2.726a.895.895 0 0 0 .872.763h82.57c.472 0 .909-.327 1.054-.8l.617-2.216z"/><path fill="currentColor" d="M101.542 60.275c-.4 0-.836 0-1.236.036-.291 0-.545.218-.654.509l-1.744 6.069c-.763 2.617-.472 5.015.8 6.796 1.163 1.635 3.125 2.58 5.488 2.689l9.522.581c.291 0 .545.145.691.363.145.218.182.545.109.8-.145.436-.581.763-1.054.8l-9.924.582c-5.379.254-11.157 4.579-13.192 9.885l-.727 1.853c-.145.363.109.727.509.727h34.089c.4 0 .763-.254.872-.654.581-2.108.909-4.325.909-6.614 0-13.447-10.975-24.422-24.458-24.422"/></g>`,
   ],
 ])
+
+const UNTYPED_ICON_NAMES = ["group-edit", "group-explore", "group-other", "group-run", "scissors"]
 
 const source = readFileSync(remixPath, "utf-8")
 
@@ -265,7 +341,7 @@ function findMatchingBrace(content, openBraceIndex) {
 }
 
 const addIconNameFunctionReturns = (content) => {
-  const functionRegex = /function\s+\w+\s*\([^)]*\)\s*:\s*IconName(?:\s*\|\s*null)?\s*{/g
+  const functionRegex = /(?:function\s+\w+\s*\([^)]*\)\s*:\s*IconName(?:\s*\|\s*null)?\s*|=\s*\([^)]*\)\s*:\s*IconName(?:\s*\|\s*null)?\s*=>\s*){/g
   let match
   while ((match = functionRegex.exec(content)) !== null) {
     const openBraceIndex = content.indexOf("{", match.index)
@@ -296,6 +372,19 @@ const addTypedIconNameRecords = (content) => {
 
     addIconLiterals(content.slice(openBraceIndex + 1, closeBraceIndex))
     recordRegex.lastIndex = closeBraceIndex + 1
+  }
+}
+
+const addSatisfiedIconNameRecords = (content) => {
+  for (const match of content.matchAll(/}\s*(?:as\s+const\s*)?satisfies\s+Record<[^>]*IconName[^>]*>/g)) {
+    let depth = 0
+    for (let i = match.index; i >= 0; i--) {
+      if (content[i] === "}") depth++
+      else if (content[i] === "{" && --depth === 0) {
+        addIconLiterals(content.slice(i + 1, match.index))
+        break
+      }
+    }
   }
 }
 
@@ -357,11 +446,16 @@ for (const file of allSrcFiles) {
 
   addIconNameFunctionReturns(content)
   addTypedIconNameRecords(content)
+  addSatisfiedIconNameRecords(content)
   addIconNameVariableAssignments(content)
   // Shared constants can live outside JSX files and need no naming suffix.
   for (const match of content.matchAll(/\b(?:const|let|var)\s+\w+\s*:\s*IconName\s*=\s*["']([a-z][a-z0-9-]*)["']/g)) {
     addKebabIcon(match[1])
   }
+}
+
+for (const name of UNTYPED_ICON_NAMES) {
+  if (!addKebabIcon(name)) console.warn(`  ⚠ Unknown icon in UNTYPED_ICON_NAMES: ${name}`)
 }
 
 console.log(`Found ${usedIcons.size} unique remixicon names used in source`)

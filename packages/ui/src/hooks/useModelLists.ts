@@ -1,61 +1,28 @@
 import React from 'react';
 import { selectProvidersForDirectory, useConfigStore } from '@/stores/useConfigStore';
 import { useUIStore } from '@/stores/useUIStore';
-import { findCatalogModel, type Model, type Provider } from '@/lib/opencode/model';
+import { resolveModelRefs } from '@/lib/modelRefs';
+import type { ModelRef } from '@/lib/settings/parsers';
 
-// The config store regroups OpenCode v2's flat model list under its provider.
-type ProviderModel = Model;
-type ProviderWithModelList = Provider & { models: ProviderModel[] };
-
-interface ModelListItem {
-  provider: ProviderWithModelList;
-  model: ProviderModel;
-  providerID: string;
-  modelID: string;
-}
-
-// `directory` resolves favorites and recents against that directory's catalog
-// (a settings page editing another project), not the active one.
-export const useModelLists = (directory?: string) => {
+export const useModelLists = (directory?: string | null, targetHidden?: readonly ModelRef[]) => {
   const providers = useConfigStore((state) => (directory === undefined
     ? state.providers
     : selectProvidersForDirectory(state, directory)));
   const favoriteModels = useUIStore((state) => state.favoriteModels);
   const recentModels = useUIStore((state) => state.recentModels);
-  const hiddenModels = useUIStore((state) => state.hiddenModels);
+  const hiddenModels = useUIStore((state) => targetHidden ?? state.hiddenModels);
 
-  const isHidden = React.useCallback((providerID: string, modelID: string) => {
-    return hiddenModels.some((item) => item.providerID === providerID && item.modelID === modelID);
-  }, [hiddenModels]);
-
-  const favoriteModelsList = React.useMemo(() => {
-    return favoriteModels
-      .map(({ providerID, modelID }) => {
-        const provider = providers.find((p) => p.id === providerID);
-        if (!provider) return null;
-        const model = findCatalogModel(provider.models, modelID);
-        if (!model) return null;
-        if (isHidden(providerID, modelID)) return null;
-        return { provider, model, providerID, modelID };
-      })
-      .filter((item): item is ModelListItem => item !== null);
-  }, [favoriteModels, providers, isHidden]);
+  const favoriteModelsList = React.useMemo(
+    () => resolveModelRefs(favoriteModels, providers, hiddenModels),
+    [favoriteModels, providers, hiddenModels],
+  );
 
   const recentModelsList = React.useMemo(() => {
-    return recentModels
-      .map(({ providerID, modelID }) => {
-        const provider = providers.find((p) => p.id === providerID);
-        if (!provider) return null;
-        const model = findCatalogModel(provider.models, modelID);
-        if (!model) return null;
-        if (isHidden(providerID, modelID)) return null;
-        return { provider, model, providerID, modelID };
-      })
-      .filter((item): item is ModelListItem => item !== null)
+    return resolveModelRefs(recentModels, providers, hiddenModels)
       .filter(({ providerID, modelID }) =>
         !favoriteModels.some(fav => fav.providerID === providerID && fav.modelID === modelID)
       );
-  }, [recentModels, providers, favoriteModels, isHidden]);
+  }, [recentModels, providers, favoriteModels, hiddenModels]);
 
   return { favoriteModelsList, recentModelsList };
 };

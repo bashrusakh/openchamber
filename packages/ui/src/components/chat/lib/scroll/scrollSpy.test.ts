@@ -1,14 +1,23 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { Window } from 'happy-dom';
 
 import { createScrollSpy } from './scrollSpy';
+
+const originalGlobals = {
+    document: globalThis.document,
+    DOMRect: globalThis.DOMRect,
+};
 
 const createHarness = (scroll: { scrollHeight: number; scrollTop: number; clientHeight: number }) => {
     const frames: FrameRequestCallback[] = [];
     const activeTurnIds: string[] = [];
-    const container = {
-        ...scroll,
-        getBoundingClientRect: () => ({ top: 0 }),
-    } as unknown as HTMLDivElement;
+    const container = document.createElement('div');
+    Object.defineProperties(container, {
+        scrollHeight: { value: scroll.scrollHeight },
+        clientHeight: { value: scroll.clientHeight },
+    });
+    container.scrollTop = scroll.scrollTop;
+    container.getBoundingClientRect = () => new DOMRect();
     const spy = createScrollSpy({
         onActive: (turnId) => activeTurnIds.push(turnId),
         raf: (callback) => {
@@ -30,12 +39,27 @@ const createHarness = (scroll: { scrollHeight: number; scrollTop: number; client
     };
 };
 
-/** A turn whose top edge sits this many pixels below the container's top. */
-const turnAt = (viewportTop: number): HTMLElement => ({
-    getBoundingClientRect: () => ({ top: viewportTop }),
-}) as unknown as HTMLElement;
+/** A turn this many pixels below the top of the transcript's content, in document order. */
+const turnAt = (container: HTMLElement, contentTop: number): HTMLElement => {
+    const element = document.createElement('div');
+    element.getBoundingClientRect = () => new DOMRect(0, contentTop - container.scrollTop);
+    container.appendChild(element);
+    return element;
+};
 
 describe('createScrollSpy', () => {
+    beforeEach(() => {
+        const windowInstance = new Window();
+        Object.assign(globalThis, {
+            document: windowInstance.document,
+            DOMRect: windowInstance.DOMRect,
+        });
+    });
+
+    afterEach(() => {
+        Object.assign(globalThis, originalGlobals);
+    });
+
     test('activates the final turn throughout the chat bottom spacer', () => {
         const { container, spy, activeTurnIds, drainFrames } = createHarness({
             scrollHeight: 1_000,
@@ -44,9 +68,9 @@ describe('createScrollSpy', () => {
         });
 
         spy.setContainer(container);
-        spy.register(turnAt(-120), 'previous');
+        spy.register(turnAt(container, 750), 'previous');
         // Its top is still below the reading line at this scroll position.
-        spy.register(turnAt(120), 'final');
+        spy.register(turnAt(container, 990), 'final');
         drainFrames();
 
         expect(activeTurnIds).toEqual(['final']);
@@ -62,8 +86,8 @@ describe('createScrollSpy', () => {
         spy.setContainer(container);
         // The turn above shows only its tail in the top 120px of the viewport;
         // the turn below owns the rest of it.
-        spy.register(turnAt(-500), 'previous');
-        spy.register(turnAt(120), 'next');
+        spy.register(turnAt(container, 500), 'previous');
+        spy.register(turnAt(container, 1_120), 'next');
         drainFrames();
 
         expect(activeTurnIds).toEqual(['next']);
@@ -77,8 +101,8 @@ describe('createScrollSpy', () => {
         });
 
         spy.setContainer(container);
-        spy.register(turnAt(-2_000), 'first');
-        spy.register(turnAt(900), 'second');
+        spy.register(turnAt(container, 0), 'first');
+        spy.register(turnAt(container, 2_900), 'second');
         drainFrames();
 
         // Both positions still put the reading line inside the first turn.
@@ -101,8 +125,8 @@ describe('createScrollSpy', () => {
         });
 
         spy.setContainer(container);
-        spy.register(turnAt(0), 'first');
-        spy.register(turnAt(1_500), 'second');
+        spy.register(turnAt(container, 0), 'first');
+        spy.register(turnAt(container, 1_500), 'second');
         drainFrames();
 
         expect(activeTurnIds).toEqual(['first']);

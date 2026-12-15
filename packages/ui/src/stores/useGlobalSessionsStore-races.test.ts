@@ -52,6 +52,22 @@ const session = (id: string, title = id, archived?: number): Session => ({
 })
 
 describe("global session mutation reconciliation", () => {
+  test("only a complete machine slice replaces its active and archived records", async () => {
+    const id = 'a1b2c3d4e5f6';
+    const directory = `/nodes/${id}/repo`;
+    const held = { ...session('held'), directory };
+    const archived = { ...session('archive', 'archive', 3), directory };
+    useGlobalSessionsStore.getState().applySnapshot([held, session('gone-on-hub')], [archived]);
+    for (const slice of ['unknown', 'partial', 'stale', undefined, 'complete']) {
+      opencodeClient.listSessionsPage = async () => ({
+        sessions: [], cursor: {}, nodes: slice && [{ id, reach: 'online', state: slice }],
+      });
+      await useGlobalSessionsStore.getState().loadSessions();
+      const state = useGlobalSessionsStore.getState();
+      expect(state.activeSessions.map((row) => row.id)).toEqual(slice === 'complete' ? [] : ['held']);
+      expect(state.archivedSessions.map((row) => row.id)).toEqual(slice === 'complete' ? [] : ['archive']);
+    }
+  });
   beforeEach(() => {
     listRequest = deferred<Session[]>()
     opencodeClient.listSessionsPage = listSessionsPage
@@ -120,6 +136,43 @@ describe("global session mutation reconciliation", () => {
 
     expect(useGlobalSessionsStore.getState().activeSessions).toEqual([created])
     expect(useGlobalSessionsStore.getState().status).toBe("error")
+  })
+
+  test("retains active and archived sessions after pagination stalls, then recovers on a complete refresh", async () => {
+    const active = session("active")
+    const archived = session("archived", "archived", 5)
+    useGlobalSessionsStore.getState().applySnapshot([active], [archived])
+    let calls = 0
+    opencodeClient.listSessionsPage = async () => {
+      calls += 1
+      return { sessions: [active], cursor: { next: "stalled" } }
+    }
+
+    const retained = await useGlobalSessionsStore.getState().loadSessions()
+
+    expect(calls).toBe(2)
+    expect(retained.activeSessions).toEqual([active])
+    expect(retained.archivedSessions).toEqual([archived])
+    expect(useGlobalSessionsStore.getState().status).toBe("error")
+
+    opencodeClient.listSessionsPage = async () => ({ sessions: [active, archived], cursor: {} })
+    await useGlobalSessionsStore.getState().loadSessions()
+
+    expect(useGlobalSessionsStore.getState().status).toBe("ready")
+    expect(useGlobalSessionsStore.getState().activeSessions).toEqual([active])
+    expect(useGlobalSessionsStore.getState().archivedSessions).toEqual([archived])
+  })
+
+  test("retains directory sessions when its pagination cannot establish completeness", async () => {
+    const active = { ...session("active"), directory: "/source" }
+    const archived = { ...session("archived", "archived", 5), directory: "/source" }
+    useGlobalSessionsStore.getState().applySnapshot([active], [archived])
+    opencodeClient.listSessionsPage = async () => ({ sessions: [active], cursor: { next: "stalled" } })
+
+    const retained = await useGlobalSessionsStore.getState().refreshSessionsForDirectories(["/source"])
+
+    expect(retained.activeSessions).toEqual([active])
+    expect(retained.archivedSessions).toEqual([archived])
   })
 
   test("splits a restored session into the active list", async () => {
@@ -301,11 +354,17 @@ describe("paginated global session load", () => {
     expect(partial.hasLoaded).toBe(false)
     expect(listCalls).toBe(2)
 
+    const machine = "a1b2c3d4e5f6"
+    opencodeClient.listSessionsPage = async () => ({
+      sessions: [{ ...session("machine"), directory: `/nodes/${machine}/app` }], cursor: {}, nodes: [{ id: machine, state: "complete", reach: "online" }],
+    })
+    expect(await partial.refreshSessionHead({ machineId: machine })).toBe(true)
+    expect(useGlobalSessionsStore.getState().entityById.has("machine")).toBe(true)
     secondPage.resolve([{ ...session("page2-0"), time: { created: 1, updated: 400 } } as Session])
     await loading
 
     const complete = useGlobalSessionsStore.getState()
-    expect(complete.activeSessions).toHaveLength(PAGE_SIZE + 1)
+    expect(complete.activeSessions).toHaveLength(PAGE_SIZE + 2)
     expect(complete.activeSessions.some((item) => item.id === "page2-0")).toBe(true)
     expect(complete.status).toBe("ready")
     expect(complete.hasLoaded).toBe(true)

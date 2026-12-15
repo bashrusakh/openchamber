@@ -12,42 +12,37 @@ import type { GuestStatusControlBinding } from '@/lib/guests/status-controls';
 import { useUIStore } from '@/stores/useUIStore';
 import { WorkStatusCollapsibleSection } from './WorkStatusPrimitives';
 import { StatusHeaderControls } from './StatusHeaderControls';
+import { GuestStatusViewBody } from './WorkStatusGuestView';
 import { useReportWorkStatusPresence } from './presenceContext';
 import { extensionSectionId } from './sections';
+import { LazyPluginPaneWithOwnFallback } from '@/components/layout/LazyPluginPane';
 
-// Loaded only when an extension section is expanded; most panels never need it.
-const PluginPane = React.lazy(() => import('@/components/layout/PluginPane').then((module) => ({ default: module.PluginPane })));
-
-/**
- * Last height each extension's page asked for, for this app session. Folding a
- * section unmounts its frame; reopening starts at the height the page last had
- * instead of jumping from the manifest default. One number per installed
- * extension (keyed by id and version), so it stays tiny; not persisted.
- */
 const rememberedHeights = new Map<string, number>();
 
-/**
- * An extension's own section (`contributes.statusSection`): the host draws the
- * header from the extension's title and icon, the body is its sandboxed page.
- *
- * The frame exists only while the section is expanded — the collapsible drops
- * its children when folded, and the panel drops the section when it is hidden
- * or the panel itself is — so a folded section costs nothing. Its height is
- * what the guest last asked for through `setHeight`, clamped by the SDK range
- * and remembered for the session; taller content scrolls inside the frame.
- */
-export const WorkStatusExtensionSection: React.FC<{
+type SectionProps = {
   guest: InstalledGuest;
   directory: string | null;
-}> = ({ guest, directory }) => {
-  const { t } = useI18n();
+  sessionId: string | null;
+};
+
+export const WorkStatusExtensionSection: React.FC<SectionProps> = (props) => {
+  const { guest, directory, sessionId } = props;
   const sectionId = extensionSectionId(guest.id);
-  const expanded = useUIStore(React.useCallback(
-    (state) => state.workStatusExpandedSections[sectionId] ?? (guest.statusDefaultExpanded ?? true),
-    [guest.statusDefaultExpanded, sectionId],
-  ));
   const visible = !guest.statusRequiresProject || Boolean(directory);
   useReportWorkStatusPresence(sectionId, visible);
+  if (!visible) return null;
+
+  const sourceKey = guest.statusSource
+    ? JSON.stringify([guest.id, guest.storageId, guest.version, guest.revision, guest.statusSource.path, directory, sessionId])
+    : undefined;
+  return <ExtensionSectionContent key={sourceKey} {...props} sectionId={sectionId} />;
+};
+
+const ExtensionSectionContent: React.FC<SectionProps & { sectionId: string }> = ({ guest, directory, sessionId, sectionId }) => {
+  const { t } = useI18n();
+  const defaultExpanded = guest.statusDefaultExpanded ?? true;
+  const storedExpanded = useUIStore(React.useCallback((state) => state.workStatusExpandedSections[sectionId], [sectionId]));
+  const expanded = storedExpanded ?? defaultExpanded;
   const heightKey = `${guest.id}@${guest.version ?? ''}`;
   const [height, setHeight] = React.useState(() => (
     rememberedHeights.get(heightKey) ?? clampStatusSectionHeight(guest.statusHeight ?? GUEST_STATUS_SECTION_HEIGHT_DEFAULT)
@@ -59,16 +54,19 @@ export const WorkStatusExtensionSection: React.FC<{
   }, [heightKey]);
   const iconSrc = guestPackageIconSrc(guest.id, guest.icon, getRuntimeUrlResolver().authenticatedAsset);
   const [statusControls, setStatusControls] = React.useState<GuestStatusControlBinding | null>(null);
+  const [summary, setSummary] = React.useState<string>();
+  const rememberSummary = React.useCallback((text: string | undefined) => {
+    if (useUIStore.getState().workStatusExpandedSections[sectionId] ?? defaultExpanded) setSummary(text);
+  }, [defaultExpanded, sectionId]);
   const actionLayout = statusControls && statusControls.controls.length >= 3 ? 'below' : 'inline';
-
-  if (!visible) return null;
 
   return (
     <WorkStatusCollapsibleSection
       id={sectionId}
       title={guest.statusTitle ?? guest.name}
-      iconNode={<GuestIcon icon={resolveGuestIconName(guest.icon)} iconSrc={iconSrc} className="size-4 shrink-0 text-muted-foreground" />}
-      defaultExpanded={guest.statusDefaultExpanded ?? true}
+      iconNode={<GuestIcon icon={resolveGuestIconName(guest.icon)} iconSrc={iconSrc} className="size-[0.8125rem] shrink-0 text-muted-foreground" />}
+      defaultExpanded={defaultExpanded}
+      summary={expanded ? undefined : summary}
       actionLayout={actionLayout}
       action={expanded && statusControls ? (
         <StatusHeaderControls
@@ -78,20 +76,35 @@ export const WorkStatusExtensionSection: React.FC<{
         />
       ) : undefined}
     >
-      <div data-guest-status-body={guest.id} className="mx-1 overflow-hidden rounded-md" style={{ height }}>
-        <ErrorBoundary fallback={<div className="px-1 text-xs text-muted-foreground">{t('contextPanel.plugin.loadFailed')}</div>}>
-          <React.Suspense fallback={null}>
-            <PluginPane
-              mode={pluginModeFromId(guest.id)}
-              surface="status"
-              item={null}
-              onResize={handleResize}
-              statusDirectory={directory}
+      {guest.statusSource ? (
+        <div data-guest-status-body={guest.id}>
+          <ErrorBoundary fallback={<div className="px-1 text-xs text-muted-foreground">{t('contextPanel.plugin.loadFailed')}</div>}>
+            <GuestStatusViewBody
+              guestId={guest.id}
+              source={guest.statusSource}
+              directory={directory}
+              sessionId={sessionId}
               onStatusControls={setStatusControls}
+              onSummary={rememberSummary}
             />
-          </React.Suspense>
-        </ErrorBoundary>
-      </div>
+          </ErrorBoundary>
+        </div>
+      ) : (
+        <div data-guest-status-body={guest.id} className="mx-1 overflow-hidden rounded-md" style={{ height }}>
+          <ErrorBoundary fallback={<div className="px-1 text-xs text-muted-foreground">{t('contextPanel.plugin.loadFailed')}</div>}>
+            <React.Suspense fallback={null}>
+              <LazyPluginPaneWithOwnFallback
+                mode={pluginModeFromId(guest.id)}
+                surface="status"
+                item={null}
+                onResize={handleResize}
+                statusDirectory={directory}
+                onStatusControls={setStatusControls}
+              />
+            </React.Suspense>
+          </ErrorBoundary>
+        </div>
+      )}
     </WorkStatusCollapsibleSection>
   );
 };

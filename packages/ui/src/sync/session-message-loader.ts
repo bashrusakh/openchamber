@@ -1,10 +1,23 @@
 import type { Message, Part } from "@/lib/opencode/model"
-import type { MessagePage } from "@/lib/opencode/client"
+import type { MessagePage, PendingInboxMessage } from "@/lib/opencode/client"
+import { findCompletedReplyIds } from "@/lib/messages/latestReply"
+import { olderMessagesCursor } from "@/lib/opencode/messageCursor"
 import type { ChildStoreManager, DirectoryStore } from "./child-store"
 import { retry } from "./retry"
-import { mergeOptimisticPage, type OptimisticItem } from "./optimistic"
-import { findMessageIndex, insertMessageChronologically, sortMessagesChronologically } from "./message-ordering"
-import { getSessionMaterializationStatus, materializeSessionSnapshots } from "./materialization"
+import {
+  createOptimisticItem,
+  dropShadowsOutsidePage,
+  idsOutsideInbox,
+  inboxCandidateIDs,
+  isUndelivered,
+  retireDeliveredShadows,
+  withoutEchoedOptimisticRecords,
+  withoutHistoryOutsideWindow,
+  withoutUndeliveredOutsidePage,
+  type OptimisticItem,
+} from "./optimistic"
+import { findMessageIndex, insertMessageInEventOrder } from "./message-ordering"
+import { getSessionMaterializationStatus, materializeFetchedSessionPage } from "./materialization"
 import {
   clearDirectorySessionPrefetch,
   clearRuntimeSessionPrefetch,
@@ -15,36 +28,23 @@ import {
 import { isVSCodeRuntime } from "@/lib/desktop"
 import { isMobileSurfaceRuntime } from "@/lib/runtimeSurface"
 import { normalizePath } from "@/lib/pathNormalization"
+import { nodeIdOfLocation } from "@/lib/locations/location"
 import { startSessionLoadPerformanceEvent } from "./session-load-performance"
 import { dropSessionCaches } from "./session-cache"
 import { SessionCacheRetention } from "./session-cache-retention"
+import { readOpeningInbox, type OpeningInboxRead } from "./session-opening-inbox"
 import { SESSION_CACHE_LIMIT } from "./types"
+import { fitPageToCachedWindow, isCachedTranscriptRecord } from "./transcript-cache"
+import { extendWindow, findHistoryTrimIndex, hasInitialTurns, hasUserMessage, INITIAL_USER_TURNS, isUserMessage, MAX_MESSAGE_PAGE_SIZE, refreshWindowGoal, trimToColdWindow, type FetchedPage } from "./session-cold-window"
 
-// One agent turn can span well over a hundred tool steps, so the first
-// request is sized to hold a long last turn without a follow-up read.
 const INITIAL_MESSAGE_PAGE_SIZE = 100
 const CONSTRAINED_INITIAL_MESSAGE_PAGE_SIZE = 50
 const HISTORY_MESSAGE_PAGE_SIZE = 100
-// Extra pages one interactive history action may read to reach a user prompt.
 const HISTORY_TURN_ALIGNMENT_EXTRA_PAGES = 2
-// Cold navigation aims for this many user-led turns within the expansion bounds.
-const INITIAL_USER_TURNS = 10
 const CONSTRAINED_SESSION_CACHE_LIMIT = 6
-// Cold navigation extends the first page backward through the cursor until
-// INITIAL_USER_TURNS prompts are present or this many records are held. The
-// ceiling never stops it before the newest prompt. Nothing already downloaded
-// is requested again.
 const INITIAL_WINDOW_MAX_RECORDS = 300
 const CONSTRAINED_INITIAL_WINDOW_MAX_RECORDS = 200
-// OpenCode rejects a message page larger than this.
-const MAX_MESSAGE_PAGE_SIZE = 200
-// An extension page is sized from the turn density already fetched, with this
-// headroom so uneven turns rarely need one more round trip.
-const EXTENSION_ESTIMATE_HEADROOM = 1.2
-// Tail read that confirms a cached transcript after a stream gap. It usually
-// overlaps the cache; when it does not, the window is read back further.
 const STALE_HISTORY_TAIL_LIMIT = 30
-
 export type SessionMessageTarget = {
   directory: string
   sessionID: string
@@ -63,7 +63,10 @@ export type SessionMessageLoadState = {
   complete: boolean
   generation: number
   updatedAt: number | undefined
+  olderCompletedReplyIds: ReadonlySet<string>
 }
+
+const entryCoversHistory = (entry: LoaderEntry): boolean => entry.snapshot.resolved && !entry.evicted
 
 type LoaderEntry = {
   target: SessionMessageTarget
@@ -72,29 +75,15 @@ type LoaderEntry = {
   inflight: Promise<void> | null
   queuedRefresh: Promise<void> | null
   queuedRefreshLimit: number
+  needsFreshInbox?: boolean
+  fillingWindow?: symbol
   optimistic: Map<string, OptimisticItem>
-  /** History was dropped by retention; events since then are not coverage. */
   evicted: boolean
-  /**
-   * The loader's history epoch at the start of the last authoritative read
-   * that confirmed this transcript. Older than the current epoch means a
-   * stream gap may have hidden changes from it.
-   */
   verifiedEpoch: number
-  /**
-   * The newest cached record when the first stream gap after the last
-   * confirmation happened. Records before it are known contiguous; records
-   * after it may have arrived by live events with a hole behind them, so a
-   * stale tail refresh joins the cache only through this record.
-   */
+  historyEpoch: number
   gapAnchorID: string | null
-}
-
-type FetchedPage = {
-  session: Message[]
-  partsByMessageID: Map<string, Part[]>
-  cursor: string | undefined
-  complete: boolean
+  inboxSeeded: boolean
+  openingInbox?: OpeningInboxRead
 }
 
 type LoadPerformanceDetails = {
@@ -102,17 +91,13 @@ type LoadPerformanceDetails = {
   recordCount: number
 }
 
-/**
- * The loader only needs one page call. Narrowing the dependency to that call
- * keeps the adapter (`opencodeClient`) the single place that knows how the
- * server encodes messages, and keeps tests free of a whole SDK double.
- */
 export type SessionMessagePageSource = {
   getSessionMessages(
     id: string,
-    options?: { limit?: number; cursor?: string; order?: "asc" | "desc"; partShells?: boolean },
+    options?: { limit?: number; cursor?: string; order?: "asc" | "desc"; partShells?: boolean; coldWindow?: boolean },
     directory?: string | null,
   ): Promise<MessagePage>
+  getSessionInbox?(id: string, directory?: string | null): Promise<readonly PendingInboxMessage[]>
 }
 
 type LoaderConfiguration = {
@@ -120,10 +105,8 @@ type LoaderConfiguration = {
   runtimeKey: string
 }
 
-/** OpenCode's first connection of the page (`openCodeStartupSignal`). */
 type OpenCodeStartupSignal = {
   isStarting(): boolean
-  /** Resolves on the first connection; rejects when OpenCode does not come up. */
   waitForConnection(): Promise<void>
 }
 
@@ -133,75 +116,12 @@ const NO_OPENCODE_STARTUP: OpenCodeStartupSignal = {
 }
 
 const isConstrainedRuntime = () => isVSCodeRuntime() || isMobileSurfaceRuntime()
-const getInitialPageSize = () => isConstrainedRuntime()
+export const getInitialPageSize = () => isConstrainedRuntime()
   ? CONSTRAINED_INITIAL_MESSAGE_PAGE_SIZE
   : INITIAL_MESSAGE_PAGE_SIZE
 const getInitialWindowMaxRecords = () => isConstrainedRuntime()
   ? CONSTRAINED_INITIAL_WINDOW_MAX_RECORDS
   : INITIAL_WINDOW_MAX_RECORDS
-
-const isUserMessage = (message: Message): boolean => message.role === "user"
-
-const hasUserMessage = (messages: Message[]): boolean => messages.some(isUserMessage)
-
-const countUserMessages = (messages: Message[]): number => {
-  let turns = 0
-  for (const message of messages) if (isUserMessage(message)) turns += 1
-  return turns
-}
-
-const hasInitialTurns = (messages: Message[]): boolean => countUserMessages(messages) >= INITIAL_USER_TURNS
-
-/**
- * Drops the cached records a replacing window no longer covers, so older
- * cached history cannot sit behind a hole. Kept: records the window carries,
- * optimistic records, and records newer than the window, which arrived live
- * while it was read.
- */
-const withoutHistoryOutsideWindow = (
-  state: DirectoryStore,
-  sessionID: string,
-  page: FetchedPage,
-  optimistic: ReadonlyMap<string, OptimisticItem>,
-): DirectoryStore => {
-  const messages = state.message[sessionID]
-  if (!messages) return state
-  const pageIDs = new Set(page.session.map((message) => message.id))
-  const newestWindowTime = page.session.at(-1)?.time.created ?? Number.NEGATIVE_INFINITY
-  const dropped: string[] = []
-  const kept = messages.filter((message) => {
-    if (pageIDs.has(message.id) || optimistic.has(message.id) || message.time.created > newestWindowTime) return true
-    dropped.push(message.id)
-    return false
-  })
-  if (dropped.length === 0) return state
-  const part = { ...state.part }
-  for (const messageID of dropped) delete part[messageID]
-  return { ...state, message: { ...state.message, [sessionID]: kept }, part }
-}
-
-/**
- * Drops the client's own copies of records the page now carries, so the
- * server's version replaces them instead of losing to them as an existing
- * record. An optimistic prompt is stamped with the browser's clock, the reply
- * with the server's; a remote client whose clock runs ahead would otherwise
- * keep its prompt sorted after the reply until a reload. A copy a live event
- * already replaced is no longer the optimistic object and is left alone.
- */
-const withoutEchoedOptimisticRecords = (
-  state: DirectoryStore,
-  sessionID: string,
-  page: FetchedPage,
-  optimistic: ReadonlyMap<string, OptimisticItem>,
-): DirectoryStore => {
-  const messages = state.message[sessionID]
-  if (!messages || optimistic.size === 0) return state
-  const pageIDs = new Set(page.session.map((message) => message.id))
-  const kept = messages.filter((message) => (
-    !pageIDs.has(message.id) || optimistic.get(message.id)?.message !== message
-  ))
-  return kept.length === messages.length ? state : { ...state, message: { ...state.message, [sessionID]: kept } }
-}
 
 const toLoadError = (error: unknown): Error =>
   error instanceof Error ? error : new Error("Session messages could not be loaded")
@@ -219,6 +139,7 @@ const createDefaultState = (generation = 0): SessionMessageLoadState => ({
   complete: false,
   generation,
   updatedAt: undefined,
+  olderCompletedReplyIds: new Set(),
 })
 
 export const EMPTY_SESSION_MESSAGE_LOAD_STATE = createDefaultState()
@@ -227,14 +148,13 @@ export class SessionMessageLoader {
   private sdk: SessionMessagePageSource
   private runtimeKey: string
   private sdkEpoch = 0
-  /** Advances on every stream gap; see `markHistoryStale`. */
-  private historyEpoch = 0
   private disposed = false
   private readonly entries = new Map<string, LoaderEntry>()
   private retention: SessionCacheRetention | null = null
   private releaseDerivedCache: (target: SessionMessageTarget) => void = () => undefined
   private readonly historyReaders = new Map<string, number>()
   private readonly renderedSessions = new Map<string, number>()
+  private readonly historyBrowsers = new Map<string, number>()
 
   constructor(
     private readonly childStores: ChildStoreManager,
@@ -269,14 +189,7 @@ export class SessionMessageLoader {
     }
   }
 
-  /**
-   * Re-enable a loader which was disposed by a transient React effect cleanup.
-   *
-   * React Strict Mode runs effect setup, cleanup, then setup again in
-   * development. The provider owns one ref-stable loader across that sequence,
-   * so the second setup must be able to accept new work after the first cleanup
-   * invalidated its in-flight requests.
-   */
+  // external: https://react.dev/reference/react/StrictMode Effect setup runs again after development cleanup, so the ref-stable loader must accept new work.
   activate(): void {
     this.disposed = false
   }
@@ -321,12 +234,13 @@ export class SessionMessageLoader {
     if (normalized) this.retention?.schedule(normalized)
   }
 
-  /** Hold history for an imperative reader or a transcript still on screen. */
-  retainSessionHistory(target: SessionMessageTarget, reason: "read" | "rendered" = "read"): () => void {
+  retainSessionHistory(target: SessionMessageTarget, reason: "read" | "rendered" | "browsing" = "read"): () => void {
     const normalized = this.normalizeTarget(target)
     if (!normalized) return () => undefined
     const key = this.keyFor(normalized)
-    const holders = reason === "rendered" ? this.renderedSessions : this.historyReaders
+    const holders = reason === "rendered"
+      ? this.renderedSessions
+      : reason === "browsing" ? this.historyBrowsers : this.historyReaders
     holders.set(key, (holders.get(key) ?? 0) + 1)
     let released = false
     return () => {
@@ -337,6 +251,39 @@ export class SessionMessageLoader {
       else holders.delete(key)
       this.scheduleCacheRetention(normalized.directory)
     }
+  }
+
+  trimHistory(target: SessionMessageTarget): boolean {
+    const normalized = this.normalizeTarget(target)
+    if (!normalized || this.disposed) return false
+    const key = this.keyFor(normalized)
+    const entry = this.entries.get(key)
+    if (!entry || entry.snapshot.status !== "ready" || !entry.snapshot.resolved || entry.inflight || entry.evicted) return false
+    if (this.historyReaders.get(key) || this.historyBrowsers.get(key) || entry.verifiedEpoch < entry.historyEpoch) return false
+    const store = this.childStores.getChild(normalized.directory)
+    if (!store) return false
+    const current = store.getState()
+    const messages = current.message[normalized.sessionID]
+    if (!messages) return false
+    if (current.session.find((session) => session.id === normalized.sessionID)?.revert) return false
+    const cut = findHistoryTrimIndex(messages, getInitialWindowMaxRecords())
+    if (cut < 0 || isUndelivered(messages[cut], entry.optimistic)) return false
+    const undelivered = messages.slice(0, cut).filter((message) => isUndelivered(message, entry.optimistic))
+    if (undelivered.length === cut) return false
+    retireDeliveredShadows(messages, entry.optimistic)
+    const kept = [...undelivered, ...messages.slice(cut)]
+    const keptIDs = new Set(undelivered.map((message) => message.id))
+    const part = { ...current.part }
+    for (let index = 0; index < cut; index += 1) if (!keptIDs.has(messages[index].id)) delete part[messages[index].id]
+    store.setState({ message: { ...current.message, [normalized.sessionID]: kept }, part })
+    this.patchEntry(entry, {
+      limit: kept.length,
+      cursor: olderMessagesCursor(messages[cut].id),
+      complete: false,
+      updatedAt: Date.now(),
+    })
+    this.persistCoverage(normalized, entry.snapshot)
+    return true
   }
 
   private evictSessionHistory(target: SessionMessageTarget): void {
@@ -361,14 +308,14 @@ export class SessionMessageLoader {
     if (!normalized || this.disposed) return
     const store = this.childStores.ensureChild(normalized.directory, { bootstrap: false })
     const current = store.getState()
-    // The create response establishes an empty transcript, but events or a
-    // prompt may already have materialized a newer snapshot while it travelled.
-    if (current.message[normalized.sessionID] !== undefined) return
     const entry = this.getEntry(normalized)
+    if (entryCoversHistory(entry)) return
     this.bumpGeneration(entry)
     entry.inflight = null
-    entry.verifiedEpoch = this.historyEpoch
-    store.setState({ message: { ...current.message, [normalized.sessionID]: [] } })
+    entry.verifiedEpoch = entry.historyEpoch
+    if (current.message[normalized.sessionID] === undefined) {
+      store.setState({ message: { ...current.message, [normalized.sessionID]: [] } })
+    }
     this.patchEntry(entry, {
       status: "ready",
       loadingKind: null,
@@ -383,99 +330,91 @@ export class SessionMessageLoader {
 
   ensure(
     target: SessionMessageTarget,
-    options?: { force?: boolean; reason?: "navigation" | "reactive" | "prefetch" },
+    options?: { force?: boolean; reason?: "navigation" | "reactive" | "prefetch"; opening?: boolean },
   ): Promise<void> {
     const normalized = this.normalizeTarget(target)
     if (!normalized || this.disposed) return Promise.resolve()
     const entry = this.getEntry(normalized)
     const store = this.childStores.ensureChild(normalized.directory, { bootstrap: false })
-    const materialization = getSessionMaterializationStatus(store.getState(), normalized.sessionID)
+    const materialization = getSessionMaterializationStatus(store.getState(), normalized.sessionID, {
+      historyCovered: entryCoversHistory(entry),
+    })
     if (options?.reason !== "prefetch") this.touchSessionCache(normalized)
-    // Messages that arrived by event after an eviction are renderable but are
-    // not history coverage: the earlier transcript must be fetched again.
-    if (!options?.force && materialization.renderable && !entry.evicted) {
-      if (!entry.snapshot.resolved) {
-        this.patchEntry(entry, {
-          status: "ready",
-          error: null,
-          resolved: true,
-          limit: Math.max(entry.snapshot.limit, store.getState().message[normalized.sessionID]?.length ?? 0),
-        })
-      }
-      // The cached transcript renders now; a gap-stale one refreshes behind it.
-      if (options?.reason !== "prefetch" && this.revalidateIfStale(normalized)) return Promise.resolve()
-      return entry.inflight ?? Promise.resolve()
+    if (!options?.force && materialization.renderable) {
+      const reconciling = options?.reason !== "prefetch" && !entry.inboxSeeded && !entry.openingInbox ? this.reconcilePrefetchedInbox(normalized, entry, store) : undefined
+      if (options?.reason !== "prefetch" && this.revalidateIfStale(normalized)) return reconciling ?? Promise.resolve()
+      return Promise.all([entry.inflight, reconciling, entry.openingInbox?.read]).then(() => undefined)
     }
     if (entry.inflight) {
-      if (options?.reason !== "prefetch" && entry.snapshot.loadingKind === "prefetch") {
-        this.patchEntry(entry, { loadingKind: "initial" })
-      }
-      return entry.inflight
+      const promoting = options?.reason !== "prefetch" && entry.snapshot.loadingKind === "prefetch"
+      if (!promoting) return entry.inflight
+      this.patchEntry(entry, { loadingKind: "initial" })
+      const generation = entry.snapshot.generation
+      const sdkEpoch = this.sdkEpoch
+      const inflight = entry.inflight
+      return inflight.then(async () => {
+        if (this.disposed || this.sdkEpoch !== sdkEpoch || entry.snapshot.generation !== generation) return
+        if (this.childStores.getChild(normalized.directory) !== store || entry.inboxSeeded) return
+        await this.reconcilePrefetchedInbox(normalized, entry, store)
+      })
     }
     if (options?.force) this.bumpGeneration(entry)
     const kind: SessionMessageLoadKind = options?.reason === "prefetch" ? "prefetch" : "initial"
-    // A session opened before OpenCode is ready (the launch reopening the
-    // last session, a link) reads at once: OpenCode may already answer. If
-    // that read fails, the failure says nothing about the session, so the
-    // load stays loading and reads once more when OpenCode connects. Only a
-    // failure after that, or OpenCode not starting at all, becomes an error.
-    // A prefetch does not wait, unless a foreground caller joined it since.
     const startedBeforeOpenCode = this.openCodeStartup.isStarting()
-    return this.startLoad(normalized, entry, store, kind, async (isCurrent, performance) => {
+    const opening = kind !== "prefetch" || options?.opening === true
+    const candidates = kind === "initial" ? inboxCandidateIDs(store.getState().message[normalized.sessionID] ?? [], entry.optimistic) : []
+    const generation = entry.snapshot.generation
+    const epoch = this.sdkEpoch
+    const history = this.startLoad(normalized, entry, store, kind, async (isCurrent, performance) => {
       try {
-        await this.loadInitial(normalized, entry, store, isCurrent, performance)
+        await this.loadInitial(normalized, entry, store, isCurrent, performance, kind !== "prefetch", opening)
       } catch (error) {
         if (!startedBeforeOpenCode || entry.snapshot.loadingKind === "prefetch" || !isCurrent()) throw error
         await this.openCodeStartup.waitForConnection()
         if (!isCurrent()) return
-        await this.loadInitial(normalized, entry, store, isCurrent, performance)
+        await this.loadInitial(normalized, entry, store, isCurrent, performance, kind !== "prefetch", opening)
       }
+    })
+    return Promise.all([history, entry.openingInbox?.read]).then(([, inbox]) => {
+      const settled = idsOutsideInbox(candidates, inbox ?? null)
+      if (settled.length && !this.disposed && this.sdkEpoch === epoch && entry.snapshot.generation === generation && entry.snapshot.resolved
+        && this.childStores.getChild(normalized.directory) === store) return this.refreshTail(normalized, STALE_HISTORY_TAIL_LIMIT, settled)
     })
   }
 
-  /**
-   * The event stream had a gap: any cached transcript may have missed
-   * changes. Each one refreshes its tail the next time it is opened.
-   */
-  markHistoryStale(): void {
+  markHistoryStale(belongs?: (directory: string) => boolean): void {
     for (const entry of this.entries.values()) {
-      // An entry already stale keeps the anchor of its first gap: an older
-      // anchor only makes the tail read back further.
-      if (!entry.snapshot.resolved || entry.verifiedEpoch < this.historyEpoch) continue
+      if (belongs && !belongs(entry.target.directory)) continue
+      const previous = entry.historyEpoch++
+      if (!entry.snapshot.resolved || entry.verifiedEpoch < previous) continue
       const messages = this.childStores.getChild(entry.target.directory)?.getState().message[entry.target.sessionID] ?? []
-      const confirmed = messages.filter((message) => !entry.optimistic.has(message.id))
+      const confirmed = messages.filter((message) => !isUndelivered(message, entry.optimistic))
       entry.gapAnchorID = confirmed.at(-1)?.id ?? null
     }
-    this.historyEpoch += 1
   }
 
-  /**
-   * Refreshes a cached transcript in the background when a stream gap
-   * happened after it was last confirmed. Returns whether a refresh started.
-   * A failed refresh keeps the cached records and the stale mark.
-   */
   revalidateIfStale(target: SessionMessageTarget): boolean {
     const normalized = this.normalizeTarget(target)
     if (!normalized || this.disposed) return false
     const entry = this.entries.get(this.keyFor(normalized))
-    if (!entry?.snapshot.resolved || entry.inflight || entry.verifiedEpoch >= this.historyEpoch) return false
+    if (!entry?.snapshot.resolved || entry.inflight || entry.verifiedEpoch >= entry.historyEpoch) return false
     void this.refreshTail(normalized, STALE_HISTORY_TAIL_LIMIT)
     return true
   }
 
-  prefetch(target: SessionMessageTarget): Promise<void> {
+  prefetch(target: SessionMessageTarget, options?: { opening?: boolean }): Promise<void> {
     const normalized = this.normalizeTarget(target)
     if (!normalized || this.disposed) return Promise.resolve()
     this.childStores.ensureChild(normalized.directory, { bootstrap: false })
     if (this.retention && !this.retention.admitPrefetch(normalized)) return Promise.resolve()
-    return this.ensure(normalized, { reason: "prefetch" })
+    return this.ensure(normalized, { reason: "prefetch", opening: options?.opening })
   }
 
   loadOlder(target: SessionMessageTarget): Promise<void> {
     return this.loadOlderPage(target, "interactive")
   }
 
-  private loadOlderPage(target: SessionMessageTarget, mode: "interactive" | "complete"): Promise<void> {
+  private loadOlderPage(target: SessionMessageTarget, mode: "interactive" | "opening" | "complete"): Promise<void> {
     const normalized = this.normalizeTarget(target)
     if (!normalized || this.disposed) return Promise.resolve()
     const entry = this.getEntry(normalized)
@@ -487,15 +426,11 @@ export class SessionMessageLoader {
     const store = this.childStores.ensureChild(normalized.directory, { bootstrap: false })
     const cursor = entry.snapshot.cursor
     return this.startLoad(normalized, entry, store, "older", async (isCurrent, performance) => {
+      const settled = mode === "opening" ? [] : await this.readSettledIDs(normalized, inboxCandidateIDs([], entry.optimistic))
       let page = await this.fetchPage(normalized, HISTORY_MESSAGE_PAGE_SIZE, cursor, "older", performance)
       if (!isCurrent()) return
       const visited = new Set([cursor])
-      // An interactive batch tries to start on a user prompt so the oldest
-      // visible turn is whole. Every fetched record is kept, and the server
-      // cursor stays authoritative. Alignment reads are bounded, except that a
-      // batch holding no prompt at all would add nothing visible: it keeps
-      // reading until the turn's prompt arrives.
-      for (let extra = 0; mode === "interactive"; extra += 1) {
+      for (let extra = 0; mode !== "complete"; extra += 1) {
         if (page.complete || !page.session[0] || isUserMessage(page.session[0])) break
         if (extra >= HISTORY_TURN_ALIGNMENT_EXTRA_PAGES && hasUserMessage(page.session)) break
         if (!page.cursor || visited.has(page.cursor)) throw new Error("Session history pagination made no progress")
@@ -510,11 +445,14 @@ export class SessionMessageLoader {
           complete: older.complete,
         }
       }
-      // Commit the whole batch atomically. A failed follow-up read keeps the
-      // previous visible history and its retry cursor intact.
+      dropShadowsOutsidePage(entry.optimistic, settled, page, store.getState().message[normalized.sessionID])
       const committed = this.commitPage(normalized, entry, store, page, "prepend", isCurrent)
       if (!committed || !isCurrent()) return
       this.patchEntry(entry, {
+        olderCompletedReplyIds: new Set([
+          ...entry.snapshot.olderCompletedReplyIds,
+          ...findCompletedReplyIds(page.session.map((info) => ({ info, parts: page.partsByMessageID.get(info.id) ?? [] }))),
+        ]),
         status: "ready",
         loadingKind: null,
         error: null,
@@ -554,12 +492,13 @@ export class SessionMessageLoader {
     }
   }
 
-  refreshTail(target: SessionMessageTarget, limit: number): Promise<void> {
+  refreshTail(target: SessionMessageTarget, limit: number, settledOnOpen?: readonly string[]): Promise<void> {
     const normalized = this.normalizeTarget(target)
     if (!normalized || this.disposed) return Promise.resolve()
     const entry = this.getEntry(normalized)
     if (entry.inflight) {
       entry.queuedRefreshLimit = Math.max(entry.queuedRefreshLimit, limit)
+      if (!settledOnOpen) entry.needsFreshInbox = true
       if (entry.queuedRefresh) return entry.queuedRefresh
       const inflight = entry.inflight
       const entryKey = this.keyFor(normalized)
@@ -569,6 +508,7 @@ export class SessionMessageLoader {
         if (entry.queuedRefresh !== queuedRefresh) return
         entry.queuedRefresh = null
         entry.queuedRefreshLimit = 0
+        entry.needsFreshInbox = false
       }
       const queuedRefresh = inflight.then(() => {
         if (
@@ -581,50 +521,39 @@ export class SessionMessageLoader {
           return
         }
         const refreshLimit = entry.queuedRefreshLimit
+        const settled = entry.needsFreshInbox ? undefined : settledOnOpen
         clearQueuedRefresh()
-        return this.refreshTail(normalized, refreshLimit)
+        return this.refreshTail(normalized, refreshLimit, settled)
       })
       entry.queuedRefresh = queuedRefresh
       return queuedRefresh
     }
     const store = this.childStores.ensureChild(normalized.directory, { bootstrap: false })
-    this.bumpGeneration(entry)
+    this.bumpGeneration(entry, true)
     return this.startLoad(normalized, entry, store, "refresh", async (isCurrent, performance) => {
-      const epoch = this.historyEpoch
+      const epoch = entry.historyEpoch
       const previousCoverage = entry.snapshot.resolved
         ? { cursor: entry.snapshot.cursor, complete: entry.snapshot.complete }
         : null
-      // The tail must join the cached history. When more records arrived
-      // than the tail holds, merging it would leave a hole behind it: read
-      // back until it joins, or replace the cache with a fresh window.
-      // Without a gap the cache is contiguous, so any record cached before
-      // this read is a join point. After a gap, records that arrived by live
-      // events may sit past a hole, so only the gap anchor is; a stale entry
-      // without one cannot prove a join and takes a fresh window.
+      const held = store.getState().message[normalized.sessionID] ?? []
+      const heldBeforeRead = new Map(held.map((message) => [message.id, message.time.created] as const))
       const joinIDs = entry.verifiedEpoch < epoch
         ? new Set(entry.gapAnchorID ? [entry.gapAnchorID] : [])
-        : new Set((store.getState().message[normalized.sessionID] ?? [])
-          .filter((message) => !entry.optimistic.has(message.id))
-          .map((message) => message.id))
+        : new Set(held.filter((message) => !isUndelivered(message, entry.optimistic)).map((message) => message.id))
+      retireDeliveredShadows(held, entry.optimistic)
+      const candidates = inboxCandidateIDs(held, entry.optimistic)
+      const settled = settledOnOpen ?? await this.readSettledIDs(normalized, candidates)
       let page = await this.fetchPage(normalized, Math.max(1, limit), undefined, "refresh", performance)
       if (!isCurrent()) return
-      let replacesCache = false
-      if (previousCoverage) {
-        const joinsCache = (window: FetchedPage) => window.session.some((message) => joinIDs.has(message.id))
-        const window = await this.extendWindow(normalized, page, {
-          isSatisfied: (candidate) => joinsCache(candidate) || hasInitialTurns(candidate.session),
-          targetTurns: INITIAL_USER_TURNS,
-        }, isCurrent, performance)
-        if (!window) return
-        page = window
-        replacesCache = !page.complete && !joinsCache(page)
-      }
-      const committed = this.commitPage(normalized, entry, store, page, replacesCache ? "replace" : "merge", isCurrent)
+      const firstCachedID = previousCoverage ? undefined : (store.getState().message[normalized.sessionID] ?? []).find(isCachedTranscriptRecord)?.id
+      const window = await this.extendWindow(normalized, page, refreshWindowGoal(previousCoverage, joinIDs, firstCachedID), isCurrent, performance)
+      if (!window) return
+      page = previousCoverage ? window : fitPageToCachedWindow(store.getState(), normalized.sessionID, window)
+      const replacesCache = Boolean(previousCoverage) && !page.complete && !page.session.some((message) => joinIDs.has(message.id))
+      dropShadowsOutsidePage(entry.optimistic, settled, page)
+      const committed = this.commitPage(normalized, entry, store, page, !previousCoverage ? "initial" : replacesCache ? "replace" : "merge", isCurrent, heldBeforeRead, settled)
       if (!committed || !isCurrent()) return
       entry.verifiedEpoch = Math.max(entry.verifiedEpoch, epoch)
-      // A tail that joins the cache uses a deliberately small window: its
-      // cursor describes only that window and must not replace the
-      // established coverage, unless the tail holds the whole history.
       const coverage = replacesCache || page.complete || !previousCoverage ? page : previousCoverage
       this.patchEntry(entry, {
         status: "ready",
@@ -637,12 +566,19 @@ export class SessionMessageLoader {
         updatedAt: Date.now(),
       })
       this.persistCoverage(normalized, entry.snapshot)
+      if (!settledOnOpen) await readOpeningInbox(normalized.sessionID, entry, store, isCurrent, () => this.readInbox(normalized))
     })
   }
 
   getSnapshot(target: SessionMessageTarget): SessionMessageLoadState {
     const normalized = this.normalizeTarget(target)
     return normalized ? this.getEntry(normalized).snapshot : EMPTY_SESSION_MESSAGE_LOAD_STATE
+  }
+
+  coversHistory(target: SessionMessageTarget): boolean {
+    const normalized = this.normalizeTarget(target)
+    const entry = normalized ? this.entries.get(this.keyFor(normalized)) : undefined
+    return Boolean(entry && entryCoversHistory(entry))
   }
 
   subscribe(target: SessionMessageTarget, listener: () => void): () => void {
@@ -656,13 +592,12 @@ export class SessionMessageLoader {
   optimisticAdd(input: SessionMessageTarget & { message: Message; parts: Part[] }): void {
     const target = this.normalizeTarget(input)
     if (!target) return
-    const entry = this.getEntry(target)
-    entry.optimistic.set(input.message.id, { message: input.message, parts: filterIdentifiedParts(input.parts) })
     const store = this.childStores.ensureChild(target.directory, { bootstrap: false })
     const current = store.getState()
+    this.getEntry(target).optimistic.set(input.message.id, createOptimisticItem(input.message, filterIdentifiedParts(input.parts), current.session_status[target.sessionID]))
     const messages = current.message[target.sessionID] ? [...current.message[target.sessionID]] : []
     if (findMessageIndex(messages, input.message.id) < 0) {
-      insertMessageChronologically(messages, input.message)
+      insertMessageInEventOrder(messages, input.message)
     }
     store.setState({
       message: { ...current.message, [target.sessionID]: messages },
@@ -687,20 +622,20 @@ export class SessionMessageLoader {
     })
   }
 
-  optimisticConfirm(input: SessionMessageTarget & { messageID: string }): void {
+  optimisticAdmit(input: SessionMessageTarget & { messageID: string }): void {
     const target = this.normalizeTarget(input)
-    if (!target) return
-    this.getEntry(target).optimistic.delete(input.messageID)
+    const item = target && this.getEntry(target).optimistic.get(input.messageID)
+    if (target && item) this.getEntry(target).optimistic.set(input.messageID, { ...item, admitted: true })
   }
 
-  /**
-   * Revert commits preserve only the optimistic records still in the reduced
-   * transcript. A revert cuts the tail, so when a confirmed record survives
-   * the cut, the window still starts where it did and its older-history
-   * coverage (cursor, complete) still holds: a reset would read as "nothing
-   * older" and take away the way to it. A cut that took every confirmed
-   * record leaves no window to describe, and coverage starts over.
-   */
+  optimisticConfirm(input: SessionMessageTarget & { messageID: string; removed?: boolean }): void {
+    const target = this.normalizeTarget(input)
+    if (!target) return
+    const entry = this.getEntry(target)
+    entry.optimistic.delete(input.messageID)
+    if (input.removed) entry.openingInbox?.removed.add(input.messageID)
+  }
+
   invalidateSession(target: SessionMessageTarget, preservedMessages: readonly Message[] = []): void {
     const normalized = this.normalizeTarget(target)
     if (!normalized) return
@@ -771,8 +706,6 @@ export class SessionMessageLoader {
       snapshot: prefetched
         ? {
             ...createDefaultState(),
-            status: "ready",
-            resolved: true,
             limit: prefetched.limit,
             cursor: prefetched.cursor,
             complete: prefetched.complete,
@@ -785,9 +718,10 @@ export class SessionMessageLoader {
       queuedRefreshLimit: 0,
       optimistic: new Map(),
       evicted: false,
-      // Unknown provenance: confirmed only as of the loader's first epoch.
       verifiedEpoch: 0,
+      historyEpoch: 0,
       gapAnchorID: null,
+      inboxSeeded: false,
     }
     this.entries.set(key, entry)
     return entry
@@ -798,7 +732,8 @@ export class SessionMessageLoader {
     this.notify(entry)
   }
 
-  private bumpGeneration(entry: LoaderEntry): number {
+  private bumpGeneration(entry: LoaderEntry, keepOpeningFill = false): number {
+    if (!keepOpeningFill) delete entry.fillingWindow
     const generation = entry.snapshot.generation + 1
     entry.snapshot = { ...entry.snapshot, generation }
     return generation
@@ -863,22 +798,29 @@ export class SessionMessageLoader {
     store: { getState: () => DirectoryStore; setState: DirectoryStoreSetter },
     isCurrent: () => boolean,
     performance?: LoadPerformanceDetails,
+    foreground = true,
+    opening = foreground,
   ): Promise<void> {
-    const epoch = this.historyEpoch
-    const storeMessageCount = store.getState().message[target.sessionID]?.length ?? 0
-    // Cold navigation aims for several whole turns; history readers and
-    // sessions that already hold messages only need one user boundary.
-    const coldNavigation = (storeMessageCount === 0 || entry.evicted) && !this.historyReaders.get(this.keyFor(target))
-    const firstLimit = Math.max(entry.snapshot.limit, storeMessageCount, getInitialPageSize())
-    const firstPage = await this.fetchPage(target, firstLimit, undefined, "initial-page", performance)
+    const epoch = entry.historyEpoch
+    const held = store.getState().message[target.sessionID] ?? []
+    const storeMessageCount = held.length
+    const coldNavigation = (entry.evicted || held.every((message) => isUndelivered(message, entry.optimistic))) && !this.historyReaders.get(this.keyFor(target))
+    const machineOpen = coldNavigation && opening && nodeIdOfLocation(target.directory) !== null
+    const wholeWindow = coldNavigation && opening && !machineOpen && !isConstrainedRuntime()
+    const firstLimit = machineOpen ? STALE_HISTORY_TAIL_LIMIT : wholeWindow
+      ? Math.max(entry.snapshot.limit, storeMessageCount, MAX_MESSAGE_PAGE_SIZE)
+      : Math.max(entry.snapshot.limit, storeMessageCount, getInitialPageSize())
+    retireDeliveredShadows(held, entry.optimistic)
+    if (foreground) void readOpeningInbox(target.sessionID, entry, store, isCurrent, () => this.readInbox(target))
+    const firstPage = await this.fetchPage(target, firstLimit, undefined, "initial-page", performance, wholeWindow)
     if (!isCurrent()) return
-    const acceptedPage = await this.extendWindow(target, firstPage, coldNavigation
+    const extended = await this.extendWindow(target, firstPage, coldNavigation && !machineOpen
       ? { isSatisfied: (window) => hasInitialTurns(window.session), targetTurns: INITIAL_USER_TURNS }
       : { isSatisfied: (window) => hasUserMessage(window.session), targetTurns: 1 }, isCurrent, performance)
-    if (!acceptedPage) return
-
-    // Publish the chosen window once.
-    const committed = this.commitPage(target, entry, store, acceptedPage, "merge", isCurrent)
+    if (!extended) return
+    const window = wholeWindow ? trimToColdWindow(extended, getInitialPageSize()) : extended
+    const acceptedPage = fitPageToCachedWindow(store.getState(), target.sessionID, window)
+    const committed = this.commitPage(target, entry, store, acceptedPage, "initial", isCurrent)
     if (!committed || !isCurrent()) return
     entry.evicted = false
     entry.verifiedEpoch = Math.max(entry.verifiedEpoch, epoch)
@@ -893,61 +835,60 @@ export class SessionMessageLoader {
       updatedAt: Date.now(),
     })
     this.persistCoverage(target, entry.snapshot)
-  }
-
-  /**
-   * Extends a newest-first window backward through the server cursor until
-   * `isSatisfied` holds, history is complete, or the window reaches the record
-   * ceiling. The ceiling never stops it before the newest prompt: a window
-   * without one has no turn to render. Each extension page is sized from the
-   * turn density fetched so far, so a long session needs one more round trip,
-   * not one per hundred records. Returns null when the read went stale.
-   */
-  private async extendWindow(
-    target: SessionMessageTarget,
-    firstPage: FetchedPage,
-    goal: { isSatisfied: (window: FetchedPage) => boolean; targetTurns: number },
-    isCurrent: () => boolean,
-    performance?: LoadPerformanceDetails,
-  ): Promise<FetchedPage | null> {
-    let window = firstPage
-    const visited = new Set<string>()
-    while (!window.complete && !goal.isSatisfied(window)) {
-      const held = window.session.length
-      const turns = countUserMessages(window.session)
-      const remaining = getInitialWindowMaxRecords() - held
-      if (turns > 0 && remaining <= 0) break
-      const cursor = window.cursor
-      if (!cursor || visited.has(cursor)) break
-      visited.add(cursor)
-      const estimate = turns > 0
-        ? Math.ceil((held * goal.targetTurns * EXTENSION_ESTIMATE_HEADROOM) / turns) - held
-        : MAX_MESSAGE_PAGE_SIZE
-      const limit = turns > 0 ? Math.max(1, Math.min(estimate, remaining)) : estimate
-      const older = await this.fetchPage(target, limit, cursor, "initial-page", performance)
-      if (!isCurrent()) return null
-      if (older.session.length === 0 && !older.complete) break
-      window = {
-        session: [...older.session, ...window.session],
-        partsByMessageID: new Map([...window.partsByMessageID, ...older.partsByMessageID]),
-        cursor: older.cursor,
-        complete: older.complete,
-      }
+    if (machineOpen && !acceptedPage.complete) {
+      const fill = Symbol()
+      const sdkEpoch = this.sdkEpoch
+      entry.fillingWindow = fill
+      void entry.inflight?.then(async () => {
+        const seen = new Set<string>()
+        while (!this.disposed && this.sdkEpoch === sdkEpoch && entry.fillingWindow === fill && this.childStores.getChild(target.directory) === store
+          && entry.snapshot.cursor && !entry.snapshot.complete && !seen.has(entry.snapshot.cursor)) {
+          const messages = (store.getState().message[target.sessionID] ?? []).filter((message) => !isUndelivered(message, entry.optimistic))
+          if (messages.length >= getInitialWindowMaxRecords() || hasInitialTurns(messages)) return
+          seen.add(entry.snapshot.cursor)
+          await this.loadOlderPage(target, "opening")
+        }
+      })
     }
-    return window
   }
 
-  /**
-   * One page of messages, newest first. `cursor` comes from the previous
-   * page's `next` and walks toward older history; its absence is the adapter
-   * saying this is the oldest page, which is the only signal for `complete`.
-   */
+  private extendWindow(target: SessionMessageTarget, firstPage: FetchedPage, goal: { isSatisfied: (window: FetchedPage) => boolean; targetTurns: number }, isCurrent: () => boolean, performance?: LoadPerformanceDetails): Promise<FetchedPage | null> {
+    return extendWindow(firstPage, goal, getInitialWindowMaxRecords(), (limit, cursor) => this.fetchPage(target, limit, cursor, "initial-page", performance), isCurrent)
+  }
+
+  private async readSettledIDs(target: SessionMessageTarget, candidates: readonly string[]): Promise<string[]> {
+    return candidates.length > 0 ? idsOutsideInbox(candidates, await this.readInbox(target)) : []
+  }
+
+  private async readInbox(target: SessionMessageTarget): Promise<readonly PendingInboxMessage[] | null> {
+    return this.sdk.getSessionInbox?.(target.sessionID, target.directory).catch(() => null) ?? null
+  }
+
+  private async reconcilePrefetchedInbox(
+    target: SessionMessageTarget,
+    entry: LoaderEntry,
+    store: { getState: () => DirectoryStore; setState: DirectoryStoreSetter },
+  ): Promise<void> {
+    const generation = entry.snapshot.generation
+    const sdkEpoch = this.sdkEpoch
+    const isCurrent = () => (
+      !this.disposed
+      && this.sdkEpoch === sdkEpoch
+      && entry.snapshot.generation === generation
+      && this.childStores.getChild(target.directory) === store
+    )
+    const candidates = inboxCandidateIDs(store.getState().message[target.sessionID] ?? [], entry.optimistic)
+    const items = await readOpeningInbox(target.sessionID, entry, store, isCurrent, () => this.readInbox(target))
+    const settled = idsOutsideInbox(candidates, items)
+    if (settled.length && isCurrent()) return this.refreshTail(target, STALE_HISTORY_TAIL_LIMIT, settled)
+  }
+
   private async fetchPage(
     target: SessionMessageTarget,
     requestedLimit: number,
     cursor?: string,
     caller: "initial-page" | "older" | "refresh" = "initial-page",
-    performance?: LoadPerformanceDetails,
+    performance?: LoadPerformanceDetails, coldWindow?: boolean,
   ): Promise<FetchedPage> {
     const limit = Math.min(Math.max(1, requestedLimit), MAX_MESSAGE_PAGE_SIZE)
     const finishPagePerformance = startSessionLoadPerformanceEvent({
@@ -961,14 +902,12 @@ export class SessionMessageLoader {
     try {
       const page = await retry(async () => {
         attempts += 1
-        // Finished tool results arrive as shells; a row that shows one
-        // completes its message (`tool-content-completion.ts`).
-        return this.sdk.getSessionMessages(target.sessionID, { limit, cursor, partShells: true }, target.directory)
+        return this.sdk.getSessionMessages(target.sessionID, { limit, cursor, partShells: true, coldWindow }, target.directory)
       })
       const records = page.items.filter((record) => Boolean(record?.info?.id))
       recordCount = records.length
       if (performance) performance.recordCount += recordCount
-      const session = sortMessagesChronologically(records.map((record) => record.info))
+      const session = records.map((record) => record.info).reverse()
       const partsByMessageID = new Map<string, Part[]>()
       for (const record of records) {
         partsByMessageID.set(record.info.id, filterIdentifiedParts(record.parts ?? []))
@@ -989,37 +928,22 @@ export class SessionMessageLoader {
     entry: LoaderEntry,
     store: { getState: () => DirectoryStore; setState: DirectoryStoreSetter },
     page: FetchedPage,
-    mode: "merge" | "prepend" | "replace",
+    mode: "merge" | "prepend" | "replace" | "initial",
     isCurrent: () => boolean,
+    heldBeforeRead: ReadonlyMap<string, number> = new Map(),
+    settled: readonly string[] = [],
   ): { messages: Message[] } | null {
     if (!isCurrent()) return null
     const current = store.getState()
     const echoed = withoutEchoedOptimisticRecords(current, target.sessionID, page, entry.optimistic)
-    const state = mode === "replace" ? withoutHistoryOutsideWindow(echoed, target.sessionID, page, entry.optimistic) : echoed
-    const merged = mergeOptimisticPage({
-      session: page.session,
-      part: [...page.partsByMessageID].map(([id, part]) => ({ id, part })),
-      cursor: page.cursor,
-      complete: page.complete,
-    }, [...entry.optimistic.values()])
-    for (const messageID of merged.confirmed) entry.optimistic.delete(messageID)
-    const mergedPartsByMessageID = new Map(merged.part.map((candidate) => [candidate.id, candidate.part] as const))
-    const materialized = materializeSessionSnapshots(
-      state,
-      target.sessionID,
-      merged.session.map((info) => ({
-        info,
-        parts: page.partsByMessageID.get(info.id)
-          ?? mergedPartsByMessageID.get(info.id)
-          ?? [],
-      })),
-      { mode: mode === "prepend" ? "prepend" : "merge" },
-    )
+    const waiting = withoutUndeliveredOutsidePage(echoed, target.sessionID, page, settled)
+    const state = mode === "replace"
+      ? withoutHistoryOutsideWindow(waiting, target.sessionID, page, entry.optimistic, heldBeforeRead)
+      : waiting
+    const materialized = materializeFetchedSessionPage(state, target.sessionID, page, entry.optimistic, mode)
     if (!isCurrent()) return null
-    // Records the page made redundant were removed before materializing;
-    // that removal is a change even when the page itself changes nothing.
-    const messagesChanged = materialized.messagesChanged || state.message !== current.message
-    const partsChanged = materialized.partsChanged || state.part !== current.part
+    const messagesChanged = materialized.message !== current.message
+    const partsChanged = materialized.part !== current.part
     if (messagesChanged || partsChanged) {
       store.setState({
         ...(messagesChanged ? { message: materialized.message } : {}),

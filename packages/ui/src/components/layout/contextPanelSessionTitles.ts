@@ -1,6 +1,6 @@
-// Titles for the chat tabs of the context panel, read across every live
-// directory: a chat tab may show a session from another project, so the
-// panel's own directory is not enough.
+import React from 'react';
+import { useGlobalSessionsStore } from '@/stores/useGlobalSessionsStore';
+import { useChildStoreManager } from '@/sync/sync-context';
 
 type TitledSession = {
   id: string;
@@ -27,9 +27,6 @@ const getSessionUpdatedAt = (session: TitledSession): number => {
   return typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? updatedAt : 0;
 };
 
-// A project's store also holds its worktrees' sessions, so one session can
-// appear in more than one store; the most recently updated copy wins, like
-// findLiveSession does for the session itself.
 export const buildSessionTitleMap = (states: Iterable<SessionSlice>, sessionIDs: readonly string[]): ReadonlyMap<string, string> => {
   if (sessionIDs.length === 0) return EMPTY_SESSION_TITLE_MAP;
   const wanted = new Set(sessionIDs);
@@ -50,7 +47,6 @@ export const buildSessionTitleMap = (states: Iterable<SessionSlice>, sessionIDs:
   return next.size === 0 ? EMPTY_SESSION_TITLE_MAP : next;
 };
 
-/** The session a chat tab shows, from its `session:<id>` dedupe key. */
 export const getSessionIDFromDedupeKey = (dedupeKey: string | undefined): string | null => {
   if (!dedupeKey || !dedupeKey.startsWith('session:')) {
     return null;
@@ -58,4 +54,56 @@ export const getSessionIDFromDedupeKey = (dedupeKey: string | undefined): string
 
   const sessionID = dedupeKey.slice('session:'.length).trim();
   return sessionID || null;
+};
+
+export const useSessionTitleMap = (sessionIDs: readonly string[]): ReadonlyMap<string, string> => {
+  const childStores = useChildStoreManager();
+  const snapshotRef = React.useRef<ReadonlyMap<string, string>>(EMPTY_SESSION_TITLE_MAP);
+  const sessionIDsRef = React.useRef<readonly string[]>(sessionIDs);
+
+  sessionIDsRef.current = sessionIDs;
+  const wanted = sessionIDs.length > 0;
+
+  return React.useSyncExternalStore(
+    React.useCallback(
+      (notify: () => void) => {
+        if (!wanted) return () => undefined;
+        const unsubscribeChildStores = childStores.subscribeAllSelected((state) => state.session, notify);
+        const unsubscribeGlobal = useGlobalSessionsStore.subscribe((state, previous) => {
+          if (state.entityById === previous.entityById) return;
+          for (const id of sessionIDsRef.current) {
+            const next = state.entityById.get(id);
+            const prev = previous.entityById.get(id);
+            if (next?.title !== prev?.title || next?.time?.updated !== prev?.time?.updated) {
+              notify();
+              return;
+            }
+          }
+        });
+        return () => {
+          unsubscribeChildStores();
+          unsubscribeGlobal();
+        };
+      },
+      [childStores, wanted],
+    ),
+    React.useCallback(() => {
+      const ids = sessionIDsRef.current;
+      if (ids.length === 0) return EMPTY_SESSION_TITLE_MAP;
+      const entityById = useGlobalSessionsStore.getState().entityById;
+      const globalSessions = ids.flatMap((id) => {
+        const session = entityById.get(id);
+        return session ? [session] : [];
+      });
+      const liveStates = Array.from(childStores.children.values(), (store) => store.getState());
+      const states = globalSessions.length > 0 ? [...liveStates, { session: globalSessions }] : liveStates;
+      const next = buildSessionTitleMap(states, ids);
+      if (areTitleMapsEqual(snapshotRef.current, next)) {
+        return snapshotRef.current;
+      }
+      snapshotRef.current = next;
+      return next;
+    }, [childStores]),
+    () => EMPTY_SESSION_TITLE_MAP,
+  );
 };

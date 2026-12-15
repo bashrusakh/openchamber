@@ -1,9 +1,10 @@
+import { findIntegrateCheckout } from '@/lib/worktrees/integrateCheckouts';
 import {
-  checkoutHoldsSubfolder,
   preserveClientTrackedWorktreeStatus,
   replaceRepositoryWorktrees,
   type ProjectRef,
 } from '@/lib/worktrees/worktreeManager';
+import { checkoutHoldsSubfolder } from '@/lib/worktrees/worktreePaths';
 import type { WorktreeMetadata } from '@/types/worktree';
 import { normalizePath } from '@/lib/pathNormalization';
 
@@ -25,13 +26,11 @@ export type StartSessionWorktreeMenuLoadResult = {
 };
 
 type SessionWorktreeMenuState = {
-  // A refresh runs quietly over the cached list: a "refreshing" line made the
-  // submenu jump as it came and went. Only a failure with nothing to show is said.
   refreshState: 'error' | null;
   showNewWorktreeAction: boolean;
 };
 
-type WorktreeTopologyRefreshDependencies = {
+export type WorktreeTopologyRefreshDependencies = {
   projects: ReadonlyArray<ProjectRef>;
   getCurrentProjects: () => ReadonlyArray<ProjectRef>;
   rawWorktreesByProjectRef: { current: RawWorktreesByProjectScope };
@@ -250,9 +249,6 @@ export const buildSessionWorktreeMenuTargets = (args: {
     if (!normalizedPath || targetsByPath.has(normalizedPath)) {
       return;
     }
-    // The repository root of a project at `repo/app` lies outside the project,
-    // so a session moved there would leave it. It stays listed as the current
-    // place of a session already there.
     if (
       normalizedProjectPath
       && normalizedPath !== normalizedSourceDirectory
@@ -298,7 +294,7 @@ export const buildSessionWorktreeMenuTargets = (args: {
     });
   }
 
-  if (normalizedSourceDirectory && !targetsByPath.has(normalizedSourceDirectory)) {
+  if (normalizedSourceDirectory && !targetsByPath.has(normalizedSourceDirectory) && !findIntegrateCheckout(normalizedSourceDirectory)) {
     pushTarget({
       metadata: buildSyntheticWorktreeMetadata({
         path: normalizedSourceDirectory,
@@ -326,11 +322,6 @@ export const buildSessionWorktreeMenuTargets = (args: {
   return [...primaryTargets, ...linkedTargets];
 };
 
-// A restored session can keep a source directory whose worktree was deleted:
-// that path no longer matches any known worktree or configured project root,
-// so directory-based resolution fails. The session's worktree metadata still
-// records the owning project root in projectDirectory, so fall back to it
-// before giving up. Without an owner the menu cannot list sibling worktrees.
 export const resolveSessionWorktreeMenuProject = (
   args: StartSessionWorktreeMenuLoadArgs,
   deps: Pick<WorktreeTopologyRefreshDependencies, 'projects' | 'resolveProject'>,
@@ -409,7 +400,10 @@ export const commitDiscoveredRawWorktreesByProject = (args: {
     args.requestRediscovery();
     return false;
   }
-  const partitionedWorktreesByProject = args.partitionWorktreesByRegisteredProject(args.projects, args.nextRawWorktreesByProject);
+  const partitionedWorktreesByProject = preserveClientTrackedWorktreeStatus(
+    args.partitionWorktreesByRegisteredProject(args.projects, args.nextRawWorktreesByProject),
+    args.publishedWorktreesByProject,
+  );
   const allWorktrees = [...partitionedWorktreesByProject.values()].flat();
   args.recordWorktreesSeen(allWorktrees.map((worktree) => worktree.path), args.now());
   args.rawWorktreesByProjectRef.current = {

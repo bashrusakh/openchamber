@@ -1,4 +1,5 @@
 import { getActiveRelayTunnel } from '@/lib/relay/runtime-tunnel';
+import { afterDelay } from '@/lib/timing/afterDelay';
 import { z } from 'zod';
 
 type RuntimeAuthCredential =
@@ -7,21 +8,35 @@ type RuntimeAuthCredential =
 
 type RuntimeAuthCredentialProvider = () => RuntimeAuthCredential | Promise<RuntimeAuthCredential>;
 
+type RuntimeUrlAuthFlight = {
+  id: number;
+  abort: AbortController;
+  waiting: number;
+  abandoned: boolean;
+  promise: Promise<string>;
+};
+
 let credentialProvider: RuntimeAuthCredentialProvider = () => null;
+let switchedApiBaseUrl: string | undefined;
 let runtimeBearerToken = '';
 let runtimeExtraHeaders: Record<string, string> = {};
 let runtimeUrlAuthToken = '';
 let runtimeUrlAuthTokenExpiresAt = 0;
-let runtimeUrlAuthRefreshPromise: Promise<string> | null = null;
+let activeRuntimeUrlAuthFlight: RuntimeUrlAuthFlight | null = null;
+let runtimeUrlAuthFlightId = 0;
 let localRuntimeUrlAuthToken = '';
 let localRuntimeUrlAuthTokenExpiresAt = 0;
 let localRuntimeUrlAuthOrigin = '';
 let localRuntimeUrlAuthRefreshPromise: Promise<string> | null = null;
 let localRuntimeUrlAuthRefreshOrigin = '';
 let localRuntimeUrlAuthGeneration = 0;
-let runtimeAuthGeneration = 0;
+let runtimeAuthRequests = new AbortController();
+let guestUrlAuthRequests = new AbortController();
 
 const URL_AUTH_REFRESH_SKEW_MS = 10_000;
+const URL_AUTH_MINT_TIMEOUT_MS = 8_000;
+const STALE_URL_AUTH_REQUEST = 'Runtime URL auth token request is stale';
+const URL_AUTH_MINT_TIMEOUT_ERROR = 'Timed out minting runtime URL auth token';
 
 const isReservedRuntimeExtraHeaderName = (name: string): boolean => name.toLowerCase() === 'authorization';
 
@@ -58,13 +73,10 @@ const readInjectedApiBaseUrl = (): string => {
   return typeof injected === 'string' ? injected.trim() : '';
 };
 
-const buildAuthUrl = (apiBaseUrl: string | null | undefined, path: string): string => {
-  const base = typeof apiBaseUrl === 'string' && apiBaseUrl.trim()
-    ? apiBaseUrl.trim()
-    : readInjectedApiBaseUrl();
+const buildAuthUrl = (base: string, path: string): string => {
   if (!base) return path;
   try {
-    return new URL(path, `${base.replace(/\/+$/, '')}/`).toString();
+    return new URL(`${base.replace(/\/+$/, '')}${path}`).toString();
   } catch {
     return path;
   }
@@ -93,50 +105,65 @@ export const clearRuntimeUrlAuthToken = (): void => {
   clearLocalRuntimeUrlAuthToken();
 };
 
-const resetRuntimeAuthGeneration = (): void => {
-  runtimeAuthGeneration += 1;
-  runtimeUrlAuthRefreshPromise = null;
+const resetRuntimeAuth = (): void => {
+  const previous = runtimeAuthRequests;
+  runtimeAuthRequests = new AbortController();
+  runtimeUrlAuthFlightId += 1;
+  activeRuntimeUrlAuthFlight = null;
   clearRuntimeUrlAuthToken();
-  // Credentials changed: if a consumer is active, re-mint promptly.
+  previous.abort(new Error(STALE_URL_AUTH_REQUEST));
   scheduleUrlAuthRefresh();
 };
 
 export const setRuntimeAuthCredentialProvider = (provider: RuntimeAuthCredentialProvider): void => {
   runtimeBearerToken = '';
-  resetRuntimeAuthGeneration();
   credentialProvider = provider;
+  resetRuntimeAuth();
 };
 
 export const clearRuntimeAuthCredentialProvider = (): void => {
   runtimeBearerToken = '';
-  resetRuntimeAuthGeneration();
   credentialProvider = () => null;
+  resetRuntimeAuth();
 };
 
 export const setRuntimeBearerToken = (token: string | null | undefined): void => {
   const normalized = normalizeBearerToken(token);
   runtimeBearerToken = normalized;
-  resetRuntimeAuthGeneration();
   credentialProvider = () => normalized ? { type: 'bearer', token: normalized } : null;
+  resetRuntimeAuth();
 };
 
 export const setRuntimeExtraHeaders = (headers: Record<string, string> | null | undefined): void => {
-  // These headers are for runtime HTTP fetches and URL-token minting. Browser-owned
-  // realtime transports (EventSource/WebSocket) cannot attach arbitrary headers.
   const next = sanitizeRuntimeExtraHeaders(headers);
   if (runtimeExtraHeadersEqual(runtimeExtraHeaders, next)) return;
   runtimeExtraHeaders = next;
-  resetRuntimeAuthGeneration();
+  resetRuntimeAuth();
+};
+
+export const setRuntimeAuthEndpoint = (options: {
+  apiBaseUrl: string;
+  clientToken?: string | null;
+  requestHeaders?: Record<string, string> | null;
+  runtimeChanged: boolean;
+}): void => {
+  const previousGuestRequests = options.runtimeChanged ? guestUrlAuthRequests : null;
+  if (previousGuestRequests) guestUrlAuthRequests = new AbortController();
+  switchedApiBaseUrl = options.apiBaseUrl;
+  runtimeExtraHeaders = sanitizeRuntimeExtraHeaders(options.requestHeaders);
+  setRuntimeBearerToken(options.clientToken);
+  previousGuestRequests?.abort(new Error(STALE_URL_AUTH_REQUEST));
 };
 
 export const getRuntimeExtraHeadersSync = (): Record<string, string> => {
-  if (Object.keys(runtimeExtraHeaders).length > 0) return runtimeExtraHeaders;
+  if (switchedApiBaseUrl !== undefined || Object.keys(runtimeExtraHeaders).length > 0) return runtimeExtraHeaders;
   if (typeof window === 'undefined') return {};
   const injected = (window as typeof window & { __OPENCHAMBER_RUNTIME_HEADERS__?: Record<string, string> }).__OPENCHAMBER_RUNTIME_HEADERS__;
   return injected && typeof injected === 'object' ? sanitizeRuntimeExtraHeaders(injected) : {};
 };
 
-export const getRuntimeBearerTokenSync = (): string => runtimeBearerToken || readInjectedBearerToken();
+export const getRuntimeBearerTokenSync = (): string =>
+  runtimeBearerToken || (switchedApiBaseUrl === undefined ? readInjectedBearerToken() : '');
 
 export const setRuntimeUrlAuthToken = (token: string | null | undefined, expiresAt: number | null | undefined): void => {
   const normalized = normalizeBearerToken(token);
@@ -144,15 +171,8 @@ export const setRuntimeUrlAuthToken = (token: string | null | undefined, expires
     clearRuntimeUrlAuthToken();
     return;
   }
-  const previous = runtimeUrlAuthToken;
   runtimeUrlAuthToken = normalized;
   runtimeUrlAuthTokenExpiresAt = expiresAt;
-  // Notify only on a real replacement (existing token swapped for a fresh one),
-  // not on the initial mint, so consumers remount token-bearing assets only
-  // when the URL token actually changed underneath them.
-  if (previous && previous !== normalized) {
-    notifyRuntimeUrlAuthListeners();
-  }
 };
 
 export const setLocalRuntimeUrlAuthToken = (
@@ -215,48 +235,183 @@ const getRuntimeAuthCredential = async (): Promise<RuntimeAuthCredential> => {
   return token ? { type: 'bearer', token } : null;
 };
 
-// Performs the actual network mint and swaps the new token in atomically (the
-// previous token stays valid until `setRuntimeUrlAuthToken` replaces it — no
-// empty-token window). Concurrent callers share one in-flight request.
 type UrlAuthScope = `guest:${string}`;
 
 type MintedUrlAuthToken = { token: string; expiresAt: number };
 
-const mintedUrlAuthTokenSchema = z.object({ token: z.string(), expiresAt: z.number() });
+const mintedUrlAuthTokenSchema = z.object({ token: z.string(), expiresAt: z.number(), expiresIn: z.number().optional() });
 
-// One POST to `/auth/url-token` with the current runtime credentials. In relay
-// mode the mint must ride the tunnel, not the network: there is no reachable
-// network base URL. Same auth headers, same route, tunneled.
-const postUrlAuthTokenMint = async (apiBaseUrl: string | null | undefined, scope?: UrlAuthScope): Promise<MintedUrlAuthToken> => {
-  const credential = await getRuntimeAuthCredential();
-  const headers = new Headers();
-  for (const [key, value] of Object.entries(getRuntimeExtraHeadersSync())) {
-    headers.set(key, value);
+const createCallerAbortError = (): DOMException => new DOMException('Aborted', 'AbortError');
+
+const toSignalAbortError = (signal: AbortSignal, fallbackMessage: string): Error => (
+  signal.reason instanceof Error ? signal.reason : new Error(fallbackMessage)
+);
+
+const awaitWithAbortSignal = <T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  onAbortError: () => Error,
+): Promise<T> => {
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(onAbortError());
   }
-  if (credential?.type === 'bearer') {
-    headers.set('Authorization', `Bearer ${credential.token}`);
-  }
-  const route = scope ? `/auth/url-token?scope=${encodeURIComponent(scope)}` : '/auth/url-token';
-  const relay = getActiveRelayTunnel();
-  const response = relay
-    ? await relay.fetch(route, { method: 'POST', headers })
-    : await fetch(buildAuthUrl(apiBaseUrl, route), {
-        method: 'POST',
-        headers,
-        credentials: 'include',
-      });
-  if (!response.ok) {
-    throw new Error(`Failed to mint runtime URL auth token (${response.status})`);
-  }
-  const parsed = mintedUrlAuthTokenSchema.safeParse(await response.json().catch(() => null));
-  return parsed.success ? { token: parsed.data.token.trim(), expiresAt: parsed.data.expiresAt } : { token: '', expiresAt: 0 };
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => {
+      signal.removeEventListener('abort', handleAbort);
+    };
+    const handleAbort = () => {
+      cleanup();
+      void promise.catch(() => {});
+      reject(onAbortError());
+    };
+    signal.addEventListener('abort', handleAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
 };
 
-/**
- * A token that opens only one guest's package files. It is never cached: the
- * guest iframe URL is readable by the guest's own script, so every mount gets a
- * fresh token that is worthless outside `/api/guests/<id>/`.
- */
+const createMintDeadlineController = (parentSignals: readonly AbortSignal[], timeoutMs: number) => {
+  const controller = new AbortController();
+  let timedOut = false;
+  let abortedParent: AbortSignal | null = null;
+  let cancelTimer: (() => void) | null = null;
+  const listeners: Array<{ signal: AbortSignal; handler: () => void }> = [];
+
+  const abortFromParent = (sourceSignal: AbortSignal) => {
+    if (controller.signal.aborted) return;
+    abortedParent = sourceSignal;
+    cancelTimer?.();
+    cancelTimer = null;
+    controller.abort(toSignalAbortError(sourceSignal, STALE_URL_AUTH_REQUEST));
+  };
+
+  for (const parentSignal of parentSignals) {
+    if (parentSignal.aborted) {
+      abortFromParent(parentSignal);
+      break;
+    }
+    const handler = () => abortFromParent(parentSignal);
+    parentSignal.addEventListener('abort', handler, { once: true });
+    listeners.push({ signal: parentSignal, handler });
+  }
+
+  if (!controller.signal.aborted) {
+    cancelTimer = afterDelay(timeoutMs, () => {
+      if (controller.signal.aborted) return;
+      cancelTimer = null;
+      timedOut = true;
+      controller.abort(new Error(URL_AUTH_MINT_TIMEOUT_ERROR));
+    });
+  }
+
+  const dispose = () => {
+    cancelTimer?.();
+    cancelTimer = null;
+    for (const { signal, handler } of listeners) {
+      signal.removeEventListener('abort', handler);
+    }
+  };
+
+  const toError = (): Error => {
+    if (timedOut) return new Error(URL_AUTH_MINT_TIMEOUT_ERROR);
+    if (abortedParent) return toSignalAbortError(abortedParent, STALE_URL_AUTH_REQUEST);
+    return new Error(STALE_URL_AUTH_REQUEST);
+  };
+
+  return {
+    signal: controller.signal,
+    isTimedOut: () => timedOut,
+    isParentAborted: () => abortedParent !== null,
+    toError,
+    dispose,
+  };
+};
+
+const postUrlAuthTokenMint = async (
+  apiBaseUrl: string | null | undefined,
+  scope?: UrlAuthScope,
+  existingDeadline?: ReturnType<typeof createMintDeadlineController>,
+  flightSignal?: AbortSignal,
+): Promise<MintedUrlAuthToken> => {
+  const credentialSignal = runtimeAuthRequests.signal;
+  const parentSignals = scope
+    ? [guestUrlAuthRequests.signal]
+    : flightSignal
+      ? [credentialSignal, flightSignal]
+      : [credentialSignal];
+  const deadline = existingDeadline ?? createMintDeadlineController(parentSignals, URL_AUTH_MINT_TIMEOUT_MS);
+  const ownsDeadline = !existingDeadline;
+  try {
+    if (deadline.signal.aborted) throw deadline.toError();
+    const credential = await awaitWithAbortSignal(
+      getRuntimeAuthCredential(),
+      deadline.signal,
+      deadline.toError,
+    );
+    if (deadline.signal.aborted) throw deadline.toError();
+    if (credentialSignal.aborted) {
+      return await postUrlAuthTokenMint(apiBaseUrl, scope, deadline, flightSignal);
+    }
+    const headers = new Headers();
+    for (const [key, value] of Object.entries(getRuntimeExtraHeadersSync())) {
+      headers.set(key, value);
+    }
+    if (credential?.type === 'bearer') {
+      headers.set('Authorization', `Bearer ${credential.token}`);
+    }
+    const route = scope ? `/auth/url-token?scope=${encodeURIComponent(scope)}` : '/auth/url-token';
+    const relay = getActiveRelayTunnel();
+    const suppliedBase = typeof apiBaseUrl === 'string' ? apiBaseUrl.trim() : '';
+    const base = switchedApiBaseUrl ?? (suppliedBase || readInjectedApiBaseUrl());
+    const response = relay
+      ? await awaitWithAbortSignal(
+          relay.fetch(route, { method: 'POST', headers, signal: deadline.signal }),
+          deadline.signal,
+          deadline.toError,
+        )
+      : await awaitWithAbortSignal(
+          fetch(buildAuthUrl(base, route), {
+            method: 'POST',
+            headers,
+            credentials: 'include',
+            ...(Object.keys(getRuntimeExtraHeadersSync()).length > 0 ? { redirect: 'error' as const } : {}),
+            signal: deadline.signal,
+          }),
+          deadline.signal,
+          deadline.toError,
+        );
+    if (deadline.signal.aborted) throw deadline.toError();
+    if (!response.ok) {
+      throw new Error(`Failed to mint runtime URL auth token (${response.status})`);
+    }
+    const rawPayload = await awaitWithAbortSignal(
+      response.json().catch(() => null),
+      deadline.signal,
+      deadline.toError,
+    );
+    if (deadline.signal.aborted) throw deadline.toError();
+    const parsed = mintedUrlAuthTokenSchema.safeParse(rawPayload);
+    if (!parsed.success) return { token: '', expiresAt: 0 };
+    const { token, expiresAt, expiresIn } = parsed.data;
+    return { token: token.trim(), expiresAt: expiresIn === undefined ? expiresAt : Date.now() + expiresIn };
+  } catch (error) {
+    if (deadline.isTimedOut()) throw new Error(URL_AUTH_MINT_TIMEOUT_ERROR);
+    if (deadline.isParentAborted()) throw deadline.toError();
+    throw error;
+  } finally {
+    if (ownsDeadline) deadline.dispose();
+  }
+};
+
 export const mintGuestFrameUrlAuthToken = async (guestId: string): Promise<MintedUrlAuthToken> => {
   const minted = await postUrlAuthTokenMint(null, `guest:${guestId}`);
   if (!minted.token) {
@@ -265,22 +420,29 @@ export const mintGuestFrameUrlAuthToken = async (guestId: string): Promise<Minte
   return minted;
 };
 
-const mintRuntimeUrlAuthToken = (apiBaseUrl?: string | null): Promise<string> => {
-  if (runtimeUrlAuthRefreshPromise) return runtimeUrlAuthRefreshPromise;
-  const generation = runtimeAuthGeneration;
-
+const startRuntimeUrlAuthFlight = (apiBaseUrl?: string | null): RuntimeUrlAuthFlight => {
+  const authSignal = runtimeAuthRequests.signal;
+  const flightId = ++runtimeUrlAuthFlightId;
+  const flightAbort = new AbortController();
+  const flight: RuntimeUrlAuthFlight = {
+    id: flightId,
+    abort: flightAbort,
+    waiting: 0,
+    abandoned: false,
+    promise: Promise.resolve(''),
+  };
   const refreshPromise = (async () => {
     let minted: MintedUrlAuthToken;
     try {
-      minted = await postUrlAuthTokenMint(apiBaseUrl);
+      minted = await postUrlAuthTokenMint(apiBaseUrl, undefined, undefined, flightAbort.signal);
     } catch (error) {
-      if (generation === runtimeAuthGeneration) {
+      if (!authSignal.aborted && !flight.abandoned && flightId === runtimeUrlAuthFlightId) {
         clearRuntimeUrlAuthToken();
       }
       throw error;
     }
-    if (generation !== runtimeAuthGeneration) {
-      throw new Error('Runtime URL auth token response is stale');
+    if (authSignal.aborted || flight.abandoned || flightId !== runtimeUrlAuthFlightId) {
+      throw toSignalAbortError(authSignal.aborted ? authSignal : flightAbort.signal, STALE_URL_AUTH_REQUEST);
     }
     setRuntimeUrlAuthToken(minted.token, minted.expiresAt);
     if (!runtimeUrlAuthToken) {
@@ -288,14 +450,57 @@ const mintRuntimeUrlAuthToken = (apiBaseUrl?: string | null): Promise<string> =>
     }
     return runtimeUrlAuthToken;
   })();
-  const trackedPromise = refreshPromise.finally(() => {
-    if (runtimeUrlAuthRefreshPromise === trackedPromise) {
-      runtimeUrlAuthRefreshPromise = null;
+  flight.promise = refreshPromise.finally(() => {
+    if (activeRuntimeUrlAuthFlight === flight) {
+      activeRuntimeUrlAuthFlight = null;
     }
   });
-  runtimeUrlAuthRefreshPromise = trackedPromise;
+  activeRuntimeUrlAuthFlight = flight;
+  return flight;
+};
 
-  return runtimeUrlAuthRefreshPromise;
+const mintRuntimeUrlAuthToken = (apiBaseUrl?: string | null, callerSignal?: AbortSignal): Promise<string> => {
+  const joined = activeRuntimeUrlAuthFlight ?? startRuntimeUrlAuthFlight(apiBaseUrl);
+  joined.waiting += 1;
+  if (!callerSignal) {
+    return joined.promise.finally(() => {
+      joined.waiting = Math.max(0, joined.waiting - 1);
+    });
+  }
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const releaseWaiter = (): boolean => {
+      if (settled) return false;
+      settled = true;
+      callerSignal.removeEventListener('abort', onAbort);
+      joined.waiting = Math.max(0, joined.waiting - 1);
+      return true;
+    };
+    const onAbort = () => {
+      if (!releaseWaiter()) return;
+      if (joined.waiting === 0) {
+        joined.abandoned = true;
+        if (activeRuntimeUrlAuthFlight === joined) {
+          activeRuntimeUrlAuthFlight = null;
+          runtimeUrlAuthFlightId += 1;
+        }
+        void joined.promise.catch(() => {});
+        joined.abort.abort(createCallerAbortError());
+      }
+      reject(createCallerAbortError());
+    };
+    callerSignal.addEventListener('abort', onAbort, { once: true });
+    joined.promise.then(
+      (token) => {
+        if (!releaseWaiter()) return;
+        resolve(token);
+      },
+      (error) => {
+        if (!releaseWaiter()) return;
+        reject(error);
+      },
+    );
+  });
 };
 
 const mintLocalRuntimeUrlAuthToken = (localOrigin: string): Promise<string> => {
@@ -343,13 +548,40 @@ const mintLocalRuntimeUrlAuthToken = (localOrigin: string): Promise<string> => {
   return localRuntimeUrlAuthRefreshPromise;
 };
 
-// Returns a valid token without a network call, minting only when the current
-// token is missing or already inside the skew window.
-export const refreshRuntimeUrlAuthToken = async (apiBaseUrl?: string | null): Promise<string> => {
+export const refreshRuntimeUrlAuthToken = async (
+  apiBaseUrl?: string | null,
+  options?: { signal?: AbortSignal },
+): Promise<string> => {
+  const callerSignal = options?.signal;
+  if (callerSignal?.aborted) {
+    throw createCallerAbortError();
+  }
   const existing = readValidRuntimeUrlAuthTokenSync();
   if (existing) return existing;
-  return mintRuntimeUrlAuthToken(apiBaseUrl);
+  return mintRuntimeUrlAuthToken(apiBaseUrl, callerSignal);
 };
+
+export const hasSameOriginTunnelSession = async (sessionUrl: string): Promise<boolean> => {
+  if (!globalThis.window || getActiveRelayTunnel() || Object.keys(getRuntimeExtraHeadersSync()).length > 0) return false;
+  const { signal } = runtimeAuthRequests;
+  try {
+    if (await getRuntimeAuthCredential()) return false;
+    if (new URL(sessionUrl, window.location.href).origin !== window.location.origin) return false;
+    const response = await fetch(sessionUrl, {
+      credentials: 'same-origin',
+      mode: 'same-origin',
+      redirect: 'error',
+      signal: AbortSignal.timeout(1_500),
+    });
+    if (!response.ok) return false;
+    const session = tunnelSessionStatus.safeParse(await response.json());
+    return !signal.aborted && session.success;
+  } catch {
+    return false;
+  }
+};
+
+const tunnelSessionStatus = z.object({ authenticated: z.literal(true), scope: z.literal('tunnel') });
 
 export const refreshLocalRuntimeUrlAuthToken = async (localOrigin: string): Promise<string> => {
   const origin = normalizeOrigin(localOrigin);
@@ -365,27 +597,9 @@ export const refreshLocalRuntimeUrlAuthToken = async (localOrigin: string): Prom
   return mintLocalRuntimeUrlAuthToken(origin);
 };
 
-// ── Proactive URL auth token refresh ──────────────────────────────────────
-// The url token has a short server TTL. Instead of each consumer minting on its
-// own timer (and clearing the shared token, which 401s other consumers during
-// the refetch), a single scheduler refreshes it just before the skew window —
-// but only while at least one consumer is active, so we never poll
-// /auth/url-token in the background when nothing needs the token.
 let urlAuthConsumerCount = 0;
 let urlAuthRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-let urlAuthApiBaseUrl: string | null = null;
-const urlAuthListeners = new Set<() => void>();
 const URL_AUTH_PROACTIVE_BUFFER_MS = 5_000;
-
-const notifyRuntimeUrlAuthListeners = (): void => {
-  for (const listener of urlAuthListeners) {
-    try {
-      listener();
-    } catch {
-      // A listener throwing must not break the refresh loop.
-    }
-  }
-};
 
 const clearUrlAuthRefreshTimer = (): void => {
   if (urlAuthRefreshTimer !== null) {
@@ -398,15 +612,13 @@ const scheduleUrlAuthRefresh = (): void => {
   clearUrlAuthRefreshTimer();
   if (urlAuthConsumerCount <= 0 || typeof window === 'undefined') return;
 
-  // Refresh before the skew window so the old token is still valid when the new
-  // one swaps in. With no token yet (expiry 0), refresh immediately.
   const refreshAt = runtimeUrlAuthTokenExpiresAt - URL_AUTH_REFRESH_SKEW_MS - URL_AUTH_PROACTIVE_BUFFER_MS;
   const delay = runtimeUrlAuthTokenExpiresAt > 0 ? Math.max(0, refreshAt - Date.now()) : 0;
 
   urlAuthRefreshTimer = setTimeout(() => {
     urlAuthRefreshTimer = null;
     if (urlAuthConsumerCount <= 0) return;
-    void mintRuntimeUrlAuthToken(urlAuthApiBaseUrl)
+    void mintRuntimeUrlAuthToken()
       .catch(() => {
         // Transient — the reschedule below retries (token is cleared on
         // failure → expiry 0 → delay 0 → prompt retry).
@@ -417,13 +629,7 @@ const scheduleUrlAuthRefresh = (): void => {
   }, delay);
 };
 
-// Register an active url-token consumer. While any consumer is held, the token
-// is proactively refreshed before it expires. Returns a release function;
-// the proactive loop stops once the last consumer releases.
-export const acquireRuntimeUrlAuthToken = (apiBaseUrl?: string | null): (() => void) => {
-  if (typeof apiBaseUrl === 'string' && apiBaseUrl.trim()) {
-    urlAuthApiBaseUrl = apiBaseUrl.trim();
-  }
+export const acquireRuntimeUrlAuthToken = (): (() => void) => {
   urlAuthConsumerCount += 1;
   scheduleUrlAuthRefresh();
 
@@ -435,17 +641,6 @@ export const acquireRuntimeUrlAuthToken = (apiBaseUrl?: string | null): (() => v
     if (urlAuthConsumerCount === 0) {
       clearUrlAuthRefreshTimer();
     }
-  };
-};
-
-// Subscribe to url-token *replacements* (an existing token swapped for a fresh
-// one). Fires only on a real change — not the initial mint — so consumers can
-// remount token-bearing assets without churning on first load. Returns an
-// unsubscribe function.
-export const subscribeRuntimeUrlAuthToken = (listener: () => void): (() => void) => {
-  urlAuthListeners.add(listener);
-  return () => {
-    urlAuthListeners.delete(listener);
   };
 };
 

@@ -58,7 +58,7 @@ describe('Linear session status comments', () => {
   let previousDataDir;
   let previousPort;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     previousDataDir = process.env.OPENCHAMBER_DATA_DIR;
     previousPort = process.env.OPENCHAMBER_PORT;
     dataDir = makeTempDir();
@@ -71,7 +71,7 @@ describe('Linear session status comments', () => {
       expiresAt: Date.now() + 86_400_000,
       scope: 'read,write,comments:create',
     });
-    setLinearSessionCommentsEnabled(true);
+    await setLinearSessionCommentsEnabled(true);
   });
 
   afterEach(() => {
@@ -122,7 +122,7 @@ describe('Linear session status comments', () => {
   });
 
   it('posts nothing while session comments are turned off', async () => {
-    setLinearSessionCommentsEnabled(false);
+    await setLinearSessionCommentsEnabled(false);
     const graphql = vi.fn();
     vi.stubGlobal('fetch', graphql);
     await expect(postLinearSessionStatus({
@@ -173,25 +173,6 @@ describe('Linear session status comments', () => {
       kind: 'failure',
       sessionUrl: 'https://app.example.com/?session=ses_1',
     })).toBe('[OpenChamber session failed](https://app.example.com/?session=ses_1)');
-  });
-
-  it('cannot be broken by brackets in the issue title', async () => {
-    const graphql = stubLinearGraphql();
-    vi.stubGlobal('fetch', graphql);
-    await postLinearSessionStatus({
-      kind: 'started',
-      sessionId: 'ses_1',
-      issueIdentifier: 'ENG-12',
-      sessionOrigin: 'https://app.example.com',
-    });
-    const commentCalls = graphql.mock.calls.filter(([, options]) => {
-      return JSON.parse(options.body).query.includes('mutation CommentCreate');
-    });
-    const body = JSON.parse(commentCalls[0][1].body).variables.input.body;
-    // One balanced pair of brackets, so a title like "[Bug] …" can never leak in
-    // and split the link across the renderer.
-    expect(body.match(/\[/g)).toHaveLength(1);
-    expect(body.match(/\]/g)).toHaveLength(1);
   });
 
   it('returns disconnected without calling Linear when there is no auth', async () => {

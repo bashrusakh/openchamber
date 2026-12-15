@@ -34,7 +34,8 @@ import { summarizeCpuProfile } from "./perf/cpu-profile.mjs"
 import { growthPerSecond, longestTaskInWindow, metricMap, round, summarizeFrameBudget, summarizeLongTasks, summarizeThreads, summarizeTraceEvents } from "./perf/metrics.mjs"
 import { createProcessCpuSampler, openBrowserClient, resolveServerProcesses } from "./perf/process-cpu.mjs"
 import { buildRenderProbeSource, printRenderProbe, readRenderProbe, RENDER_PROBE_GLOBAL, summarizeRenderProbe } from "./perf/render-probe.mjs"
-import { expandProjects, expandSessionLists } from "./perf/scenario.mjs"
+import { buildPageSignalsSource, startPageSignals } from "./perf/page-signals.mjs"
+import { expandProjects, expandSessionLists, settlePage } from "./perf/scenario.mjs"
 import { rendererMainThread, traceWindow } from "./perf/trace-analysis.mjs"
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
@@ -64,10 +65,28 @@ Options:
                            another one. Measures what an idle session costs
                            while a different session is active in the
                            background.
+  --parallel <n>           Stream the prompt into this many sessions at once
+                           (default: 1). The first one is displayed; the rest
+                           are new sessions in the same directory, created
+                           before recording, which is what running several
+                           agents side by side looks like to the page. The
+                           recording ends when every one of them is idle.
+  --grow <turns>           Before recording, send this many turns into the
+                           session while the page shows it, so the history
+                           accumulates in memory the way it does for someone
+                           working in one chat. Opening a long session loads
+                           only its last turns, so without this a long session
+                           is measured with a short history in memory.
+  --grow-model <model>     Model for the grown turns
+                           (default: perf/agent-20tools-20000cps)
+  --cpu-throttle <rate>    Slow the page's CPU down this many times
+                           (Emulation.setCPUThrottlingRate), to approximate
+                           a slower machine than the one measuring
   --prompt <text>          Prompt to send (default: a long markdown+code answer)
   --model <provider/model> Model override (default: configured selection)
   --agent <id>             Agent override (default: configured selection)
-  --settle <seconds>       Wait after load before recording (default: 12)
+  --settle <seconds>       Longest wait after load for the app to be ready and
+                           its main thread quiet (default: 12)
   --timeout <seconds>      Give up waiting for idle (default: 600)
   --tail <seconds>         Keep recording after idle (default: 5)
   --output <directory>     Artifact directory
@@ -110,6 +129,12 @@ Options:
   --heap-sampling          Record a sampling heap profile (heap.heapprofile,
                            opens in the DevTools Memory panel) and list the
                            top allocation sites. Adds overhead: attribution only.
+  --timing                 Timing run: no sampler, no RunTask trace, no probes.
+                           Long tasks, layout shift and requests come from the
+                           browser's own observers; a narrow trace still says
+                           whether an accessibility tree was built. The figures
+                           to compare between builds; attribution needs a
+                           run without this flag.
   --process-cpu-only       Record per-process CPU with every in-page instrument
                            off: no sampler, trace, probe or stream counters.
                            The sampler and the trace run inside the renderer
@@ -140,9 +165,13 @@ const parseArgs = (argv) => {
     dir: repoRoot,
     session: null,
     viewSession: null,
+    parallel: 1,
     expandProjects: false,
     expandSessions: false,
     prompt: DEFAULT_PROMPT,
+    grow: 0,
+    growModel: "perf/agent-20tools-20000cps",
+    cpuThrottle: 1,
     model: null,
     agent: null,
     settle: 12,
@@ -156,6 +185,7 @@ const parseArgs = (argv) => {
     attach: null,
     samplingInterval: 200,
     processCpuOnly: false,
+    timing: false,
     threadBreakdown: false,
     saveTrace: false,
     injectCss: null,
@@ -179,6 +209,7 @@ const parseArgs = (argv) => {
     else if (value === "--json") options.json = true
     else if (value === "--keep-session") options.keepSession = true
     else if (value === "--process-cpu-only") options.processCpuOnly = true
+    else if (value === "--timing") options.timing = true
     else if (value === "--thread-breakdown") options.threadBreakdown = true
     else if (value === "--save-trace") options.saveTrace = true
     else if (value === "--url") options.url = argv[++index]
@@ -186,8 +217,12 @@ const parseArgs = (argv) => {
     else if (value === "--dir") options.dir = argv[++index]
     else if (value === "--session") options.session = argv[++index]
     else if (value === "--view-session") options.viewSession = argv[++index]
+    else if (value === "--parallel") options.parallel = Number(argv[++index])
     else if (value === "--expand-projects") options.expandProjects = true
     else if (value === "--expand-sessions") options.expandSessions = true
+    else if (value === "--grow") options.grow = Number(argv[++index])
+    else if (value === "--grow-model") options.growModel = argv[++index]
+    else if (value === "--cpu-throttle") options.cpuThrottle = Number(argv[++index])
     else if (value === "--prompt") options.prompt = argv[++index]
     else if (value === "--model") options.model = argv[++index]
     else if (value === "--agent") options.agent = argv[++index]
@@ -214,7 +249,14 @@ const parseArgs = (argv) => {
     else throw new Error(`Unknown option: ${value}`)
   }
   if (!Number.isFinite(options.quiet) || options.quiet < 0) throw new Error("--quiet must be a number of seconds")
+  if (!Number.isInteger(options.grow) || options.grow < 0) throw new Error("--grow must be a number of turns")
+  if (!Number.isInteger(options.parallel) || options.parallel < 1) throw new Error("--parallel must be a number of sessions, 1 or more")
+  if (options.parallel > 1 && options.quiet > 0) throw new Error("--parallel streams into several sessions; --quiet sends no prompt")
+  if (!Number.isFinite(options.cpuThrottle) || options.cpuThrottle < 1) throw new Error("--cpu-throttle must be a rate of 1 or more")
+  if (options.grow > 0 && options.viewSession) throw new Error("--grow fills the displayed session; it cannot run with --view-session")
   if (options.processCpuOnly && (options.renderProbe || options.heapSampling)) throw new Error("--process-cpu-only switches every in-page instrument off; it cannot run with --render-probe or --heap-sampling")
+  if (options.timing && (options.processCpuOnly || options.renderProbe || options.heapSampling || options.saveTrace)) throw new Error("--timing cannot run with --process-cpu-only, --render-probe, --heap-sampling or --save-trace")
+  if ((options.timing || options.processCpuOnly) && (options.budgetLongTasks !== null || options.budgetLongest !== null)) throw new Error("--budget-long-tasks and --budget-longest read the trace, which --timing and --process-cpu-only switch off")
   const parsed = new URL(options.url)
   options.port = options.port ?? parsed.port ?? "3000"
   options.dir = resolve(options.dir)
@@ -268,8 +310,13 @@ const countRenderedMessages = async (client) => {
   const raw = await evaluateValue(client, `JSON.stringify({
     messages: document.querySelectorAll("[data-message-id]").length,
     characters: document.body.innerText.length,
-    perMessage: Object.fromEntries([...document.querySelectorAll("[data-message-id]")]
-      .map((element) => [element.getAttribute("data-message-id"), element.innerText.length])),
+    // A long message is several rows with the same id; count all of them,
+    // whatever order the list keeps them in.
+    perMessage: [...document.querySelectorAll("[data-message-id]")].reduce((total, element) => {
+      const id = element.getAttribute("data-message-id");
+      total[id] = (total[id] ?? 0) + element.innerText.length;
+      return total;
+    }, {}),
   })`)
   try {
     return JSON.parse(raw ?? "{}")
@@ -285,6 +332,25 @@ const countRenderedMessages = async (client) => {
  */
 const messageTextGrowth = (before, after) => Object.entries(after.perMessage ?? {})
   .reduce((total, [id, length]) => total + Math.max(0, length - (before.perMessage?.[id] ?? 0)), 0)
+
+/** Scrolls the chat to its end, as a reader clicking the scroll-to-bottom pill. */
+const scrollChatToEnd = async (client) => {
+  await evaluateValue(client, `(() => {
+    const scroller = document.querySelector('[data-scrollbar="chat"]')
+    if (scroller) scroller.scrollTop = scroller.scrollHeight
+  })()`)
+  await wait(500)
+}
+
+/**
+ * How many message records of the session the app holds in memory, or null
+ * when the debug hook is missing. What the timeline derives its rows from,
+ * which a virtualised DOM does not show.
+ */
+const readHistoryRecords = async (client, sessionId) => {
+  const count = await evaluateValue(client, `globalThis.__opencodeDebug?.getCachedMessageCount?.(${JSON.stringify(sessionId)}) ?? null`)
+  return Number.isInteger(count) && count >= 0 ? count : null
+}
 
 /**
  * Reads which directory the app has active and which one owns the session.
@@ -464,8 +530,10 @@ const printReport = (summary, baseline) => {
   if (summary.injectedScript) console.log(`MODIFIED APP — injected script: ${summary.injectedScript}`)
   if (summary.renderProbe || summary.heapSampling) console.log(`ATTRIBUTION RUN — ${[summary.renderProbe && "render probe", summary.heapSampling && "heap sampling"].filter(Boolean).join(" and ")} on; its timings are inflated`)
   if (summary.quiet) console.log(`QUIET — no prompt was sent; ${summary.metrics.streamSeconds}s with the session open`)
+  if (summary.cpuThrottle > 1) console.log(`CPU THROTTLED ${summary.cpuThrottle}x — approximates a slower machine`)
   if (summary.attachedPort) console.log(`ATTACHED — an already running browser on port ${summary.attachedPort} showing ${summary.pageUrl}`)
   console.log(`Session: ${summary.sessionId}${summary.model ? `  Model: ${summary.model}` : ""}`)
+  console.log(`History in memory: ${summary.historyRecordsBefore ?? "unknown"} -> ${summary.historyRecordsAfter ?? "unknown"} records${summary.grownTurns ? ` (${summary.grownTurns} turns grown with the page open)` : ""}`)
   console.log("")
   if (summary.instrumented === false) {
     console.log("Uninstrumented run: trace, sampler and probe were off, so their metrics are omitted rather than shown as zero.\n")
@@ -614,6 +682,17 @@ const main = async () => {
   } else {
     console.log(`Reusing session ${sessionId}`)
   }
+  // Created before the page loads, so the sidebar lists them from the start
+  // and only their streams fall inside the recording.
+  const parallelSessionIds = []
+  for (let index = 1; index < options.parallel; index += 1) {
+    const created = await runSessionCli([
+      "create", ...cliBase,
+      "--title", `perf: ${options.label ?? "streaming capture"} (parallel ${index + 1})`,
+    ])
+    parallelSessionIds.push(created.sessionId)
+  }
+  if (parallelSessionIds.length > 0) console.log(`Created ${parallelSessionIds.length} parallel sessions`)
 
   const port = attached ? options.attach : await reservePort()
   if (attached && options.forceAccessibility) throw new Error("--force-accessibility launches Chrome; it does not apply with --attach")
@@ -648,8 +727,10 @@ const main = async () => {
       client.send("Network.enable", { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }),
     ])
     await client.send("Network.setBypassServiceWorker", { bypass: true })
-    const instrumented = !options.processCpuOnly
+    const instrumented = !options.processCpuOnly && !options.timing
     if (instrumented) await client.send("Page.addScriptToEvaluateOnNewDocument", { source: buildIdleProbeSource() })
+    const collectsSignals = !options.processCpuOnly
+    if (collectsSignals) await client.send("Page.addScriptToEvaluateOnNewDocument", { source: buildPageSignalsSource() })
     // React registers with the hook while its module initialises, so the probe
     // has to exist before any application code runs.
     if (options.renderProbe) await client.send("Page.addScriptToEvaluateOnNewDocument", { source: buildRenderProbeSource({ traceHook: options.renderProbeHook }) })
@@ -665,6 +746,7 @@ const main = async () => {
     if (options.injectScript) {
       await client.send("Page.addScriptToEvaluateOnNewDocument", { source: await readFile(resolve(options.injectScript), "utf8") })
     }
+    if (options.cpuThrottle > 1) await client.send("Emulation.setCPUThrottlingRate", { rate: options.cpuThrottle })
     // An attached window is measured at the size the user gave it.
     if (!attached) await client.send("Emulation.setDeviceMetricsOverride", {
       width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false,
@@ -701,14 +783,37 @@ const main = async () => {
     await client.send("Page.reload", { ignoreCache: false })
     await loaded
 
-    console.log(`Opened the session; settling for ${options.settle}s.`)
-    await wait(options.settle * 1000)
+    console.log(`Opened the session; settling for up to ${options.settle}s.`)
+    const settle = await settlePage(client, options.settle)
+    console.log(`Settled after ${settle.seconds}s.`)
 
     if (options.expandSessions) {
       const expanded = await expandSessionLists(client)
-      console.log(`Expanded ${expanded} collapsed session lists; settling ${options.settle}s again.`)
-      await wait(options.settle * 1000)
+      console.log(`Expanded ${expanded} collapsed session lists; settling again.`)
+      await settlePage(client, options.settle, { afterLoad: false })
     }
+
+    if (options.grow > 0) {
+      // Sent with the page showing the session, so every turn reaches the
+      // app by event and stays in memory, as it does for a live chat.
+      for (let turn = 1; turn <= options.grow; turn += 1) {
+        await runSessionCli([
+          "send", ...cliBase,
+          "--session", sessionId,
+          "--prompt", `History turn ${turn}: explain the next part.`,
+          "--model", options.growModel,
+          "--wait", "--timeout", "300",
+        ])
+        // A turn that outgrows the screen stops the follow, and the next
+        // turns would land unmounted below it. Someone working in the chat
+        // reads at the end, so return there as they would.
+        await scrollChatToEnd(client)
+        if (turn % 10 === 0 || turn === options.grow) console.log(`Grew ${turn}/${options.grow} turns`)
+      }
+      await settlePage(client, options.settle, { afterLoad: false })
+    }
+    const historyRecordsBefore = await readHistoryRecords(client, sessionId)
+    console.log(`History in memory: ${historyRecordsBefore ?? "unknown"} records.`)
 
     if (instrumented) {
       await evaluateValue(client, `globalThis[${JSON.stringify(IDLE_PROBE_GLOBAL)}]?.start()`)
@@ -724,7 +829,9 @@ const main = async () => {
     }
     // `RunTask` is only emitted under the disabled-by-default timeline
     // category. Without it the capture silently reports zero long tasks.
-    const categories = [...new Set([
+    // A timing run records only what says whether a tree was built: `RunTask`
+    // on every thread is what makes the full set cost the page time.
+    const categories = options.timing ? [ACCESSIBILITY_CATEGORY] : [...new Set([
       "devtools.timeline",
       "disabled-by-default-devtools.timeline",
       "disabled-by-default-devtools.timeline.frame",
@@ -735,11 +842,14 @@ const main = async () => {
       ...(options.threadBreakdown ? ["toplevel", "cc", "viz", "gpu", "v8.gc", "disabled-by-default-v8.gc"] : []),
       ...options.extraCategories,
     ])]
-    if (instrumented) await client.send("Tracing.start", { transferMode: "ReportEvents", categories: categories.join(",") })
+    const traced = instrumented || options.timing
+    if (traced) await client.send("Tracing.start", { transferMode: "ReportEvents", categories: categories.join(",") })
 
+    const pageSignals = collectsSignals ? await startPageSignals(client) : null
     const before = metricMap((await client.send("Performance.getMetrics")).metrics)
     const renderedBefore = await countRenderedMessages(client)
     const directoryAlignment = options.viewSession ? null : await readDirectoryAlignment(client)
+    await processCpu.sampleWakeups()
     await processCpu.sample()
     // The idle edge comes from the realtime channel the page itself listens
     // to, timestamped by the browser, so the finalize window starts when the
@@ -755,9 +865,9 @@ const main = async () => {
     if (options.renderProbe) await evaluateValue(client, `globalThis[${JSON.stringify(RENDER_PROBE_GLOBAL)}]?.start()`)
     const startedAt = Date.now()
 
-    const sendArgs = [
+    const sendArgsFor = (id) => [
       "send", ...cliBase,
-      "--session", sessionId,
+      "--session", id,
       "--prompt", options.prompt,
       ...(options.model ? ["--model", options.model] : []),
       ...(options.agent ? ["--agent", options.agent] : []),
@@ -765,17 +875,25 @@ const main = async () => {
     const quiet = options.quiet > 0
     console.log(quiet
       ? `Recording ${options.quiet}s with the session open; no prompt is sent.`
-      : "Dispatching the prompt and recording until the session reports idle.")
-    const dispatch = quiet ? Promise.resolve(null) : runSessionCli(sendArgs, { timeoutMs: options.timeout * 1000 })
+      : `Dispatching the prompt into ${options.parallel} session(s) and recording until every one reports idle.`)
+    const dispatch = quiet ? Promise.resolve(null) : runSessionCli(sendArgsFor(sessionId), { timeoutMs: options.timeout * 1000 })
+    // The CLI's own wait ends each background send when its turn ends, so a
+    // reply that finishes between two status polls still counts as finished.
+    const parallelSettled = new Set()
+    const parallelDispatch = quiet ? [] : parallelSessionIds.map((id) => runSessionCli(
+      [...sendArgsFor(id), "--wait", "--timeout", String(options.timeout)],
+      { timeoutMs: (options.timeout + 30) * 1000 },
+    ).finally(() => { parallelSettled.add(id) }))
+    let sawBusy = false
 
     const samples = []
     let dispatchError = null
     let animationSnapshot = null
     let becameIdle = false
     dispatch.catch((error) => { dispatchError = error })
+    for (const pending of parallelDispatch) pending.catch((error) => { dispatchError = error })
 
     const deadline = startedAt + options.timeout * 1000
-    let sawBusy = false
     while (Date.now() < deadline) {
       await wait(1_000)
       const current = metricMap((await client.send("Performance.getMetrics")).metrics)
@@ -806,10 +924,16 @@ const main = async () => {
         .catch(() => null)
       const type = status?.sessionStatus?.type ?? status?.status
       if (type && type !== "idle") sawBusy = true
-      if (sawBusy && type === "idle") { becameIdle = true; break }
+      if (sawBusy && type === "idle" && parallelSettled.size === parallelSessionIds.length) { becameIdle = true; break }
     }
 
     if (dispatchError) throw dispatchError
+    // A background send can still fail after the loop; a run with a failed
+    // background session is not the workload it claims to be.
+    if (becameIdle) {
+      const failed = (await Promise.allSettled(parallelDispatch)).find((result) => result.status === "rejected")
+      if (failed) throw failed.reason
+    }
     if (!becameIdle) console.warn(`WARNING: the session did not report idle within ${options.timeout}s; the capture is truncated.`)
 
     const streamEndedAt = Date.now()
@@ -819,7 +943,13 @@ const main = async () => {
     // Closed before the tail so the per-process figures describe the stream
     // itself and are not diluted by the quiet seconds recorded after it.
     await processCpu.sample()
+    await processCpu.sampleWakeups()
+    const signals = pageSignals ? await pageSignals.stop() : null
     const assistantResponse = quiet ? null : await readAssistantResponse(cliBase, sessionId)
+    const parallelResponses = quiet ? [] : await Promise.all(parallelSessionIds.map(async (id) => ({
+      sessionId: id,
+      ...await readAssistantResponse(cliBase, id),
+    })))
     if (options.tail > 0) await wait(options.tail * 1000)
 
     const frameLiveness = await evaluateValue(client, `new Promise((resolveFrames) => {
@@ -836,12 +966,13 @@ const main = async () => {
 
     const elapsedSeconds = (Date.now() - startedAt) / 1000
     const renderedAfter = await countRenderedMessages(client)
+    const historyRecordsAfter = await readHistoryRecords(client, sessionId)
     const after = metricMap((await client.send("Performance.getMetrics")).metrics)
     const profile = instrumented ? (await client.send("Profiler.stop")).profile : null
     const heapProfile = options.heapSampling ? (await client.send("HeapProfiler.stopSampling")).profile : null
 
-    let traceComplete = instrumented
-    if (instrumented) {
+    let traceComplete = traced
+    if (traced) {
       const tracingComplete = client.once("Tracing.tracingComplete", 120_000)
       try {
         await client.send("Tracing.end")
@@ -894,7 +1025,7 @@ const main = async () => {
       : null
     const traceBreakdown = summarizeTraceEvents(traceEvents)
     const recordedWindow = traceWindow(traceEvents)
-    const accessibility = instrumented
+    const accessibility = traced
       ? accessibilityInWindow(traceEvents, { main: rendererMainThread(traceEvents, recordedWindow).main, ...recordedWindow, recorded: true })
       : null
     const threadBreakdown = options.threadBreakdown ? summarizeThreads(traceEvents) : null
@@ -918,6 +1049,8 @@ const main = async () => {
       reachedIdle: becameIdle,
       quiet,
       instrumented,
+      timing: options.timing,
+      settle,
       directoryAlignment,
       injectedCss: options.injectCss,
       injectedScript: options.injectScript,
@@ -925,16 +1058,23 @@ const main = async () => {
       heapSampling: heapProfile ? summarizeHeapProfile(heapProfile) : null,
       assistantResponse,
       renderedStream,
+      grownTurns: options.grow,
+      parallelSessions: options.parallel,
+      parallelResponses,
+      cpuThrottle: options.cpuThrottle,
+      historyRecordsBefore,
+      historyRecordsAfter,
       renderedMessagesBefore: renderedBefore.messages,
       renderedMessagesAfter: renderedAfter.messages,
       renderedCharacterGrowth,
       traceComplete,
       disposableSession: !options.keepSession && !options.session,
       sessionIdle,
-      accessibility: instrumented ? accessibilityState(traceEvents, { categories, forced: options.forceAccessibility }) : null,
+      accessibility: traced ? accessibilityState(traceEvents, { categories, forced: options.forceAccessibility }) : null,
+      pageSignals: signals,
       metrics: {
-        ...tasks,
-        ...frameBudget,
+        // Without `RunTask` these are placeholders, and a zero must be a measurement.
+        ...(instrumented ? { ...tasks, ...frameBudget } : Object.fromEntries(Object.keys({ ...tasks, ...frameBudget }).map((key) => [key, null]))),
         // The end-of-reply spike: the turn is finalised (markdown settles,
         // code highlights, the list re-measures) right after the session goes idle.
         finalizeLongestTaskMs: finalize?.longestMs ?? null,
@@ -943,7 +1083,7 @@ const main = async () => {
         // client is on (`accessibility` says whether it was).
         accessibilityMs: accessibility?.ms ?? null,
         accessibilityLongestPassMs: accessibility?.longestPassMs ?? null,
-        blockedPercent: round((tasks.longTaskTotalMs / (elapsedSeconds * 1000)) * 100),
+        blockedPercent: instrumented ? round((tasks.longTaskTotalMs / (elapsedSeconds * 1000)) * 100) : null,
         mainThreadBusyPercent: round((delta("TaskDuration") / elapsedSeconds) * 100),
         recalcStylePerSecond: perSecond("RecalcStyleCount"),
         layoutsPerSecond: perSecond("LayoutCount"),
@@ -1030,6 +1170,14 @@ const main = async () => {
         "\nWARNING: the session went idle without an assistant message, so no response streamed."
         + " The provider most likely rejected the request; check the OpenCode log and the --model value."
         + " This capture measures nothing.",
+      )
+    }
+
+    const silentParallel = parallelResponses.filter((response) => !response.responded)
+    if (silentParallel.length > 0) {
+      console.warn(
+        `\nWARNING: ${silentParallel.length} of ${parallelResponses.length} background sessions went idle without an assistant message`
+        + ` (${silentParallel.map((response) => response.sessionId).join(", ")}), so fewer sessions streamed than --parallel asked for.`,
       )
     }
 

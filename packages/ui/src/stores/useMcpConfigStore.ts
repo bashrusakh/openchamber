@@ -1,3 +1,4 @@
+import { captureSettingsTarget } from '@/lib/settings/machine-target';
 import { create } from 'zustand';
 import { devtools, persist } from 'zustand/middleware';
 import { createDeferredSafeJSONStorage } from './utils/safeStorage';
@@ -6,6 +7,7 @@ import { refreshAfterOpenCodeRestart } from '@/stores/useAgentsStore';
 import { useProjectsStore } from '@/stores/useProjectsStore';
 import { opencodeClient } from '@/lib/opencode/client';
 import { runtimeFetch } from '@/lib/runtime-fetch';
+import { captureRuntimeInstance } from '@/lib/runtime-switch';
 
 export type McpScope = 'user' | 'project';
 
@@ -17,11 +19,6 @@ type McpMutationResult = {
   requiresManualRestart?: boolean;
 };
 
-/**
- * Directory a call operates on. Settings can browse another project without
- * moving the app, so every entry point takes one; omitting it means the
- * project the app is currently on.
- */
 const resolveDirectory = (directory?: string | null): string | null => {
   if (directory !== undefined) {
     const trimmed = directory?.trim();
@@ -48,42 +45,26 @@ const getConfigDirectory = (): string | null => {
   return null;
 };
 
-// ============== TYPES ==============
 
-/**
- * OpenCode 2 splits an MCP server's timeouts by phase, all in milliseconds.
- * `startup` only applies to a local (spawned) server.
- */
 interface McpTimeout {
   startup?: number;
   catalog?: number;
   execution?: number;
 }
 
-/** OAuth fields as OpenCode 2 spells them in config (snake_case). */
 export interface McpOAuthConfig {
   client_id?: string;
   client_secret?: string;
   scope?: string;
   callback_port?: number;
   redirect_uri?: string;
-  /** Added in OpenCode 2.0.8; points at the authorization server metadata document. */
   auth_server_metadata_url?: string;
 }
 
-/**
- * How OpenCode opens the MCP connection (2.0.8+). An absent key means
- * `legacy`, so the config file only ever carries the other two.
- */
 export type McpProtocol = 'legacy' | 'auto' | '2026-07-28';
 
 export const MCP_PROTOCOLS: readonly McpProtocol[] = ['legacy', 'auto', '2026-07-28'];
 
-/**
- * Code Mode as the form offers it. `default` is an absent key: OpenCode then
- * decides per server (on, except servers its own defaults exclude, such as
- * executor.sh). `on` and `off` write an explicit value that OpenCode keeps.
- */
 export type McpCodemodeChoice = 'default' | 'on' | 'off';
 
 export const MCP_CODEMODE_CHOICES: readonly McpCodemodeChoice[] = ['default', 'on', 'off'];
@@ -91,12 +72,18 @@ export const MCP_CODEMODE_CHOICES: readonly McpCodemodeChoice[] = ['default', 'o
 export const codemodeChoiceOf = (value: boolean | undefined): McpCodemodeChoice =>
   value === undefined ? 'default' : value ? 'on' : 'off';
 
+export type McpPoolChoice = 'default' | 'on' | 'off';
+
+export const MCP_POOL_CHOICES: readonly McpPoolChoice[] = ['default', 'on', 'off'];
+
+export const poolChoiceOf = (value: boolean | undefined): McpPoolChoice =>
+  value === undefined ? 'default' : value ? 'on' : 'off';
+
 interface McpConfigBase {
   environment?: Record<string, string>;
-  /** v2 replaced the v1 `enabled` flag; absent means the server is active. */
   disabled?: boolean;
-  /** Expose the server's tools through Code Mode instead of one tool each. */
   codemode?: boolean;
+  pool?: boolean;
   timeout?: McpTimeout;
   protocol?: McpProtocol;
 }
@@ -118,9 +105,7 @@ type McpServerConfig = (McpLocalConfig | McpRemoteConfig) & { name: string };
 
 type McpServerWithScope = McpServerConfig & {
   scope?: McpScope | null;
-  /** The config file the entry lives in. */
   path?: string | null;
-  /** The entry still uses v1 spellings; the next save rewrites it in v2. */
   legacy?: boolean;
 };
 
@@ -129,6 +114,7 @@ export interface McpDraft {
   scope: McpScope;
   type: 'local' | 'remote';
   command: string[];
+  cwd?: string;
   url: string;
   environment: Array<{ key: string; value: string }>;
   headers: Array<{ key: string; value: string }>;
@@ -144,10 +130,10 @@ export interface McpDraft {
   timeoutCatalog: string;
   timeoutExecution: string;
   codemode: McpCodemodeChoice;
+  pool?: McpPoolChoice;
   disabled: boolean;
 }
 
-// ============== HELPERS ==============
 
 export const envRecordToArray = (env?: Record<string, string>): Array<{ key: string; value: string }> => {
   if (!env) return [];
@@ -160,7 +146,6 @@ const envArrayToRecord = (arr: Array<{ key: string; value: string }>): Record<st
   return Object.fromEntries(filtered.map((e) => [e.key.trim(), e.value]));
 };
 
-/** A millisecond/port form field, or undefined when it says nothing usable. */
 const positiveInteger = (value: string | undefined): number | undefined => {
   const trimmed = value?.trim();
   if (!trimmed) return undefined;
@@ -179,22 +164,21 @@ const CLIENT_RELOAD_DELAY_MS = 800;
 const MCP_LOAD_CACHE_TTL_MS = 5000;
 const DEFAULT_MCP_CACHE_KEY = '__default__';
 const mcpLastLoadedAt = new Map<string, number>();
-const mcpLoadInFlight = new Map<string, Promise<boolean>>();
+type McpLoad = { request: Promise<boolean>; controller: AbortController; replacement?: Promise<boolean> };
+const mcpLoadInFlight = new Map<string, McpLoad>();
 
 const getMcpCacheKey = (directory: string | null): string => {
   return directory?.trim() || DEFAULT_MCP_CACHE_KEY;
 };
 
-// ============== STORE ==============
 
 interface McpConfigStore {
-  /** Servers of the project the app is on. Chat and mobile read this one. */
   mcpServers: McpServerWithScope[];
-  /** Every directory loaded so far, including the ambient one. */
   serversByDirectory: Record<string, McpServerWithScope[]>;
   selectedMcpName: string | null;
   isLoading: boolean;
   mcpDraft: McpDraft | null;
+  resetForRuntimeSwitch: () => void;
 
   setSelectedMcp: (name: string | null) => void;
   setMcpDraft: (draft: McpDraft | null) => void;
@@ -206,16 +190,75 @@ interface McpConfigStore {
   getMcpServersForDirectory: (directory?: string | null) => McpServerWithScope[];
 }
 
-const invalidateMcpCache = (directory: string | null) => {
-  mcpLastLoadedAt.delete(getMcpCacheKey(directory));
+type McpWrite =
+  | { action: 'create'; config: McpDraft }
+  | { action: 'update'; name: string; config: Partial<McpDraft> }
+  | { action: 'delete'; name: string };
+
+const MCP_WRITES = {
+  create: { method: 'POST', message: 'Creating MCP server configuration…' },
+  update: { method: 'PATCH', message: 'Updating MCP server configuration…' },
+  delete: { method: 'DELETE', message: 'Deleting MCP server configuration…' },
 };
+
+function mcpMutations(
+  get: () => McpConfigStore,
+  set: (state: Partial<McpConfigStore>) => void,
+): Pick<McpConfigStore, 'createMcp' | 'updateMcp' | 'deleteMcp'> {
+  async function write(change: McpWrite, directory?: string | null): Promise<McpMutationResult> {
+    const runtimeActive = captureRuntimeInstance();
+    const { action } = change;
+    const targetActive = captureSettingsTarget('opencode');
+    try {
+      const body = action === 'delete' ? undefined : buildMcpBody(change.config);
+      const configDirectory = resolveDirectory(directory);
+      const query = configDirectory ? `?directory=${encodeURIComponent(configDirectory)}` : '';
+      const directoryHeader = configDirectory ? { 'x-opencode-directory': configDirectory } : undefined;
+      const name = action === 'create' ? change.config.name : change.name;
+      const response = await runtimeFetch(`/api/config/mcp/${encodeURIComponent(name)}${query}`, {
+        method: MCP_WRITES[action].method,
+        headers: body ? { 'Content-Type': 'application/json', ...directoryHeader } : directoryHeader,
+        ...(body && { body: JSON.stringify(body) }),
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(payload?.error || `Failed to ${action} MCP server`);
+      if (!runtimeActive()) return { ok: false };
+      mcpLastLoadedAt.delete(getMcpCacheKey(configDirectory));
+      if (action === 'delete' && targetActive() && get().selectedMcpName === name) set({ selectedMcpName: null });
+
+      const manualRestart = payload?.requiresManualRestart;
+      if (!manualRestart && payload?.requiresReload) {
+        startConfigUpdate(MCP_WRITES[action].message);
+        await refreshAfterOpenCodeRestart({
+          message: payload.message,
+          delayMs: payload.reloadDelayMs ?? CLIENT_RELOAD_DELAY_MS,
+          scopes: ['all'],
+        });
+        if (!runtimeActive()) return { ok: false };
+      }
+      await get().loadMcpConfigs({ force: true, directory: configDirectory });
+      return {
+        ok: true,
+        ...(manualRestart ? { requiresManualRestart: true } : {}),
+        reloadFailed: payload?.reloadFailed === true,
+        message: payload?.message,
+        warning: payload?.warning,
+      };
+    } catch (error) {
+      console.error(`[McpConfigStore] Failed to ${action} MCP:`, error);
+      if (action === 'delete') return { ok: false };
+      throw error;
+    }
+  }
+  return {
+    createMcp: (config, directory) => write({ action: 'create', config }, directory),
+    updateMcp: (name, config, directory) => write({ action: 'update', name, config }, directory),
+    deleteMcp: (name, directory) => write({ action: 'delete', name }, directory),
+  };
+}
 
 const EMPTY_MCP_SERVERS: McpServerWithScope[] = [];
 
-/**
- * Servers of one project. Returns a stored array so components can select it
- * directly; an omitted directory means the project the app is on.
- */
 export const selectMcpServersForDirectory = (
   state: Pick<McpConfigStore, 'serversByDirectory'>,
   directory?: string | null,
@@ -223,6 +266,11 @@ export const selectMcpServersForDirectory = (
   const cacheKey = getMcpCacheKey(resolveDirectory(directory));
   return state.serversByDirectory[cacheKey] ?? EMPTY_MCP_SERVERS;
 };
+
+export const hasLoadedMcpConfigsForDirectory = (
+  state: Pick<McpConfigStore, 'serversByDirectory'>,
+  directory?: string | null,
+): boolean => state.serversByDirectory[getMcpCacheKey(resolveDirectory(directory))] !== undefined;
 
 export const useMcpConfigStore = create<McpConfigStore>()(
   devtools(
@@ -233,12 +281,19 @@ export const useMcpConfigStore = create<McpConfigStore>()(
         selectedMcpName: null,
         isLoading: false,
         mcpDraft: null,
+        resetForRuntimeSwitch: () => {
+          mcpLastLoadedAt.clear();
+          for (const load of mcpLoadInFlight.values()) load.controller.abort();
+          mcpLoadInFlight.clear();
+          set({ mcpServers: [], serversByDirectory: {}, isLoading: false, mcpDraft: null, selectedMcpName: null });
+        },
 
         setSelectedMcp: (name) => set({ selectedMcpName: name }),
 
         setMcpDraft: (draft) => set({ mcpDraft: draft }),
 
         loadMcpConfigs: async (options) => {
+          const runtimeActive = captureRuntimeInstance();
           const configDirectory = resolveDirectory(options?.directory);
           const cacheKey = getMcpCacheKey(configDirectory);
           const isAmbient = cacheKey === getMcpCacheKey(getConfigDirectory());
@@ -252,219 +307,57 @@ export const useMcpConfigStore = create<McpConfigStore>()(
 
           const inFlight = mcpLoadInFlight.get(cacheKey);
           if (!options?.force && inFlight) {
-            return inFlight;
+            return inFlight.request;
           }
 
-          const request = (async () => {
-            set({ isLoading: true });
+          inFlight?.controller.abort();
+          const controller = new AbortController();
+          const current = () => runtimeActive() && !controller.signal.aborted;
+          set({ isLoading: true });
+          const request: Promise<boolean> = Promise.resolve().then(async () => {
+            if (!current()) return false;
             try {
               const queryParams = configDirectory ? `?directory=${encodeURIComponent(configDirectory)}` : '';
               const response = await runtimeFetch(`/api/config/mcp${queryParams}`, {
+                signal: controller.signal,
                 headers: configDirectory ? { 'x-opencode-directory': configDirectory } : undefined,
               });
               if (!response.ok) {
                 throw new Error('Failed to load MCP configs');
               }
               const data: McpServerWithScope[] = await response.json();
+              if (!current()) return false;
               set((state) => {
                 const next: Partial<McpConfigStore> = {
                   serversByDirectory: { ...state.serversByDirectory, [cacheKey]: data },
-                  isLoading: false,
                 };
-                if (isAmbient) next.mcpServers = data;
+                if (isAmbient && cacheKey === getMcpCacheKey(getConfigDirectory())) next.mcpServers = data;
                 return next;
               });
               mcpLastLoadedAt.set(cacheKey, Date.now());
               return true;
             } catch (error) {
+              if (!current()) return false;
               console.error('[McpConfigStore] Failed to load MCP configs:', error);
-              set({ isLoading: false });
               return false;
             }
-          })();
+          });
 
-          mcpLoadInFlight.set(cacheKey, request);
+          const load: McpLoad = { request, controller };
+          load.request = request.then((ok) => runtimeActive() ? load.replacement ?? ok : false);
+          if (inFlight) inFlight.replacement = load.request;
+          mcpLoadInFlight.set(cacheKey, load);
           try {
-            return await request;
+            return await load.request;
           } finally {
-            mcpLoadInFlight.delete(cacheKey);
+            if (mcpLoadInFlight.get(cacheKey) === load) {
+              mcpLoadInFlight.delete(cacheKey);
+              set({ isLoading: mcpLoadInFlight.size > 0 });
+            }
           }
         },
 
-        createMcp: async (config: McpDraft, directory?: string | null) => {
-          try {
-            const body = buildMcpBody(config);
-            const configDirectory = resolveDirectory(directory);
-            const queryParams = configDirectory ? `?directory=${encodeURIComponent(configDirectory)}` : '';
-            const response = await runtimeFetch(`/api/config/mcp/${encodeURIComponent(config.name)}${queryParams}`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(configDirectory ? { 'x-opencode-directory': configDirectory } : {}),
-              },
-              body: JSON.stringify(body),
-            });
-
-            const payload = await response.json().catch(() => null);
-            if (!response.ok) {
-              throw new Error(payload?.error || 'Failed to create MCP server');
-            }
-
-            invalidateMcpCache(configDirectory);
-
-            if (payload?.requiresManualRestart) {
-              await get().loadMcpConfigs({ force: true, directory: configDirectory });
-              return {
-                ok: true,
-                requiresManualRestart: true,
-                reloadFailed: payload?.reloadFailed === true,
-                message: payload?.message,
-                warning: payload?.warning,
-              };
-            }
-
-            if (payload?.requiresReload) {
-              startConfigUpdate('Creating MCP server configuration…');
-              await refreshAfterOpenCodeRestart({
-                message: payload.message,
-                delayMs: payload.reloadDelayMs ?? CLIENT_RELOAD_DELAY_MS,
-                scopes: ['all'],
-              });
-              await get().loadMcpConfigs({ force: true, directory: configDirectory });
-              return {
-                ok: true,
-                reloadFailed: payload?.reloadFailed === true,
-                message: payload?.message,
-                warning: payload?.warning,
-              };
-            }
-
-            await get().loadMcpConfigs({ force: true, directory: configDirectory });
-            return {
-              ok: true,
-              reloadFailed: payload?.reloadFailed === true,
-              message: payload?.message,
-              warning: payload?.warning,
-            };
-          } catch (error) {
-            console.error('[McpConfigStore] Failed to create MCP:', error);
-            throw error;
-          }
-        },
-
-        updateMcp: async (name: string, config: Partial<McpDraft>, directory?: string | null) => {
-          try {
-            const body = buildMcpBody(config);
-            const configDirectory = resolveDirectory(directory);
-            const queryParams = configDirectory ? `?directory=${encodeURIComponent(configDirectory)}` : '';
-            const response = await runtimeFetch(`/api/config/mcp/${encodeURIComponent(name)}${queryParams}`, {
-              method: 'PATCH',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(configDirectory ? { 'x-opencode-directory': configDirectory } : {}),
-              },
-              body: JSON.stringify(body),
-            });
-
-            const payload = await response.json().catch(() => null);
-            if (!response.ok) {
-              throw new Error(payload?.error || 'Failed to update MCP server');
-            }
-
-            invalidateMcpCache(configDirectory);
-
-            if (payload?.requiresManualRestart) {
-              await get().loadMcpConfigs({ force: true, directory: configDirectory });
-              return {
-                ok: true,
-                requiresManualRestart: true,
-                reloadFailed: payload?.reloadFailed === true,
-                message: payload?.message,
-                warning: payload?.warning,
-              };
-            }
-
-            if (payload?.requiresReload) {
-              startConfigUpdate('Updating MCP server configuration…');
-              await refreshAfterOpenCodeRestart({
-                message: payload.message,
-                delayMs: payload.reloadDelayMs ?? CLIENT_RELOAD_DELAY_MS,
-                scopes: ['all'],
-              });
-              await get().loadMcpConfigs({ force: true, directory: configDirectory });
-              return {
-                ok: true,
-                reloadFailed: payload?.reloadFailed === true,
-                message: payload?.message,
-                warning: payload?.warning,
-              };
-            }
-
-            await get().loadMcpConfigs({ force: true, directory: configDirectory });
-            return {
-              ok: true,
-              reloadFailed: payload?.reloadFailed === true,
-              message: payload?.message,
-              warning: payload?.warning,
-            };
-          } catch (error) {
-            console.error('[McpConfigStore] Failed to update MCP:', error);
-            throw error;
-          }
-        },
-
-        deleteMcp: async (name: string, directory?: string | null) => {
-          try {
-            const configDirectory = resolveDirectory(directory);
-            const queryParams = configDirectory ? `?directory=${encodeURIComponent(configDirectory)}` : '';
-            const response = await runtimeFetch(`/api/config/mcp/${encodeURIComponent(name)}${queryParams}`, {
-              method: 'DELETE',
-              headers: configDirectory ? { 'x-opencode-directory': configDirectory } : undefined,
-            });
-
-            const payload = await response.json().catch(() => null);
-            if (!response.ok) {
-              throw new Error(payload?.error || 'Failed to delete MCP server');
-            }
-
-            invalidateMcpCache(configDirectory);
-
-            if (get().selectedMcpName === name) {
-              set({ selectedMcpName: null });
-            }
-
-            if (payload?.requiresManualRestart) {
-              await get().loadMcpConfigs({ force: true, directory: configDirectory });
-              return {
-                ok: true,
-                requiresManualRestart: true,
-                reloadFailed: payload?.reloadFailed === true,
-                message: payload?.message,
-                warning: payload?.warning,
-              };
-            }
-
-            if (payload?.requiresReload) {
-              startConfigUpdate('Deleting MCP server configuration…');
-              await refreshAfterOpenCodeRestart({
-                message: payload.message,
-                delayMs: payload.reloadDelayMs ?? CLIENT_RELOAD_DELAY_MS,
-                scopes: ['all'],
-              });
-            }
-
-            await get().loadMcpConfigs({ force: true, directory: configDirectory });
-            return {
-              ok: true,
-              reloadFailed: payload?.reloadFailed === true,
-              message: payload?.message,
-              warning: payload?.warning,
-            };
-          } catch (error) {
-            console.error('[McpConfigStore] Failed to delete MCP:', error);
-            return { ok: false };
-          }
-        },
+        ...mcpMutations(get, set),
 
         getMcpByName: (name: string, directory?: string | null) => {
           return get().getMcpServersForDirectory(directory).find((s) => s.name === name);
@@ -484,14 +377,12 @@ export const useMcpConfigStore = create<McpConfigStore>()(
   ),
 );
 
-// ============== HELPERS ==============
 
 function buildMcpBody(config: Partial<McpDraft>): Record<string, unknown> {
   const body: Record<string, unknown> = {};
 
   if (config.scope !== undefined) body.scope = config.scope;
 
-  // v2 requires `type`: an entry without it is dropped when the config loads.
   if (config.type !== undefined) body.type = config.type;
 
   if (config.type === 'local' || config.command !== undefined) {
@@ -502,8 +393,12 @@ function buildMcpBody(config: Partial<McpDraft>): Record<string, unknown> {
     body.url = config.url?.trim() ?? '';
   }
 
-  if (config.environment !== undefined) {
+  if (config.environment !== undefined && config.type !== 'remote') {
     body.environment = envArrayToRecord(config.environment) ?? {};
+  }
+
+  if (config.cwd !== undefined && config.type !== 'remote') {
+    body.cwd = trimOptionalString(config.cwd) ?? null;
   }
 
   if (config.headers !== undefined) {
@@ -535,8 +430,6 @@ function buildMcpBody(config: Partial<McpDraft>): Record<string, unknown> {
       if (scope) oauth.scope = scope;
       if (redirectUri) oauth.redirect_uri = redirectUri;
       if (callbackPort !== undefined) oauth.callback_port = callbackPort;
-      // An emptied field drops the key: the object is rebuilt from the form
-      // every save rather than merged onto what is already stored.
       if (authServerMetadataUrl) oauth.auth_server_metadata_url = authServerMetadataUrl;
 
       if (Object.keys(oauth).length > 0 || config.oauthEnabled) {
@@ -557,7 +450,6 @@ function buildMcpBody(config: Partial<McpDraft>): Record<string, unknown> {
     const startup = positiveInteger(config.timeoutStartup);
     const catalog = positiveInteger(config.timeoutCatalog);
     const execution = positiveInteger(config.timeoutExecution);
-    // `startup` is meaningless for a server OpenChamber does not spawn.
     if (startup !== undefined && config.type !== 'remote') timeout.startup = startup;
     if (catalog !== undefined) timeout.catalog = catalog;
     if (execution !== undefined) timeout.execution = execution;
@@ -565,8 +457,11 @@ function buildMcpBody(config: Partial<McpDraft>): Record<string, unknown> {
   }
 
   if (config.codemode !== undefined) {
-    // `default` removes the key so OpenCode's own per-server default applies.
     body.codemode = config.codemode === 'default' ? null : config.codemode === 'on';
+  }
+
+  if (config.pool !== undefined) {
+    body.pool = config.pool === 'default' ? null : config.pool === 'on';
   }
 
   if (config.disabled !== undefined) {
@@ -574,9 +469,7 @@ function buildMcpBody(config: Partial<McpDraft>): Record<string, unknown> {
   }
 
   if (config.protocol !== undefined) {
-    // `legacy` is what OpenCode does without the key, so it is written as a
-    // removal: the config file only ever names a non-default negotiation.
-    body.protocol = config.protocol === 'legacy' ? null : config.protocol;
+    body.protocol = config.protocol === 'auto' ? null : config.protocol;
   }
 
   return body;

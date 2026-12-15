@@ -70,6 +70,47 @@ describe('selectBlockingBadgeSessionScopes', () => {
     ]);
   });
 
+  test('an expanded row still counts the workflow agents under it, which have no rows', () => {
+    const agentChild = withDirectory({ session: session('agent-child', 'Agent child'), children: [], worktree: null }, '/repo');
+    const agent = withDirectory({
+      session: { ...session('agent', 'Agent'), metadata: { openchamber: { kind: 'workflow-agent' } } },
+      children: [agentChild],
+      worktree: null,
+    }, '/repo');
+    const child = withDirectory({ session: session('child', 'Child'), children: [], worktree: null }, '/repo');
+    const root = withDirectory({ session: session('root', 'Root'), children: [child, agent], worktree: null }, '/repo');
+
+    expect(selectBlockingBadgeSessionScopes(root, true, '/repo')).toEqual([
+      { directory: '/repo', sessionIDs: ['root', 'agent', 'agent-child'] },
+    ]);
+  });
+
+  test('an expanded row counts the hidden subagents under it and leaves listed children to report themselves', () => {
+    const subagent = withDirectory({ session: { ...session('sub', 'Sub'), parentID: 'root' }, children: [], worktree: null }, '/repo');
+    const review = withDirectory({
+      session: { ...session('review', 'Review'), metadata: { openchamber: { kind: 'review', originalSessionID: 'root' } } },
+      children: [],
+      worktree: null,
+    }, '/repo');
+    const root = withDirectory({ session: session('root', 'Root'), children: [review, subagent], worktree: null }, '/repo');
+
+    expect(selectBlockingBadgeSessionScopes(root, true, '/repo', false)).toEqual([
+      { directory: '/repo', sessionIDs: ['root', 'sub'] },
+    ]);
+    expect(selectBlockingBadgeSessionScopes(root, true, '/repo', true)).toEqual([
+      { directory: '/repo', sessionIDs: ['root'] },
+    ]);
+  });
+
+  test('a row expanded before its subagents were hidden counts all of them', () => {
+    const subagent = withDirectory({ session: { ...session('sub', 'Sub'), parentID: 'root' }, children: [], worktree: null }, '/repo');
+    const root = withDirectory({ session: session('root', 'Root'), children: [subagent], worktree: null }, '/repo');
+
+    expect(selectBlockingBadgeSessionScopes(root, true, '/repo', false)).toEqual([
+      { directory: '/repo', sessionIDs: ['root', 'sub'] },
+    ]);
+  });
+
   test('falls back to the group directory when the session has none', () => {
     const root: SessionNode = { session: session('root', 'Root'), children: [], worktree: null };
 

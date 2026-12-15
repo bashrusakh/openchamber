@@ -48,6 +48,20 @@ describe("getSessionMaterializationRequestKey", () => {
 })
 
 describe("materializeSessionSnapshots", () => {
+  test("a delivered record replaces the pending one a missed delivery left, at its delivery time", () => {
+    const pending: Message = { id: "msg_s", sessionID: "ses_1", role: "synthetic", time: { created: 1 }, text: "result", pending: true }
+    const delivered: Message = { id: "msg_s", sessionID: "ses_1", role: "synthetic", time: { created: 3 }, text: "result" }
+    const later = { ...message("msg_a"), time: { created: 2 } }
+
+    const result = materializeSessionSnapshots(
+      { message: { ses_1: [pending, later] }, part: {} },
+      "ses_1",
+      [{ info: delivered, parts: [] }],
+    )
+
+    expect(result.message.ses_1).toEqual([later, delivered])
+  })
+
   test("finalizes an active tool under a completed assistant message", () => {
     const completedMessage = completedAssistantMessage("msg_1")
     const staleRunningTool = {
@@ -227,6 +241,105 @@ describe("materializeSessionSnapshots", () => {
     expect(result.message.ses_1[0]).not.toBe(staleMessage)
   })
 
+  test("a compaction that ended while away takes the fetched record over the running one", () => {
+    const running: Message = { id: "msg_c", sessionID: "ses_1", role: "compaction", time: { created: 2 }, status: "running", reason: "manual", summary: "" }
+    const ended: Message = { ...running, status: "completed", summary: "## Objective", model: { providerID: "fake", id: "compactor" } }
+
+    const result = materializeSessionSnapshots(
+      { message: { ses_1: [completedAssistantMessage("msg_a"), running] }, part: {} },
+      "ses_1",
+      [{ info: completedAssistantMessage("msg_a"), parts: [] }, { info: ended, parts: [] }],
+    )
+
+    expect(result.message.ses_1[1]).toBe(ended)
+  })
+
+  const settledCompaction = (id: string, created: number, summary: string, input = 1200): Message => ({
+    id, sessionID: "ses_1", role: "compaction", time: { created }, status: "completed", reason: "manual", summary,
+    model: { providerID: "fake", id: "compactor" },
+    cost: input / 1000,
+    tokens: { input, output: 80, reasoning: 0, cache: { read: 0, write: 0 } },
+  })
+
+  for (const summary of ["## Objective", ""]) {
+    test(`a compaction settled by its ended event alone takes the page's record id without a second card (summary ${JSON.stringify(summary)})`, () => {
+      const live = settledCompaction("msg_evt_9", 9, summary)
+      const stored = settledCompaction("msg_c", 2, summary)
+
+      const result = materializeSessionSnapshots(
+        { message: { ses_1: [completedAssistantMessage("msg_a"), live] }, part: {} },
+        "ses_1",
+        [{ info: completedAssistantMessage("msg_a"), parts: [] }, { info: stored, parts: [] }],
+      )
+
+      expect(result.message.ses_1.map((message) => message.id)).toEqual(["msg_a", "msg_c"])
+      expect(result.message.ses_1[1]).toBe(stored)
+    })
+  }
+
+  test("an older page keeps a newer compaction that shares its summary", () => {
+    const newer = settledCompaction("msg_c2", 9, "## Objective", 3400)
+    const older = settledCompaction("msg_c1", 2, "## Objective", 1200)
+
+    const result = materializeSessionSnapshots(
+      { message: { ses_1: [completedAssistantMessage("msg_a"), newer] }, part: {} },
+      "ses_1",
+      [{ info: older, parts: [] }],
+      { mode: "prepend" },
+    )
+
+    expect(result.message.ses_1.map((message) => message.id)).toEqual(["msg_c1", "msg_a", "msg_c2"])
+  })
+
+  const failedCompaction = (id: string, created: number): Message => ({
+    id, sessionID: "ses_1", role: "compaction", time: { created }, status: "failed", reason: "auto", summary: "",
+    error: { type: "aborted", message: "Compaction was aborted" },
+  })
+  const promptAt = (id: string, created: number): Message => ({ id, sessionID: "ses_1", role: "user", time: { created } })
+
+  test("a compaction settled by its failed event alone takes the page's record id without a second card", () => {
+    const earlier = failedCompaction("msg_c1", 2)
+    const live = failedCompaction("msg_evt_9", 9)
+    const stored = failedCompaction("msg_c2", 8)
+    const page = [earlier, promptAt("msg_u", 5), stored]
+
+    const result = materializeSessionSnapshots(
+      { message: { ses_1: [earlier, promptAt("msg_u", 5), live] }, part: {} },
+      "ses_1",
+      page.map((info) => ({ info, parts: [] })),
+    )
+
+    expect(result.message.ses_1).toEqual(page)
+  })
+
+  test("an older page keeps a newer failed compaction that failed the same way", () => {
+    const newer = failedCompaction("msg_evt_9", 9)
+    const older = failedCompaction("msg_c1", 2)
+
+    const result = materializeSessionSnapshots(
+      { message: { ses_1: [promptAt("msg_u", 5), newer] }, part: {} },
+      "ses_1",
+      [{ info: older, parts: [] }],
+      { mode: "prepend" },
+    )
+
+    expect(result.message.ses_1.map((message) => message.id)).toEqual(["msg_c1", "msg_u", "msg_evt_9"])
+  })
+
+  test("an older page holding only the previous attempt keeps the failed attempt that ran right after it", () => {
+    const newer = failedCompaction("msg_c2", 9)
+    const older = failedCompaction("msg_c1", 2)
+
+    const result = materializeSessionSnapshots(
+      { message: { ses_1: [newer, promptAt("msg_u", 12)] }, part: {} },
+      "ses_1",
+      [{ info: older, parts: [] }],
+      { mode: "prepend" },
+    )
+
+    expect(result.message.ses_1.map((message) => message.id)).toEqual(["msg_c1", "msg_c2", "msg_u"])
+  })
+
   test("replaces a locally aborted assistant message with the authoritative completed snapshot", () => {
     const unfinishedMessage = message("msg_1")
     if (unfinishedMessage.role !== "assistant") throw new Error("Expected assistant fixture")
@@ -274,6 +387,42 @@ describe("materializeSessionSnapshots", () => {
     )
 
     expect(result.part.msg_1).toEqual([serverPart])
+  })
+
+  test("clears pending on a steered user message when durable history supersedes a missed delivery", () => {
+    const pendingUser: Message = { id: "msg_steer", sessionID: "ses_1", role: "user", time: { created: 5 }, pending: true }
+    const durableUser: Message = { id: "msg_steer", sessionID: "ses_1", role: "user", time: { created: 20 } }
+    const reply = completedAssistantMessage("msg_a")
+    const state = {
+      message: { ses_1: [pendingUser, reply] },
+      part: {},
+    }
+
+    const result = materializeSessionSnapshots(
+      state,
+      "ses_1",
+      [{ info: reply, parts: [] }, { info: durableUser, parts: [] }],
+    )
+
+    expect(result.message.ses_1).toEqual([reply, durableUser])
+    expect("pending" in result.message.ses_1[1]).toBe(false)
+  })
+
+  test("keeps pending when an incoming un-echoed optimistic user record is still pending", () => {
+    const pendingUser: Message = { id: "msg_steer", sessionID: "ses_1", role: "user", time: { created: 5 }, pending: true }
+    const incomingPending: Message = { id: "msg_steer", sessionID: "ses_1", role: "user", time: { created: 5 }, pending: true }
+    const state = {
+      message: { ses_1: [pendingUser] },
+      part: {},
+    }
+
+    const result = materializeSessionSnapshots(
+      state,
+      "ses_1",
+      [{ info: incomingPending, parts: [] }],
+    )
+
+    expect(result.message.ses_1[0]).toMatchObject({ id: "msg_steer", pending: true })
   })
 
   test("preserves state.time from existing part when snapshot drops it", () => {
@@ -668,6 +817,21 @@ describe("materializeSessionSnapshots", () => {
 })
 
 describe("getSessionMaterializationStatus", () => {
+  test("complete parts do not establish known-missing history coverage", () => {
+    const state = {
+      message: { ses_1: [userMessage("msg_u"), completedAssistantMessage("msg_done")] },
+      part: { msg_done: [part("prt_1", "msg_done")] },
+    }
+
+    expect(getSessionMaterializationStatus(state, "ses_1", { historyCovered: false })).toEqual({
+      hasMessages: true,
+      renderable: false,
+      missingPartMessageIDs: [],
+    })
+    expect(getSessionMaterializationStatus(state, "ses_1", { historyCovered: true }).renderable).toBe(true)
+    expect(getSessionMaterializationStatus(state, "ses_1").renderable).toBe(true)
+  })
+
   test("requires assistant parts for renderable cached state", () => {
     const state = {
       message: { ses_1: [message("msg_1")] },
@@ -691,6 +855,37 @@ describe("getSessionMaterializationStatus", () => {
       hasMessages: true,
       renderable: true,
       missingPartMessageIDs: [],
+    })
+  })
+
+  // OpenCode 2.x opens each step of a turn as a new assistant message and sends
+  // its parts seconds later. Counting that wait as a gap reloaded the whole
+  // transcript page once per step.
+  test("a running step without parts is renderable only in a transcript the loader holds", () => {
+    const state = {
+      message: { ses_1: [userMessage("msg_u"), completedAssistantMessage("msg_done"), message("msg_live")] },
+      part: { msg_done: [part("prt_1", "msg_done")] },
+    }
+
+    expect(getSessionMaterializationStatus(state, "ses_1", { historyCovered: true })).toEqual({
+      hasMessages: true,
+      renderable: true,
+      missingPartMessageIDs: [],
+    })
+    // Records only events delivered still need the session's history.
+    expect(getSessionMaterializationStatus(state, "ses_1").renderable).toBe(false)
+  })
+
+  test("a finished step without parts stays a gap even in a held transcript", () => {
+    const state = {
+      message: { ses_1: [completedAssistantMessage("msg_done")] },
+      part: {},
+    }
+
+    expect(getSessionMaterializationStatus(state, "ses_1", { historyCovered: true })).toEqual({
+      hasMessages: true,
+      renderable: false,
+      missingPartMessageIDs: ["msg_done"],
     })
   })
 })

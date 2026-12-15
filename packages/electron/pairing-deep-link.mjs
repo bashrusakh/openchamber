@@ -1,9 +1,5 @@
-// Reads an `openchamber://connect?v=2&p=…` pairing link for the confirmation
-// prompt. It only validates the link and names what it connects to: after the
-// user confirms, the renderer redeems it with the same code as
-// Settings > Remote Instances > Import Link, which knows both direct and relay
-// transports and stores every leg on the host entry.
-
+import { connectLinkHeadersI18n } from '../ui/src/lib/i18n/messages/connect-link-headers.i18n.ts';
+import { maskedPairingHeaderLines, pairingHeaderOrigin, pairingHeadersSchema } from '../ui/src/lib/pairingHeaders.ts';
 const decodePayload = (value) => {
   if (!value) return null;
   try {
@@ -25,8 +21,6 @@ const directCandidateUrl = (candidate) => {
   }
 };
 
-// Same shape the host's buildRelayPairingCandidate emits and the renderer's
-// connectionPayload accepts: a ws(s) relay URL, a server id, an EC public key.
 const relayCandidateServerId = (candidate) => {
   const serverId = readText(candidate.serverId);
   const jwk = candidate.hostEncPubJwk;
@@ -55,7 +49,7 @@ const candidatePreview = (candidate) => {
 };
 
 /**
- * @returns {{ label: string, fingerprint: string, target: string } | null}
+ * @returns {{ label: string, fingerprint: string, target: string, headerNames: string[] } | null}
  * `target` is the first direct address by priority, else the relay display
  * address (`relay://<serverId>`, the form stored for relay-only hosts).
  */
@@ -75,15 +69,42 @@ export const parsePairingDeepLink = (raw, { protocol = 'openchamber', now = Date
     const expiresTime = Date.parse(expiresAt);
     if (!Number.isFinite(expiresTime) || expiresTime <= now) return null;
   }
-  const candidates = (Array.isArray(payload.candidates) ? payload.candidates : [])
+  const routes = (Array.isArray(payload.candidates) ? payload.candidates : []).filter((candidate) => candidatePreview(candidate));
+  const candidates = routes
     .map(candidatePreview)
-    .filter(Boolean)
     .sort((left, right) => left.priority - right.priority);
   if (candidates.length === 0) return null;
+  const headers = pairingHeadersSchema.safeParse(payload.headers);
+  const origin = headers.data ? pairingHeaderOrigin(routes) : null;
+  if (!headers.success || origin?.ok === false) return null;
   const preferred = candidates.find((candidate) => candidate.direct) || candidates[0];
   return {
     label: readText(payload.label) || 'OpenChamber',
     fingerprint: readText(payload.fingerprint),
-    target: preferred.target,
+    target: origin ? origin.origin : preferred.target,
+    headerNames: Object.keys(headers.data ?? {}),
+  };
+};
+
+export const connectDeepLinkPrompt = (locale, pairing) => {
+  const label = pairing.fingerprint ? `${pairing.label} (${pairing.fingerprint})` : pairing.label;
+  if (pairing.headerNames.length === 0) {
+    return {
+      title: 'Connect to OpenChamber server?',
+      message: `Connect to "${label}"?`,
+      detail:
+        `This will add ${pairing.target} as a remote instance and route this app's activity ` +
+        'through it. Only continue if you trust this server and started the connection yourself.',
+      buttons: ['Connect', 'Cancel'],
+    };
+  }
+  const messages = Object.hasOwn(connectLinkHeadersI18n, locale) ? connectLinkHeadersI18n[locale] : connectLinkHeadersI18n.en;
+  return {
+    title: messages['connectLink.headers.confirmTitle'],
+    message: messages['connectLink.headers.confirmTitle'],
+    detail: messages['connectLink.headers.confirmMessage']
+      .replace('{origin}', () => pairing.target)
+      .replace('{headers}', () => maskedPairingHeaderLines(pairing.headerNames)),
+    buttons: [messages['connectLink.headers.confirmAction'], messages['connectLink.headers.cancel']],
   };
 };

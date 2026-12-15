@@ -9,6 +9,8 @@ export interface WebUiServerController {
   isReady: () => boolean;
   getManagedOpenCodePreflight: () => Promise<boolean>;
   restartOpenCode: () => Promise<void>;
+  trustDesktopClientToken: (token: string) => void;
+  mintOutsideFileGrant: (filePath: string, scopes: string[]) => Promise<{ path: string; outsideFileGrant: string; expiresAt: number }>;
   stop: (options?: { exitProcess?: boolean }) => Promise<void>;
 }
 
@@ -18,6 +20,7 @@ export interface DesktopUpdateInfo {
   version?: string | null;
   body?: string | null;
   date?: string | null;
+  installBlocked?: 'desktop-host';
 }
 
 export interface DesktopUpdater {
@@ -33,6 +36,8 @@ export interface StartWebUiServerOptions {
   exitOnShutdown?: boolean;
   uiPassword?: string | null;
   desktopUpdater?: DesktopUpdater;
+  desktopSshForward?: (hostId: string) => Promise<number | null>;
+  desktopClientToken?: string;
   /** App-owned built-in resources outside Electron's ASAR archive. */
   builtInExtensionsDir?: string;
 }

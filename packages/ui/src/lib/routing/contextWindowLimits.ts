@@ -1,19 +1,22 @@
+import { findLatestContextFill, type ContextFillMessage } from '@/stores/utils/tokenUtils';
+
 export type ContextWindowLimits = {
-  /** 0 when unknown; the readouts then fall back to their own default. */
   context: number;
   output: number;
 };
 
 const NO_CONTEXT_WINDOW_LIMITS: ContextWindowLimits = { context: 0, output: 0 };
 
-type AnsweringMessage = { role?: string; providerID?: string; modelID?: string };
+type AnsweringMessage = ContextFillMessage & { providerID?: string; modelID?: string };
 
-/**
- * `provider/model` of the newest assistant message, or null before the first
- * answer. Reduced to a string so a store selector can return it and only
- * notify when the answering model changes, not on every streamed part.
- */
 export const findAnsweringModelKey = (messages: readonly AnsweringMessage[]): string | null => {
+  const fill = findLatestContextFill(messages);
+  if (fill?.state === 'compacted') return null;
+  if (fill) {
+    const fillMessage = messages[fill.index];
+    return fillMessage?.providerID && fillMessage.modelID ? `${fillMessage.providerID}/${fillMessage.modelID}` : null;
+  }
+
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message?.role !== 'assistant') continue;
@@ -25,12 +28,6 @@ export const findAnsweringModelKey = (messages: readonly AnsweringMessage[]): st
 
 type SessionModelLike = { model?: { providerID: string; id: string } };
 
-/**
- * `provider/model` the session record runs on, or null. OpenCode 2.x keeps
- * the model on the session: a manual switch and an Auto-routed turn both land
- * here before any answer exists, so it is the authority the readouts measure
- * against first.
- */
 export const findSessionModelKey = (session: SessionModelLike | undefined): string | null => {
   const model = session?.model;
   if (!model?.providerID || !model.id) return null;
@@ -40,13 +37,6 @@ export const findSessionModelKey = (session: SessionModelLike | undefined): stri
 type ProviderModelLike = { id: string; limit?: { context?: number; output?: number } };
 type ProviderLike = { id: string; models: readonly ProviderModelLike[] };
 
-/**
- * Limits of the model behind a key produced by `findAnsweringModelKey`, read
- * from OpenCode's provider list — the same source the composer model and the
- * context overview use. The models.dev catalog can disagree with it (it lists
- * a 1M window for a model OpenCode serves with 400K), and the readouts must
- * not switch catalogs just because Auto is selected.
- */
 export const limitsForAnsweringModel = (
   answeringModelKey: string | null,
   providers: readonly ProviderLike[],
@@ -57,4 +47,22 @@ export const limitsForAnsweringModel = (
   const modelId = answeringModelKey.slice(separator + 1);
   const model = providers.find((provider) => provider.id === providerId)?.models.find((entry) => entry.id === modelId);
   return { context: model?.limit?.context ?? 0, output: model?.limit?.output ?? 0 };
+};
+
+export const resolveContextLimits = ({
+  answeringModelKey,
+  sessionModelKey,
+  fallbackLimit,
+  providers,
+}: {
+  answeringModelKey: string | null;
+  sessionModelKey: string | null;
+  fallbackLimit?: { context?: number; output?: number };
+  providers: readonly ProviderLike[];
+}): ContextWindowLimits => {
+  const answering = limitsForAnsweringModel(answeringModelKey, providers);
+  if (answering.context > 0) return answering;
+  const onRecord = limitsForAnsweringModel(sessionModelKey, providers);
+  if (onRecord.context > 0) return onRecord;
+  return { context: fallbackLimit?.context ?? 0, output: fallbackLimit?.output ?? 0 };
 };

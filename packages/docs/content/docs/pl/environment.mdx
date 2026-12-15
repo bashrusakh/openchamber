@@ -50,6 +50,10 @@ Uruchamia OpenChamber w trybie headless, gdy ustawione na `true` lub `1`. Trasy 
 
 Originy, które mogą pokazywać OpenChamber w ramce na własnej stronie, rozdzielone spacjami, np. `https://dash.example.com`. `*` dopuszcza dowolną stronę. Domyślnie osadzać go mogą tylko sam OpenChamber i jego aplikacje desktopowe i mobilne, więc żadna inna strona nie nałoży niczego na jego przyciski.
 
+### `OPENCHAMBER_TRUSTED_PROXIES`
+
+Adresy reverse proxy działających na innej maszynie lub w innym kontenerze, rozdzielone przecinkami, na przykład `192.168.1.10` albo `172.18.0.0/16`. OpenChamber ogranicza nieudane próby logowania dla każdego klienta i odczytuje adres klienta z `X-Forwarded-For` tylko wtedy, gdy żądanie przychodzi z tej maszyny albo z adresu z tej listy. Proxy spoza listy liczy się jako jeden klient, więc nieudane próby jednej osoby mogą na jakiś czas zablokować logowanie wszystkim za nim.
+
 ### `OPENCHAMBER_DATA_DIR`
 
 Nadpisuje katalog danych OpenChamber. Domyślnie jest to `~/.config/openchamber`.
@@ -80,11 +84,19 @@ Nadpisuje endpoint sprawdzania aktualizacji. Większość użytkowników nie pow
 
 Wymusza package manager używany do aktualizacji, gdy automatyczne wykrywanie się pomyli.
 
+## Raporty z użytkowania
+
+### `DO_NOT_TRACK`
+
+Wyłącza anonimowy raport z użytkowania, gdy ma dowolną wartość inną niż `0` lub `false`, na przykład `DO_NOT_TRACK=1`. Sprawdzanie aktualizacji działa dalej, żeby poprawki bezpieczeństwa do Ciebie docierały, ale nie wysyła już anonimowego identyfikatora instalacji. **Przesyłaj anonimowe raporty z użytkowania** w ustawieniach jest wtedy wyłączone, z podanym powodem.
+
 ## Proxy
 
 ### `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`
 
 Kieruje przez proxy własne żądania wychodzące OpenChamber, takie jak limity użycia i katalogi skilli. Nazwy pisane małymi literami też działają. Hosty z `NO_PROXY` łączą się bezpośrednio, a `localhost`, `127.0.0.1` i `::1` zawsze, więc wywołania zwrotne logowania i lokalny serwer OpenCode działają dalej.
+
+**Ustawienia > Ogólne > Proxy wychodzące** dotyczy zapytań OpenChamber o limity i użycie, metadanych models.dev, katalogów skilli (w tym Git z tożsamością systemową) i sprawdzania aktualizacji serwera. Podaj adres HTTP lub HTTPS proxy bez danych logowania ani ścieżki. Nowe żądania od razu używają proxy i kończą się błędem, jeśli jest niedostępne. Wyczyść pole i zapisz, aby wrócić do środowiska startowego. Opcja jest ukryta w aplikacji mobilnej, mobilnym interfejsie WWW i VS Code.
 
 ## Serwer OpenCode
 
@@ -104,6 +116,22 @@ Gdy ma wartość `true`, blokuje uruchamianie własnego OpenCode server przez Op
 
 Hostname dla OpenCode server zarządzanego przez OpenChamber. Domyślnie `127.0.0.1`.
 
+### `OPENCHAMBER_OPENCODE_HEALTH_TIMEOUT_MS`
+
+Limit czasu sprawdzania stanu OpenCode w milisekundach. Domyślna wartość to `5000`.
+
+### `OPENCHAMBER_OPENCODE_HEALTH_CONSECUTIVE_FAILURES`
+
+Liczba kolejnych zliczonych nieudanych sprawdzeń stanu, po których OpenChamber uruchamia ponownie nadal działający zarządzany proces OpenCode. Domyślna wartość to `20`. Zajęte sesje mogą opóźnić ponowne uruchomienie.
+
+### `OPENCHAMBER_OPENCODE_HEALTH_INTERVAL_MS`
+
+Nadpisuje odstęp między sprawdzeniami stanu zarządzanego OpenCode w milisekundach. Ustawia też minimalny odstęp między zliczanymi błędami. Domyślna wartość `0` zachowuje odstęp serwera wynoszący `15000` milisekund.
+
+### `OPENCHAMBER_OPENCODE_HEALTH_CACHE_MS`
+
+Czas w milisekundach, przez który OpenChamber ponownie używa wyniku sprawdzenia stanu zarządzanego OpenCode, także w przypadku błędu. Domyślna wartość to `750`.
+
 ### `OPENCODE_BINARY`
 
 Ścieżka do executable `opencode`, którego ma używać OpenChamber.
@@ -119,14 +147,6 @@ Hostname dla OpenCode server zarządzanego przez OpenChamber. Domyślnie `127.0.
 ### `OPENCODE_DATA_DIR`
 
 Własny katalog danych dla managed OpenCode server.
-
-### `OPENCODE_WSL_DISTRO`
-
-Wybiera WSL distro używane do integracji OpenCode w Windows.
-
-### `OPENCHAMBER_OPENCODE_WSL_DISTRO`
-
-Alias specyficzny dla OpenChamber do wyboru WSL distro. `OPENCODE_WSL_DISTRO` ma pierwszeństwo, gdy ustawione są obie zmienne.
 
 ### `OPENCODE_JWT_SECRET`
 

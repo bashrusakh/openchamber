@@ -9,15 +9,18 @@ import {
   type ToolPart,
 } from "@/lib/opencode/model"
 import { Binary } from "./binary"
+import { withSessionMetadata } from "@/lib/opencode/projection"
 import { withoutUnshownResult } from "@/lib/opencode/toolContentShells"
 import type { State } from "./types"
 import { dropSessionCaches } from "./session-cache"
 import { syncDebug } from "./debug"
 import { shouldSkipStaleSessionEvent } from "./session-event-freshness"
+import { acknowledgeOptimisticEcho, isPendingInboxMessage, isUnechoedOptimistic } from "./optimistic"
 import {
-  compareMessagesChronologically,
   findMessageIndex,
-  insertMessageChronologically,
+  insertMessageInEventOrder,
+  replaceMessageInEventOrder,
+  findSettledCompactionTwin,
 } from "./message-ordering"
 
 type DedupeMetadata = {
@@ -38,11 +41,6 @@ function appendNonOverlappingDelta(existingValue: string | undefined, delta: str
   return existingValue + delta
 }
 
-/**
- * A full text snapshot that extends or repeats the streamed text means the
- * next delta may overlap it; mark the field so the delta appends only what is
- * new.
- */
 function getUpdatedDeltaFields(previous: Part, next: Part): string[] {
   if (previous.type !== next.type) return []
   if (next.type !== "text" && next.type !== "reasoning") return []
@@ -56,10 +54,6 @@ function getUpdatedDeltaFields(previous: Part, next: Part): string[] {
   return []
 }
 
-/**
- * A text or reasoning `ended` snapshot carries only its own timestamp as
- * `start`; the start streamed earlier is the real one and stays.
- */
 function withStreamedStart(previous: Part, next: Part): Part {
   if (next.type !== "text" && next.type !== "reasoning") return next
   if (previous.type !== next.type || !previous.time || !next.time) return next
@@ -115,9 +109,6 @@ function areJsonEquivalent<T extends object>(left: T | undefined, right: T | und
   }
 }
 
-// ---------------------------------------------------------------------------
-// Global events
-// ---------------------------------------------------------------------------
 
 export type GlobalEventResult = {
   type: "refresh"
@@ -135,6 +126,7 @@ export type SessionMaterializationReason =
   | "child-session-discovered"
   | "ensure-session-messages"
   | "stream-reconnect"
+  | "stream-replayed"
   | "transport-switch"
   | "stale-status-resync"
   | "settled-running-tool"
@@ -157,7 +149,12 @@ function hasMessage(draft: State, sessionID: string | undefined, messageID: stri
   return messages.some((message) => message.id === messageID)
 }
 
-/** Index of the compaction still running in a session (the newest one), or -1. */
+const isInboxRole = (message: Message): message is Extract<Message, { role: "user" | "synthetic" }> =>
+  message.role === "user" || message.role === "synthetic"
+
+const isHeldAsDelivered = (message: Message): boolean =>
+  isInboxRole(message) && message.pending !== true && !isUnechoedOptimistic(message)
+
 const findRunningCompactionIndex = (messages: readonly Message[]): number => {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
@@ -176,12 +173,24 @@ export function reduceGlobalEvent(event: SyncEvent): GlobalEventResult {
   return null
 }
 
-// ---------------------------------------------------------------------------
-// Patch application
-// ---------------------------------------------------------------------------
 
-function applySessionPatch(session: Session, patch: SessionPatch): Session {
+export function backfillSessionSelectionFromMessage(session: Session, info: Message): Session {
+  if (info.role !== "assistant") return session
+  const needsAgent = !session.agent && Boolean(info.agent)
+  const needsModel = !session.model && Boolean(info.providerID && info.modelID)
+  if (!needsAgent && !needsModel) return session
   const next: Session = { ...session }
+  if (needsAgent) next.agent = info.agent
+  if (needsModel) {
+    next.model = info.variant
+      ? { providerID: info.providerID, id: info.modelID, variant: info.variant }
+      : { providerID: info.providerID, id: info.modelID }
+  }
+  return next
+}
+
+export function applySessionPatch(session: Session, patch: SessionPatch): Session {
+  const next: Session = patch.metadata === undefined ? { ...session } : withSessionMetadata(session, patch.metadata)
   if (patch.title !== undefined) next.title = patch.title
   if (patch.directory !== undefined) next.directory = patch.directory
   if (patch.projectID !== undefined) next.projectID = patch.projectID
@@ -195,7 +204,6 @@ function applySessionPatch(session: Session, patch: SessionPatch): Session {
   if (patch.revert === null) delete next.revert
   else if (patch.revert !== undefined) next.revert = patch.revert
   if (patch.outcome !== undefined) next.outcome = patch.outcome
-  if (patch.metadata !== undefined) next.metadata = patch.metadata
   if (patch.time) {
     const { archived, ...rest } = patch.time
     next.time = compact({ ...session.time, ...rest, archived: archived === null ? undefined : (archived ?? session.time.archived) })
@@ -209,9 +217,6 @@ function applyMessagePatch(message: Message, patch: MessagePatch): Message {
     if (patch.time) next.time = compact({ ...message.time, ...patch.time })
     if (patch.finish !== undefined) next.finish = patch.finish
     if (patch.error !== undefined) next.error = patch.error
-    // A completion the server reports supersedes the local interruption mark
-    // (`interruptedTurnToolParts`); a turn that really failed arrives with its
-    // own error in the same patch.
     else if (patch.time?.completed !== undefined && message.closedLocally) delete next.error
     if (patch.error !== undefined || patch.time?.completed !== undefined) delete next.closedLocally
     if (patch.cost !== undefined) next.cost = patch.cost
@@ -233,9 +238,16 @@ function applyMessagePatch(message: Message, patch: MessagePatch): Message {
     return next
   }
   if (patch.time?.created !== undefined) {
-    return { ...message, time: { ...message.time, created: patch.time.created } }
+    const next = { ...message, time: { ...message.time, created: patch.time.created } }
+    if (next.role === "synthetic" || next.role === "user") delete next.pending
+    if (next.role === "user") delete next.steer
+    return next
   }
   return message
+}
+
+function isLocallyMarkedToolState(state: ToolPart["state"]): boolean {
+  return state.status === "error" && state.errorSource === "local"
 }
 
 function applyToolTransition(part: ToolPart, transition: ToolTransition): ToolPart {
@@ -255,8 +267,8 @@ function applyToolTransition(part: ToolPart, transition: ToolTransition): ToolPa
       if (state.status !== "running") return part
       return { ...part, state: { ...state, metadata: transition.metadata } }
     case "success": {
-      if (isFinalToolStatus(state.status)) return part
-      const start = state.status === "running" ? state.time.start : transition.end
+      if (isFinalToolStatus(state.status) && !isLocallyMarkedToolState(state)) return part
+      const start = state.status === "pending" ? transition.end : state.time.start
       const attachments = transition.attachments
       return withoutUnshownResult({
         ...part,
@@ -272,8 +284,8 @@ function applyToolTransition(part: ToolPart, transition: ToolTransition): ToolPa
       })
     }
     case "failed": {
-      if (isFinalToolStatus(state.status)) return part
-      const start = state.status === "running" ? state.time.start : transition.end
+      if (isFinalToolStatus(state.status) && !isLocallyMarkedToolState(state)) return part
+      const start = state.status === "pending" ? transition.end : state.time.start
       return withoutUnshownResult({
         ...part,
         executed: transition.executed,
@@ -281,6 +293,7 @@ function applyToolTransition(part: ToolPart, transition: ToolTransition): ToolPa
           status: "error",
           input: state.input,
           error: transition.error,
+          errorType: transition.errorType,
           output: transition.output,
           metadata: transition.metadata ?? (state.status === "running" ? state.metadata : undefined),
           time: { start, end: transition.end },
@@ -294,10 +307,6 @@ function findShellMessageIndex(messages: readonly Message[], shellID: string): n
   return messages.findIndex((message) => message.role === "shell" && message.shellID === shellID)
 }
 
-// ---------------------------------------------------------------------------
-// Directory events — mutates draft in place for batching efficiency.
-// Caller MUST pass a mutable copy of State (e.g. structuredClone or spread).
-// ---------------------------------------------------------------------------
 
 export function applyDirectoryEvent(
   draft: State,
@@ -337,8 +346,6 @@ export function applyDirectoryEvent(
         return false
       }
       if (result.found) {
-        // A create echo for a session we already hold (optimistic create, or
-        // a replayed event) must not erase title/usage learned since.
         sessions[result.index] = { ...info, ...sessions[result.index] }
       } else {
         sessions.splice(result.index, 0, info)
@@ -357,7 +364,6 @@ export function applyDirectoryEvent(
       const next = applySessionPatch(sessions[result.index], patch)
       if (shouldSkipStaleSessionEvent(sessions[result.index], next)) return false
 
-      // Archiving removes the session from the live list; its caches go too.
       if (next.time.archived && !sessions[result.index].time.archived) {
         sessions.splice(result.index, 1)
         cleanupSessionCaches(draft, sessionID)
@@ -374,10 +380,6 @@ export function applyDirectoryEvent(
     }
 
     case "session.revert.committed": {
-      // OpenCode deleted the boundary message and everything after it without
-      // per-message removals, so the same range goes here. The loaded window
-      // is always the transcript's tail: a boundary the window does not hold
-      // is older than everything loaded, so a matching marker trims it all.
       const { sessionID, to } = event.properties
       const sessions = draft.session
       const result = Binary.search(sessions, sessionID, (s) => s.id)
@@ -435,7 +437,6 @@ export function applyDirectoryEvent(
 
     case "session.idle":
     case "session.error": {
-      // An error ends the turn; it is not a lasting status.
       const { sessionID } = event.properties
       const status = { type: "idle" } as const
       const wasInvalidated = draft.sessionStatusInvalidated?.[sessionID] === true
@@ -452,40 +453,49 @@ export function applyDirectoryEvent(
 
     case "message.updated": {
       let info = event.properties.info
+      let sessionChanged = false
+      if (info.role === "assistant") {
+        const sessionMatch = Binary.search(draft.session, info.sessionID, (s) => s.id)
+        if (sessionMatch.found) {
+          const updatedSession = backfillSessionSelectionFromMessage(draft.session[sessionMatch.index], info)
+          if (updatedSession !== draft.session[sessionMatch.index]) {
+            const nextSessions = [...draft.session]
+            nextSessions[sessionMatch.index] = updatedSession
+            draft.session = nextSessions
+            sessionChanged = true
+          }
+        }
+      }
       const messages = draft.message[info.sessionID]
       if (!messages) {
         draft.message[info.sessionID] = [info]
         return true
       }
-      // A compaction settles the record that has been running, the way
-      // OpenCode's own message store does: `session.compaction.ended` carries
-      // no input id, so the settled record keeps the running one's identity.
       const runningCompaction = info.role === "compaction" && info.status !== "running"
         ? findRunningCompactionIndex(messages)
         : -1
-      if (runningCompaction >= 0) {
-        const running = messages[runningCompaction]
+      const running = messages[runningCompaction]
+      if (running && running.time.created <= info.time.created) {
         info = { ...info, id: running.id, time: { ...running.time } }
+      } else if (info.role === "compaction" && findMessageIndex(messages, info.id) < 0) {
+        const twin = findSettledCompactionTwin(info, messages)
+        if (twin) info = { ...twin, ...info, id: twin.id, time: { ...twin.time } }
       }
       const messageIndex = findMessageIndex(messages, info.id)
       if (messageIndex >= 0) {
-        // Skip message replacement if unchanged — preserves reference, avoids re-render
         const existing = messages[messageIndex]
+        if (isPendingInboxMessage(info) && existing.role === info.role && isHeldAsDelivered(existing)) return sessionChanged
+        if (isInboxRole(existing)) acknowledgeOptimisticEcho(existing)
         if (areJsonEquivalent(existing, info)) {
           syncDebug.reducer.messageUpdatedUnchanged(info.sessionID, info.id, info.role, undefined, undefined)
-          return false
+          return sessionChanged
         }
         const next = [...messages]
-        if (compareMessagesChronologically(existing, info) === 0) {
-          next[messageIndex] = info
-        } else {
-          next.splice(messageIndex, 1)
-          insertMessageChronologically(next, info)
-        }
+        replaceMessageInEventOrder(next, messageIndex, info)
         draft.message[info.sessionID] = next
       } else {
         const next = [...messages]
-        insertMessageChronologically(next, info)
+        insertMessageInEventOrder(next, info)
         draft.message[info.sessionID] = next
       }
       return true
@@ -510,15 +520,11 @@ export function applyDirectoryEvent(
         }
       }
       const existing = messages[messageIndex]
+      if (patch.time?.created !== undefined && isInboxRole(existing)) acknowledgeOptimisticEcho(existing)
       const updated = applyMessagePatch(existing, patch)
       if (updated === existing || areJsonEquivalent(existing, updated)) return false
       const next = [...messages]
-      if (compareMessagesChronologically(existing, updated) === 0) {
-        next[messageIndex] = updated
-      } else {
-        next.splice(messageIndex, 1)
-        insertMessageChronologically(next, updated)
-      }
+      replaceMessageInEventOrder(next, messageIndex, updated)
       draft.message[sessionID] = next
       return true
     }
@@ -595,7 +601,9 @@ export function applyDirectoryEvent(
 
     case "message.parts.replaced": {
       const { sessionID, messageID, parts } = event.properties
-      const missingOwningMessage = !hasMessage(draft, sessionID, messageID)
+      const owner = draft.message[sessionID]?.find((message) => message.id === messageID)
+      if (event.properties.whilePending && owner && isHeldAsDelivered(owner)) return false
+      const missingOwningMessage = !owner
       const existing = draft.part[messageID]
       if (existing && areJsonEquivalent(existing, parts)) return false
       draft.part[messageID] = parts
@@ -637,7 +645,6 @@ export function applyDirectoryEvent(
       // SAFETY: the marker is only ever set by the snapshot branch above.
       const dedupeFields = (existing as DedupeMetadata).__dedupeNextDeltaFields ?? []
       const shouldDedupe = dedupeFields.includes(field)
-      // Create new Part object + new array so React detects the change
       // SAFETY: same private marker as above on an otherwise unchanged part.
       next[partIndex] = {
         ...existing,
@@ -751,22 +758,15 @@ export function applyDirectoryEvent(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 function trimSessions(draft: State) {
   if (draft.session.length <= draft.limit) return
-  // Sessions with a pending permission or form stay and do not count toward
-  // the limit: the composer finds a subagent's requests through its parent
-  // link in this list.
-  const isBlocking = (sessionID: string) =>
-    (draft.permission[sessionID]?.length ?? 0) > 0 || (draft.form[sessionID]?.length ?? 0) > 0
-  // Drop the oldest by creation time. The array is sorted by id, and session
-  // ids descend with time, so its head holds the newest session: trimming by
-  // position evicted a just-created subagent before its requests arrived.
+  const isInUse = (sessionID: string) =>
+    draft.message[sessionID] !== undefined
+    || (draft.permission[sessionID]?.length ?? 0) > 0
+    || (draft.form[sessionID]?.length ?? 0) > 0
   const trimmable = draft.session
-    .filter((session) => !isBlocking(session.id))
+    .filter((session) => !isInUse(session.id))
     .sort((a, b) => a.time.created - b.time.created)
   const excess = trimmable.length - draft.limit
   if (excess <= 0) return
@@ -776,5 +776,10 @@ function trimSessions(draft: State) {
 
 function cleanupSessionCaches(draft: State, sessionID: string) {
   if (!sessionID) return
+  draft.message = { ...draft.message }
+  draft.part = { ...draft.part }
+  draft.session_status = { ...draft.session_status }
+  draft.permission = { ...draft.permission }
+  draft.form = { ...draft.form }
   dropSessionCaches(draft, [sessionID])
 }

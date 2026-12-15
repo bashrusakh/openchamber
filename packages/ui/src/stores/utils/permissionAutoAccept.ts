@@ -1,45 +1,50 @@
 import { z } from "zod";
 import type { Session } from "@/lib/opencode/model";
+import type { SessionMetadataRecord } from "@/lib/sessionReviewMetadata";
 
-/**
- * How a session answers tool permissions. The server owns the policy
- * (`packages/web/server/lib/permission-auto-accept`):
- *
- * - `ask`: every request waits for the user.
- * - `safety`: accepted unless the safety net (Jev) says the user should decide.
- * - `auto`: every request is accepted.
- */
 const permissionModeSchema = z.enum(["ask", "safety", "auto"]);
 
 export type PermissionMode = z.infer<typeof permissionModeSchema>;
 
 export type PermissionModeMap = Record<string, PermissionMode>;
 
-/**
- * The mode the user sees. Without a classification provider there is no safety
- * net, and a `safety` session waits for the user exactly as an `ask` one does.
- */
-export const displayedPermissionMode = (mode: PermissionMode, safetyAvailable: boolean): PermissionMode =>
-  mode === "safety" && !safetyAvailable ? "ask" : mode;
+const metadataModeSchema = z.object({ permissions: z.object({ mode: permissionModeSchema }) });
 
-/** The composer button's cycle: ask → safety → auto → ask, skipping safety while it is unavailable. */
-export const nextPermissionMode = (mode: PermissionMode, safetyAvailable: boolean): PermissionMode => {
-  const shown = displayedPermissionMode(mode, safetyAvailable);
-  if (shown === "ask") return safetyAvailable ? "safety" : "auto";
-  if (shown === "safety") return "auto";
-  return "ask";
+export const sessionPermissionModeOf = (metadata: unknown): PermissionMode | null =>
+  metadataModeSchema.safeParse(metadata).data?.permissions.mode ?? null;
+
+const linkedParentSchema = z.object({ openchamber: z.object({ parentID: z.string().min(1) }) });
+
+export const linkedParentOf = (metadata: unknown): string | null => linkedParentSchema.safeParse(metadata).data?.openchamber.parentID ?? null;
+
+export const withSessionPermissionMode = (metadata: SessionMetadataRecord, mode: PermissionMode): SessionMetadataRecord => ({
+  ...metadata,
+  permissions: { mode },
+});
+
+const offeredPermissionModes = (safetyAvailable: boolean, allowed: readonly PermissionMode[] | null = null): PermissionMode[] =>
+  permissionModeSchema.options.filter((mode) => mode === "ask" || ((mode !== "safety" || safetyAvailable) && (!allowed || allowed.includes(mode))));
+
+export const displayedPermissionMode = (mode: PermissionMode, safetyAvailable: boolean, allowed: readonly PermissionMode[] | null = null): PermissionMode =>
+  offeredPermissionModes(safetyAvailable, allowed).includes(mode) ? mode : "ask";
+
+export const nextPermissionMode = (mode: PermissionMode, safetyAvailable: boolean, allowed: readonly PermissionMode[] | null = null): PermissionMode => {
+  const offered = offeredPermissionModes(safetyAvailable, allowed);
+  const shown = displayedPermissionMode(mode, safetyAvailable, allowed);
+  return offered[(offered.indexOf(shown) + 1) % offered.length] ?? "ask";
 };
+
+export const permissionModeForNewSession = (
+  choice: PermissionMode | undefined,
+  inSpace: boolean,
+  defaultMode: PermissionMode,
+): PermissionMode | undefined => choice ?? (inSpace && defaultMode !== "ask" ? defaultMode : undefined);
 
 export type PermissionPolicySnapshot = {
   modes: PermissionModeMap;
   revision?: number;
 };
 
-/**
- * A policy as the server or VS Code's bridge sends it, over HTTP or as a
- * broadcast. `modes` is the policy; servers from before the modes and VS Code
- * send only `sessions` as on/off, where on means `auto`.
- */
 export const permissionPolicyWireSchema = z.object({
   sessions: z.record(z.string().min(1), z.boolean()),
   modes: z.record(z.string().min(1), permissionModeSchema).optional(),
@@ -82,7 +87,6 @@ const resolveLineage = (
   return result;
 };
 
-/** The nearest explicit mode up the session's lineage, `ask` when there is none. */
 export const resolvePermissionMode = (input: {
   modes: PermissionModeMap;
   sessions: Session[];

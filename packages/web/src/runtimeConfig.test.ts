@@ -9,11 +9,16 @@ vi.mock('@openchamber/ui/lib/runtime-auth', () => ({
   setRuntimeExtraHeaders: vi.fn(),
 }));
 vi.mock('@openchamber/ui/lib/runtime-fetch', () => ({ installRuntimeFetchBridge: vi.fn() }));
+const runtimeChangeSubscribers: Array<(detail: { runtimeKey: string; privateRelay?: boolean }) => void> = [];
 vi.mock('@openchamber/ui/lib/runtime-switch', () => ({
   getRuntimeApiBaseUrl: vi.fn(() => ''),
   getRuntimeKey: vi.fn(() => 'local'),
   initializeRuntimeEndpoint: vi.fn(),
   switchRuntimeEndpoint: vi.fn(),
+  subscribeRuntimeEndpointChanged: vi.fn((callback: (detail: { runtimeKey: string }) => void) => {
+    runtimeChangeSubscribers.push(callback);
+    return () => {};
+  }),
 }));
 vi.mock('@openchamber/ui/lib/desktopRelayRestore', () => ({ restoreDesktopRelayRuntime: vi.fn(() => Promise.resolve()) }));
 vi.mock('@openchamber/ui/lib/runtime-url', () => ({ configureRuntimeUrlResolver: vi.fn(() => ({})) }));
@@ -44,6 +49,7 @@ const makeWindow = (search = ''): Record<string, unknown> => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  runtimeChangeSubscribers.length = 0;
   installWindow(makeWindow());
 });
 
@@ -71,6 +77,7 @@ describe('readRuntimeBootstrapConfig', () => {
       runtimeHeaders: { 'x-openchamber-relay': 'relay-value' },
       relayHostId: 'remote-host',
       explicitRuntime: false,
+      runtimeKey: '',
     });
   });
 
@@ -89,6 +96,7 @@ describe('readRuntimeBootstrapConfig', () => {
       runtimeHeaders: undefined,
       relayHostId: '',
       explicitRuntime: false,
+      runtimeKey: '',
     });
   });
 });
@@ -149,5 +157,54 @@ describe('createConfiguredWebAPIs', () => {
     createConfiguredWebAPIs();
 
     expect(restoreDesktopRelayRuntime).toHaveBeenCalledWith();
+  });
+
+  test('rehydrates the window-specific runtime identity with its endpoint', () => {
+    const current = makeWindow();
+    current.__OPENCHAMBER_API_BASE_URL__ = 'https://old.example';
+    current.__OPENCHAMBER_RUNTIME_KEY__ = 'host:old';
+    current.__OPENCHAMBER_WINDOW_RUNTIME__ = {
+      apiBaseUrl: 'https://switched.example/prefix',
+      clientToken: '',
+      localOrigin: '',
+      relayHostId: '',
+      runtimeKey: 'host:switched',
+      explicitRuntime: true,
+    };
+    installWindow(current);
+
+    createConfiguredWebAPIs();
+
+    expect(initializeRuntimeEndpoint).toHaveBeenCalledWith({
+      apiBaseUrl: 'https://switched.example/prefix',
+      runtimeKey: 'host:switched',
+    });
+    expect(restoreDesktopRelayRuntime).not.toHaveBeenCalled();
+  });
+
+  test('reports the runtime key and transport to the desktop shell', () => {
+    const invoke = vi.fn(() => Promise.resolve());
+    const current = makeWindow();
+    current.__OPENCHAMBER_API_BASE_URL__ = 'http://127.0.0.1:3901';
+    current.__OPENCHAMBER_LOCAL_ORIGIN__ = 'http://127.0.0.1:3902';
+    current.__OPENCHAMBER_DESKTOP__ = { invoke };
+    installWindow(current);
+
+    createConfiguredWebAPIs();
+
+    expect(invoke).toHaveBeenCalledWith('desktop_set_window_runtime_key', { runtimeKey: 'local', privateRelay: false });
+    runtimeChangeSubscribers.at(-1)?.({ runtimeKey: 'host:abc123', privateRelay: true });
+    expect(invoke).toHaveBeenLastCalledWith('desktop_set_window_runtime_key', { runtimeKey: 'host:abc123', privateRelay: true });
+    runtimeChangeSubscribers.at(-1)?.({ runtimeKey: 'host:abc123', privateRelay: false });
+    expect(invoke).toHaveBeenLastCalledWith('desktop_set_window_runtime_key', { runtimeKey: 'host:abc123', privateRelay: false });
+  });
+
+  test('skips the runtime key report when the desktop bridge is absent', () => {
+    const current = makeWindow();
+    current.__OPENCHAMBER_API_BASE_URL__ = 'http://127.0.0.1:3901';
+    current.__OPENCHAMBER_LOCAL_ORIGIN__ = 'http://127.0.0.1:3902';
+    installWindow(current);
+
+    expect(() => createConfiguredWebAPIs()).not.toThrow();
   });
 });

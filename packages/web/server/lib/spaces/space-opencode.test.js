@@ -2,7 +2,7 @@ import { Readable } from 'node:stream';
 
 import { describe, expect, it } from 'vitest';
 
-import { LOGIN_PROVIDERS, WINDOW_PLACEHOLDER_KEY, archivedChatOf, buildLoginRow, buildProviderConfig, createSpaceOpenCode, loginEndOf, loginEnded, loginGrantOf, spaceLoginCredentialId } from './space-opencode.js';
+import { LOGIN_PROVIDERS, WINDOW_PLACEHOLDER_KEY, archivedChatOf, buildLoginRow, buildProviderConfig, buildStartConfig, createSpaceOpenCode, isStartConfig, loginEndOf, loginEnded, loginGrantOf, spaceLoginCredentialId } from './space-opencode.js';
 
 const ID = 'a1b2c3d4e5f6';
 const GRANTS = [
@@ -25,6 +25,28 @@ describe('the provider configuration inside a space', () => {
     expect(buildProviderConfig([])).toEqual({ $schema: 'https://opencode.ai/config.json', provider: {} });
     // The upstream is the gatekeeper's business; nothing of it is written where the agent reads.
     expect(JSON.stringify(buildProviderConfig(GRANTS))).not.toContain('api.anthropic.com');
+  });
+
+  it('sends a catalog provider and every model with an address of its own through the window, under the same path', () => {
+    const grant = { kind: 'model', id: 'opencode-go', provider: 'opencode-go', upstream: 'https://opencode.ai/inference/go/', header: 'authorization', source: { kind: 'stored', integration: 'opencode' } };
+    const catalog = new Map([['opencode-go', { baseURL: 'https://opencode.ai/inference/go/openai/v1', models: [
+      { id: 'deepseek-v4.1-flash', baseURL: 'https://opencode.ai/inference/go/openai/v1' },
+      { id: 'minimax-m3', baseURL: 'https://opencode.ai/inference/go/anthropic/v1' },
+    ] }]]);
+    expect(buildProviderConfig([grant], new Map(), catalog)).toEqual({
+      $schema: 'https://opencode.ai/config.json',
+      provider: {},
+      providers: {
+        'opencode-go': {
+          settings: { apiKey: WINDOW_PLACEHOLDER_KEY, baseURL: 'http://gatekeeper:8080/model/opencode-go/openai/v1' },
+          models: {
+            'deepseek-v4.1-flash': { settings: { baseURL: 'http://gatekeeper:8080/model/opencode-go/openai/v1' } },
+            'minimax-m3': { settings: { baseURL: 'http://gatekeeper:8080/model/opencode-go/anthropic/v1' } },
+          },
+        },
+      },
+    });
+    expect(JSON.stringify(buildProviderConfig([grant], new Map(), catalog))).not.toContain('opencode.ai/inference');
   });
 
   it('writes the whole file over exec, as JSON on stdin, through a temporary name, beside the project and not in the home directory', async () => {
@@ -63,6 +85,21 @@ describe('the provider configuration inside a space', () => {
     // Copilot's plugin reads its address from the row, so the configuration says nothing of it.
     expect(buildProviderConfig([{ kind: 'login', id: 'github-copilot', provider: 'github-copilot', method: 'device' }]).provider).toEqual({});
     expect(buildProviderConfig([{ kind: 'login', id: 'openai', provider: 'openai', method: 'some-new-method' }]).provider).toEqual({});
+  });
+});
+
+describe('OpenCode\'s start configuration', () => {
+  it('carries the window and the placeholder key of each custom provider, and nothing of the host\'s definition', () => {
+    const text = buildStartConfig(['ollama-local', 'lighthouse']);
+    expect(JSON.parse(text)).toEqual({ providers: {
+      'ollama-local': { settings: { baseURL: 'http://gatekeeper:8080/model/ollama-local', apiKey: WINDOW_PLACEHOLDER_KEY } },
+      lighthouse: { settings: { baseURL: 'http://gatekeeper:8080/model/lighthouse', apiKey: WINDOW_PLACEHOLDER_KEY } },
+    } });
+    expect(isStartConfig(text)).toBe(true);
+  });
+
+  it('is none without a custom provider', () => {
+    expect(buildStartConfig([])).toBeNull();
   });
 });
 
@@ -121,6 +158,10 @@ describe('the login row inside a space', () => {
     expect(JSON.stringify(row)).not.toContain(ACCESS);
     expect(buildLoginRow('openai', { ...LOGIN, methodID: 'chatgpt-browser', metadata: { accountID: 'acct_1' } }).value.metadata).toEqual({ accountID: 'acct_1' });
     expect(buildLoginRow('openai', { ...LOGIN, metadata: {} }).value).not.toHaveProperty('metadata');
+  });
+
+  it('keeps the method property failure for a missing login', () => {
+    expect(() => buildLoginRow('openai', null)).toThrow("Cannot read properties of null (reading 'methodID')");
   });
 
   const answering = (statuses) => {
@@ -234,5 +275,22 @@ describe('a chat taken out of a space for the archive', () => {
       location: { directory: '/data/spaces/archive/a1b2c3d4e5f6' },
     });
     expect(archivedChatOf(exported, { directory: '/d', archivedAt: 99, keepParent: false }).info).not.toHaveProperty('parentID');
+    const unchecked = {
+      info: { id: 42, projectID: null, cost: 'cost', tokens: [], parentID: 7, outcome: 'other', title: 0, time: { created: 'then', updated: null, idle: false } },
+      messages: { unchecked: true },
+    };
+    expect(archivedChatOf(unchecked, { directory: '/d', archivedAt: 99, keepParent: true })).toEqual({
+      info: {
+        ...unchecked.info,
+        time: { ...unchecked.info.time, archived: 99 },
+        location: { directory: '/d' },
+        permissions: [{ action: '*', resource: '*', effect: 'deny' }],
+      },
+      messages: unchecked.messages,
+      location: { directory: '/d' },
+    });
+    for (const malformed of [null, { info: null }, { info: { time: null } }]) {
+      expect(() => archivedChatOf(malformed, { directory: '/d', archivedAt: 99, keepParent: false })).toThrow(TypeError);
+    }
   });
 });

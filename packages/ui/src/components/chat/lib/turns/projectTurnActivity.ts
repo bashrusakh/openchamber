@@ -1,3 +1,4 @@
+import { isInvisibleText } from '@/lib/invisibleText';
 import type {
     ChatMessageEntry,
     TurnActivityRecord,
@@ -15,11 +16,11 @@ const getPartEndTime = (part: unknown): number | undefined => {
 
 const getPartText = (part: unknown): string | undefined => {
     const text = (part as { text?: unknown }).text;
-    if (typeof text === 'string' && text.trim().length > 0) {
+    if (typeof text === 'string' && !isInvisibleText(text)) {
         return text;
     }
     const content = (part as { content?: unknown }).content;
-    if (typeof content === 'string' && content.trim().length > 0) {
+    if (typeof content === 'string' && !isInvisibleText(content)) {
         return content;
     }
     return undefined;
@@ -52,7 +53,6 @@ interface ProjectActivityResult {
     hasReasoning: boolean;
 }
 
-/** The turn's tool calls and non-empty reasoning, in the order they ran. */
 export const projectTurnActivity = (input: ProjectActivityInput): ProjectActivityResult => {
     const activityParts: TurnActivityRecord[] = [];
     let hasTools = false;

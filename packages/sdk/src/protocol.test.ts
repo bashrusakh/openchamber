@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 
 import { OPENCHAMBER_SDK_API_VERSION, OPENCHAMBER_SDK_CHANNEL } from './api-version.ts';
+import type { HostDevice } from './contract.ts';
 import {
   clampAttachRequest,
   clampPromptRequest,
@@ -8,9 +9,16 @@ import {
   GUEST_ATTACH_DATA_MAX,
   GUEST_ATTACH_TITLE_MAX,
   GUEST_COMPOSE_TEXT_MAX,
+  GUEST_GENERATE_PROMPT_MAX,
+  GUEST_GENERATE_SYSTEM_MAX,
+  GUEST_GENERATE_TIMEOUT_MS,
+  isGuestAttachItem,
   readHostMessage,
+  type JsonValue,
 } from './contract.ts';
+import { GUEST_ITEM_TOOL_MAX, isGuestLinkItem, isGuestToolItem } from './open-items.ts';
 import { GUEST_POPOVER_DATA_MAX, isGuestPopoverRequest } from './popover.ts';
+import { GUEST_SERVICE_BYTES_MAX } from './service-bytes.ts';
 import {
   guestMessageSchema,
   hostMessageSchema,
@@ -30,6 +38,32 @@ test('background action messages round-trip and reject invalid payloads', () => 
   expect(guestMessageSchema.safeParse({ ...reply, payload: { ok: false } }).success).toBe(false);
   expect(guestMessageSchema.safeParse({ ...reply, payload: { ok: false, error: ' ' } }).success).toBe(false);
   expect(guestMessageSchema.safeParse({ ...reply, payload: { ok: false, error: 'x'.repeat(501) } }).success).toBe(false);
+});
+
+test('session opens keep a message anchor and ignore unusable optional values', () => {
+  const open = { channel: OPENCHAMBER_SDK_CHANNEL, v: OPENCHAMBER_SDK_API_VERSION, type: 'open-session', id: '1', payload: { sessionId: 'ses_1' } };
+  expect(parseGuestMessage(open)).toEqual(open);
+  expect(parseGuestMessage({ ...open, payload: { ...open.payload, messageId: 'msg_1' } }))
+    .toEqual({ ...open, payload: { ...open.payload, messageId: 'msg_1' } });
+  for (const messageId of [42, 'm'.repeat(129)]) {
+    const parsed = parseGuestMessage({ ...open, payload: { ...open.payload, messageId } });
+    if (parsed?.type !== 'open-session') throw new Error('Expected session open');
+    expect(parsed.payload.messageId).toBeUndefined();
+  }
+});
+
+test('round-trips a project icon request and both result kinds', () => {
+  const request = { channel: OPENCHAMBER_SDK_CHANNEL, v: 1, type: 'project-icon', id: 'icon-1', payload: { projectId: 'proj-1' } };
+  expect(guestMessageSchema.parse(request)).toEqual(request);
+  expect(guestMessageSchema.safeParse({ ...request, payload: { projectId: '' } }).success).toBe(false);
+
+  const symbol = { channel: OPENCHAMBER_SDK_CHANNEL, v: 1, type: 'result', id: 'icon-1', ok: true, payload: { kind: 'symbol', symbol: 'code', color: null } };
+  expect(hostMessageSchema.parse(symbol)).toEqual(symbol);
+  expect(hostMessageSchema.safeParse({ ...symbol, payload: { kind: 'symbol', symbol: '', color: null } }).success).toBe(false);
+
+  const image = { ...symbol, payload: { kind: 'image', mime: 'image/png', dataUrl: 'data:image/png;base64,AA==', background: '#112233' } };
+  expect(hostMessageSchema.parse(image)).toEqual(image);
+  expect(hostMessageSchema.safeParse({ ...symbol, payload: { kind: 'image', mime: 'image/png', dataUrl: '', background: null } }).success).toBe(false);
 });
 
 const readyPayload = {
@@ -73,6 +107,22 @@ const readyPayload = {
   settings: {},
   item: null,
 };
+
+describe('guest generate timeout invariant', () => {
+  test('exceeds the Small Model deadline for the largest guest-shaped request', () => {
+    // The server derives its deadline from prompt size (issue #5017): 60 s base
+    // plus 40 ms per estimated token (~4 chars/token), capped at 900 s —
+    // `generationBudgetMs` in packages/web/server/lib/small-model/index.js.
+    // The arithmetic is inlined here rather than importing that module: the SDK
+    // tests must not pull in the web server's dependency tree.
+    const guestPromptChars = GUEST_GENERATE_PROMPT_MAX + GUEST_GENERATE_SYSTEM_MAX;
+    const serverBudgetMs = Math.min(900_000, 60_000 + Math.ceil(guestPromptChars / 4) * 40);
+    // 72 000 chars ≈ 18 000 tokens → 780 s. A shorter SDK wait would time out
+    // first and orphan the model's remaining work.
+    expect(serverBudgetMs).toBe(780_000);
+    expect(GUEST_GENERATE_TIMEOUT_MS).toBeGreaterThan(serverBudgetMs);
+  });
+});
 
 describe('parseHostMessage', () => {
   test('accepts bounded popover messages and refuses unsafe guest payloads', () => {
@@ -127,11 +177,47 @@ describe('parseHostMessage', () => {
       channel: OPENCHAMBER_SDK_CHANNEL,
       v: OPENCHAMBER_SDK_API_VERSION,
       type: 'ready',
-      payload: { ...readyPayload, features: { statusControls: true, futureCapability: true } },
+      payload: { ...readyPayload, features: { statusControls: true, openSessionAnchor: true, futureCapability: true } },
     });
     expect(message?.type).toBe('ready');
     if (message?.type !== 'ready') throw new Error('Expected ready snapshot');
-    expect(message.payload.features).toEqual({ statusControls: true });
+    expect(message.payload.features).toEqual({ statusControls: true, openSessionAnchor: true });
+  });
+
+  test('keeps the device a ready describes and strips keys it does not know', () => {
+    const device: HostDevice = { formFactor: 'phone', pointer: 'coarse', insets: { top: 47, right: 0, bottom: 34, left: 0 }, keyboard: 291 };
+    const message = parseHostMessage({
+      channel: OPENCHAMBER_SDK_CHANNEL,
+      v: OPENCHAMBER_SDK_API_VERSION,
+      type: 'ready',
+      payload: { ...readyPayload, device: { ...device, notch: true }, futureField: 1 },
+    });
+    if (message?.type !== 'ready') throw new Error('Expected ready snapshot');
+    expect(message.payload.device).toEqual(device);
+    expect('futureField' in message.payload).toBe(false);
+    // A host before the field sends none, and the ready still parses.
+    const older = parseHostMessage({ channel: OPENCHAMBER_SDK_CHANNEL, v: OPENCHAMBER_SDK_API_VERSION, type: 'ready', payload: readyPayload });
+    if (older?.type !== 'ready') throw new Error('Expected ready snapshot');
+    expect(older.payload.device).toBeUndefined();
+  });
+
+  test('passes context and token totals to guests on ready and session updates', () => {
+    const session = { id: 'ses-1', title: 'Hello', busy: false,
+      context: { tokens: 12_000, limit: 200_000 },
+      tokens: { prompt: 120_000, output: 5_000, reasoning: 800, cacheRead: 90_000, cacheWrite: 10_000, cacheHitPercent: 75 },
+    };
+    const ready = parseHostMessage({ channel: OPENCHAMBER_SDK_CHANNEL, v: 1,
+      type: 'ready', payload: { ...readyPayload, session } });
+    const push = parseHostMessage({ channel: OPENCHAMBER_SDK_CHANNEL, v: 1,
+      type: 'session', payload: { session } });
+    expect(ready?.type === 'ready' ? ready.payload.session : null).toEqual(session);
+    expect(push?.type === 'session' ? push.payload.session : null).toEqual(session);
+    const unknown = { ...session, context: null, tokens: null };
+    expect(parseHostMessage({ channel: OPENCHAMBER_SDK_CHANNEL, v: 1,
+      type: 'session', payload: { session: unknown } })).toMatchObject({ payload: { session: unknown } });
+    const invalid = { ...session, tokens: { ...session.tokens, prompt: -1 } };
+    expect(hostMessageSchema.safeParse({ channel: OPENCHAMBER_SDK_CHANNEL, v: 1,
+      type: 'session', payload: { session: invalid } }).success).toBe(false);
   });
 
   test('accepts a null directory', () => {
@@ -440,6 +526,21 @@ describe('parseHostMessage', () => {
     expect(result({ entries: [{ name: 'a', kind: 'symlink' }] })).toBeNull();
   });
 
+  test('carries a model choice both ways and nothing beside it', () => {
+    const ask = (payload: { current?: Record<string, string>; filter?: string }) => guestMessageSchema.safeParse({ channel: OPENCHAMBER_SDK_CHANNEL, v: 1, type: 'pick-model', id: 'oc-1', payload });
+    expect(ask({}).success).toBe(true);
+    expect(ask({ current: { providerID: 'anthropic', modelID: 'claude-sonnet' } }).success).toBe(true);
+    expect(ask({ current: { providerID: 'anthropic', modelID: '' } }).success).toBe(false);
+    expect(ask({ current: { providerID: 'anthropic', modelID: 'claude-sonnet', apiKey: 'secret' } }).success).toBe(false);
+    expect(ask({ filter: 'local' }).success).toBe(false);
+
+    const answer = (payload: { model: Record<string, string> | null }) => hostMessageSchema.safeParse({ channel: OPENCHAMBER_SDK_CHANNEL, v: 1, type: 'result', id: 'oc-1', ok: true, payload });
+    expect(answer({ model: { providerID: 'openrouter', modelID: 'meta/llama-3' } }).data)
+      .toMatchObject({ ok: true, payload: { model: { providerID: 'openrouter', modelID: 'meta/llama-3' } } });
+    expect(answer({ model: null }).data).toMatchObject({ ok: true, payload: { model: null } });
+    expect(answer({ model: { providerID: 'openrouter', modelID: 'meta/llama-3', apiKey: 'secret' } }).success).toBe(false);
+  });
+
   test('drops ready without a session field', () => {
     expect(hostMessageSchema.safeParse({
       channel: OPENCHAMBER_SDK_CHANNEL,
@@ -746,6 +847,17 @@ describe('parseGuestMessage', () => {
     expect(parseGuestMessage({ ...base, type: 'generate', payload: {} })).toBeNull();
   });
 
+  test('accepts the late generate listen notice and a late answer, and drops a malformed one', () => {
+    const envelope = { channel: OPENCHAMBER_SDK_CHANNEL, v: 1 as const };
+    expect(parseGuestMessage({ ...envelope, type: 'generate-late-listen' })?.type).toBe('generate-late-listen');
+    const answered = { ...envelope, type: 'generate-late' as const, payload: { request: { prompt: 'Summarize' }, ok: true as const, result: { text: 'Short.' } } };
+    expect(parseHostMessage(answered)).toEqual(answered);
+    const failed = { ...envelope, type: 'generate-late' as const, payload: { request: { prompt: 'Summarize', system: 'Be brief' }, ok: false as const, code: 'MODEL_FAILED' as const, error: 'Failed.' } };
+    expect(parseHostMessage(failed)).toEqual(failed);
+    expect(parseHostMessage({ ...answered, payload: { request: { prompt: '' }, ok: true, result: { text: 'x' } } })).toBeNull();
+    expect(parseHostMessage({ ...failed, payload: { ...failed.payload, code: 'NOPE' } })).toBeNull();
+  });
+
   test('accepts file messages and drops an empty or backslash path', () => {
     const base = { channel: OPENCHAMBER_SDK_CHANNEL, v: 1 as const, id: 'oc-20' };
     expect(parseGuestMessage({ ...base, type: 'file-read', payload: { path: 'README.md' } })?.type).toBe('file-read');
@@ -896,6 +1008,33 @@ describe('actions, commands, and badge wire shapes', () => {
     }
   });
 
+  test('accepts open-walkthrough with a bounded base and drops the rest', () => {
+    expect(parseGuestMessage({ ...envelope, type: 'open-walkthrough', id: 'w-1', payload: { base: ' main ' } })).toMatchObject({ payload: { base: 'main' } });
+    for (const base of ['', '   ', 'x'.repeat(256)]) {
+      expect(parseGuestMessage({ ...envelope, type: 'open-walkthrough', id: 'w-1', payload: { base } })).toBeNull();
+    }
+    expect(parseGuestMessage({ ...envelope, type: 'open-walkthrough', id: 'w-1', payload: {} })).toBeNull();
+  });
+
+  test('open-surface accepts a long manifest ID including its plugin prefix', () => {
+    const message = {
+      ...envelope, type: 'open-surface' as const, id: 's-1',
+      payload: {
+        surfaceId: `plugin:${'long-id-'.repeat(10)}panel`,
+        options: { item: { kind: 'link' as const, identifier: 'DEMO-1' } },
+      },
+    };
+    expect(parseGuestMessage(message)).toEqual(message);
+  });
+
+  test('open-surface distinguishes invalid options from an omitted destination', () => {
+    const message = { ...envelope, type: 'open-surface', id: 's-2', payload: { surfaceId: 'notes' } };
+    expect(parseGuestMessage(message)).toEqual(message);
+    expect(parseGuestMessage({
+      ...message, payload: { surfaceId: 'notes', options: { tab: 'plans', item: { kind: 'link', identifier: 'DEMO-1' } } },
+    })).toMatchObject({ payload: { surfaceId: 'notes', options: null } });
+  });
+
   test('accepts resize heights in range and drops the rest', () => {
     expect(parseGuestMessage({ ...envelope, type: 'resize', id: 'h-1', payload: { height: 180 } })).toMatchObject({ payload: { height: 180 } });
     expect(parseGuestMessage({ ...envelope, type: 'resize', id: 'h-1', payload: { height: -1 } })).toBeNull();
@@ -940,5 +1079,90 @@ describe('actions, commands, and badge wire shapes', () => {
       .toMatchObject({ type: 'result', ok: true, payload: { output: 'tick', cursor: 14, skipped: false } });
     expect(parseHostMessage({ ...envelope, type: 'result', id: 'c2', ok: true, payload: { stopped: true } }))
       .toMatchObject({ type: 'result', ok: true, payload: { stopped: true } });
+  });
+});
+
+describe('the link item', () => {
+  const push = (item: JsonValue) => parseHostMessage({ channel: OPENCHAMBER_SDK_CHANNEL, v: 1, type: 'item', payload: { item } });
+
+  test('reaches the guest as a link, never as a composer chip', () => {
+    const item = { kind: 'link', identifier: 'DEMO-12', url: 'https://tasks.example.com/tasks/DEMO-12' };
+    const message = push(item);
+    expect(message?.type === 'item' && message.payload.item).toEqual(item);
+    if (message?.type === 'item') {
+      expect(isGuestLinkItem(message.payload.item)).toBe(true);
+      expect(isGuestAttachItem(message.payload.item)).toBe(false);
+    }
+    expect(push({ kind: 'link', identifier: 'DEMO-12' })?.type).toBe('item');
+  });
+
+  test('refuses a link item with extra or empty fields', () => {
+    expect(push({ kind: 'link', identifier: '' })).toBeNull();
+    expect(push({ kind: 'link', identifier: 'DEMO-12', title: 'x' })).toBeNull();
+    expect(push({ kind: 'link', identifier: 'D'.repeat(129) })).toBeNull();
+  });
+});
+
+describe('the tool item', () => {
+  const push = (item: JsonValue) => parseHostMessage({ channel: OPENCHAMBER_SDK_CHANNEL, v: 1, type: 'item', payload: { item } });
+
+  test('reaches the guest as the tool and the value its card resolved', () => {
+    const item = { kind: 'tool', tool: 'tasks_get', value: 'DEMO-1' };
+    const message = push(item);
+    expect(message?.type === 'item' && message.payload.item).toEqual(item);
+    if (message?.type === 'item') {
+      expect(isGuestToolItem(message.payload.item)).toBe(true);
+      expect(isGuestLinkItem(message.payload.item)).toBe(false);
+      expect(isGuestAttachItem(message.payload.item)).toBe(false);
+    }
+    expect(push({ ...item, value: 'v'.repeat(GUEST_ITEM_TOOL_MAX) })?.type).toBe('item');
+  });
+
+  test('refuses a tool item with extra, empty or oversized fields', () => {
+    expect(push({ kind: 'tool', tool: 'tasks_get', value: '' })).toBeNull();
+    expect(push({ kind: 'tool', tool: '', value: 'DEMO-1' })).toBeNull();
+    expect(push({ kind: 'tool', tool: 'tasks_get', value: 'DEMO-1', url: 'https://example.com' })).toBeNull();
+    expect(push({ kind: 'tool', tool: 'tasks_get', value: 'v'.repeat(GUEST_ITEM_TOOL_MAX + 1) })).toBeNull();
+  });
+});
+
+describe('microphone wire', () => {
+  const envelope = { channel: OPENCHAMBER_SDK_CHANNEL, v: OPENCHAMBER_SDK_API_VERSION } as const;
+
+  test('the host takes an open at a real audio rate and a close', () => {
+    expect(parseGuestMessage({ ...envelope, type: 'microphone-open', id: 'oc-1', payload: { sampleRate: 48_000 } })).not.toBeNull();
+    expect(parseGuestMessage({ ...envelope, type: 'microphone-close', id: 'oc-2' })).not.toBeNull();
+    expect(parseGuestMessage({ ...envelope, type: 'microphone-open', id: 'oc-3', payload: { sampleRate: 100 } })).toBeNull();
+    expect(parseGuestMessage({ ...envelope, type: 'microphone-open', id: 'oc-4', payload: { sampleRate: 44_100.5 } })).toBeNull();
+  });
+
+  test('audio is a bounded Float32Array and an end names its reason', () => {
+    const audio = { ...envelope, type: 'microphone-audio', payload: { samples: new Float32Array(1024) } } as const;
+    expect(parseHostMessage(audio)).not.toBeNull();
+    expect(parseHostMessage({ ...audio, payload: { samples: new Float32Array(16_385) } })).toBeNull();
+    expect(readHostMessage(audio)).toEqual(audio);
+    expect(parseHostMessage({ ...envelope, type: 'microphone-ended', payload: { reason: 'device-lost' } })).not.toBeNull();
+  });
+});
+
+describe('bytes between a panel and its service', () => {
+  const envelope = { channel: OPENCHAMBER_SDK_CHANNEL, v: OPENCHAMBER_SDK_API_VERSION } as const;
+  const call = { ...envelope, type: 'service-request', id: 'oc-1' } as const;
+
+  test('a request carries bytes or a text body, never both, and never on GET', () => {
+    const bytes = new Uint8Array([0, 255, 128]);
+    const upload = parseGuestMessage({ ...call, payload: { method: 'PUT', path: '/import', bytes, responseType: 'bytes' } });
+    expect(upload?.type === 'service-request' && upload.payload.bytes).toBe(bytes);
+    expect(parseGuestMessage({ ...call, payload: { method: 'PUT', path: '/import', bytes: new Uint8Array(GUEST_SERVICE_BYTES_MAX) } })).not.toBeNull();
+    expect(parseGuestMessage({ ...call, payload: { method: 'PUT', path: '/import', bytes: new Uint8Array(GUEST_SERVICE_BYTES_MAX + 1) } })).toBeNull();
+    expect(parseGuestMessage({ ...call, payload: { method: 'PUT', path: '/import', bytes, body: 'x' } })).toBeNull();
+    expect(parseGuestMessage({ ...call, payload: { method: 'GET', path: '/import', bytes } })).toBeNull();
+    expect(parseGuestMessage({ ...call, payload: { method: 'GET', path: '/export', responseType: 'blob' } })).toBeNull();
+  });
+
+  test('an answer keeps its bytes', () => {
+    const result = { ...envelope, type: 'result', id: 'oc-1', ok: true, payload: { status: 200, bytes: new Uint8Array([1, 2, 3]) } } as const;
+    expect(parseHostMessage(result)).toEqual(result);
+    expect(readHostMessage(result)).toEqual(result);
   });
 });

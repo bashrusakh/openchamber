@@ -4,6 +4,8 @@ import type {
   HostRequestErrorCode,
   PromptRequest,
   PromptResult,
+  SessionLinkRequest,
+  SessionUnlinkRequest,
   StartSessionRequest,
   StartSessionResult,
   GuestWorktree,
@@ -17,16 +19,24 @@ import { captureDefaultSendSelection } from '@/lib/defaultSendSelection';
 import { resolveProjectRef } from '@/lib/worktreeSessionCreator';
 import { createWorktreeWithDefaults } from '@/lib/worktrees/worktreeCreate';
 import { waitForWorktreeBootstrap } from '@/lib/worktrees/worktreeBootstrap';
+import { resolveWorktreeStartDirectory } from '@/lib/worktrees/worktreeStartDirectory';
 import { getWorktreeSetupWaitEnabled } from '@/lib/openchamberConfig';
 import { resolveWorktreeSetupCommands } from '@/lib/sharedTrustConfirmation';
 import { guestProject, guestProjectWorktrees } from './workspace';
 import { normalizePath } from '@/lib/pathNormalization';
+import { isAutoModel } from '@/lib/routing/autoModel';
+import { isReviewSession } from '@/lib/sessionReviewMetadata';
 import { subscribeRuntimeEndpointChanged } from '@/lib/runtime-switch';
 import type { WorktreeMetadata } from '@/types/worktree';
 import { useConfigStore } from '@/stores/useConfigStore';
+import { useGlobalSessionsStore } from '@/stores/useGlobalSessionsStore';
+import { useContextStore } from '@/stores/contextStore';
 import { useUIStore } from '@/stores/useUIStore';
 import * as sessionActions from '@/sync/session-actions';
+import { useSelectionStore } from '@/sync/selection-store';
+import { getAllSyncSessions, getDirectoryState } from '@/sync/sync-refs';
 import { useSessionUIStore } from '@/sync/session-ui-store';
+import { updateExtensionSessionLinks } from '@/sync/extension-session-links';
 
 type TranslateFn = (key: I18nKey, params?: I18nParams) => string;
 
@@ -157,6 +167,68 @@ const sendGuestFirstMessage = async (
   }
 };
 
+const captureGuestPromptSelection = (sessionId: string, directory: string) => {
+  const selection = useSelectionStore.getState();
+  const context = useContextStore.getState();
+  const sessions = useSessionUIStore.getState();
+  const config = useConfigStore.getState();
+  const record = getDirectoryState(directory)?.session.find((session) => session.id === sessionId)
+    ?? getAllSyncSessions().find((session) => session.id === sessionId)
+    ?? useGlobalSessionsStore.getState().entityById.get(sessionId);
+  // external: #6555 a guest prompt to an open subagent keeps its own record and picks, not the parent composer's.
+  const composerOwnsSession = !record?.parentID || isReviewSession(record);
+  if (sessions.currentSessionId === sessionId && composerOwnsSession && config.currentProviderId && config.currentModelId) {
+    return {
+      providerID: config.currentProviderId,
+      modelID: config.currentModelId,
+      agentName: selection.getSessionAgentPick(sessionId) ?? config.currentAgentName ?? undefined,
+      variant: config.currentVariantSelection.override === null ? null : config.currentVariant,
+    };
+  }
+  const last = sessions.getLastUserChoice(sessionId);
+  const fallback = captureDefaultSendSelection();
+  const recordAgent = record?.agent;
+  const agentPick = selection.getSessionAgentPick(sessionId);
+  const agentSwitched = recordAgent ? selection.followSessionAgent(sessionId, recordAgent) : false;
+  const agentName = agentPick
+    ?? (agentSwitched ? recordAgent : undefined)
+    ?? selection.getSessionAgentSelection(sessionId)
+    ?? context.getSessionAgentSelection(sessionId)
+    ?? last?.agent
+    ?? fallback?.agentName;
+  const agentModel = agentName
+    ? selection.getAgentModelForSession(sessionId, agentName) ?? context.getAgentModelForSession(sessionId, agentName)
+    : null;
+  const savedModel = selection.getSessionModelSelection(sessionId) ?? context.getSessionModelSelection(sessionId);
+  const modelPick = selection.getSessionModelPick(sessionId);
+  const recordModel = record?.model;
+  const recordModelKey = recordModel?.providerID && recordModel.id
+    ? `${recordModel.providerID}/${recordModel.id}#${recordModel.variant ?? ''}` : null;
+  const switched = !modelPick && recordModelKey && selection.isSessionModelSwitched(sessionId, recordModelKey)
+    && !(savedModel && isAutoModel(savedModel.providerId, savedModel.modelId));
+  if (recordModelKey) selection.markSessionModelFollowed(sessionId, recordModelKey);
+  const model = modelPick
+    ?? (switched && recordModel ? { providerId: recordModel.providerID, modelId: recordModel.id } : null)
+    ?? (agentSwitched ? savedModel : agentModel) ?? savedModel
+    ?? (recordModel ? { providerId: recordModel.providerID, modelId: recordModel.id } : null)
+    ?? agentModel
+    ?? (last?.providerID && last.modelID ? { providerId: last.providerID, modelId: last.modelID } : null)
+    ?? (fallback ? { providerId: fallback.providerID, modelId: fallback.modelID } : null);
+  if (!model) return null;
+  const liveVariant = agentName
+    ? selection.getAgentModelVariantForSession(sessionId, agentName, model.providerId, model.modelId)
+    : undefined;
+  const storedVariant = agentName
+    ? context.getAgentModelVariantForSession(sessionId, agentName, model.providerId, model.modelId)
+    : undefined;
+  const recordVariant = recordModel?.providerID === model.providerId && recordModel.id === model.modelId ? recordModel.variant : undefined;
+  const variant = switched && recordVariant !== undefined ? recordVariant : liveVariant !== undefined ? liveVariant : storedVariant !== undefined ? storedVariant
+    : recordVariant !== undefined ? recordVariant
+    : last?.providerID === model.providerId && last.modelID === model.modelId && last.agent === agentName ? last.variant
+    : fallback?.providerID === model.providerId && fallback.modelID === model.modelId ? fallback.variant : undefined;
+  return { providerID: model.providerId, modelID: model.modelId, agentName, variant };
+};
+
 type GuestActionFailure = {
   ok: false;
   code: HostRequestErrorCode;
@@ -203,26 +275,67 @@ export const planLinkGuestSession = (
   return { ok: true, sessionId: id, directory: folder, linked: plan.linked };
 };
 
-export const linkGuestSession = async (args: {
-  request: AttachIssueRequest;
+type GuestLinkExtension = { id: string; storageId?: string };
+type GuestLinkContext = {
+  extension: GuestLinkExtension;
   sessionId: string | null;
   directory: string | null;
+};
+
+const mutateGuestSessionLinks = async (
+  context: { extension: GuestLinkExtension; sessionId: string; directory: string; targeted?: boolean },
+  mutation: { operation: 'link'; entry: LinkedGuestIssue } | { operation: 'unlink'; url: string },
+) => {
+  const { sessionId, directory, targeted } = context;
+  const { id, storageId } = context.extension;
+  if (!storageId) throw new HostRequestError('HOST_UNAVAILABLE', 'Extension installation is unavailable.');
+  const scope = targeted
+    ? { extension: { id, storageId, frameDirectory: directory } }
+    : { extension: { id, storageId }, directory };
+  const result = await updateExtensionSessionLinks(sessionId, directory, { ...mutation, ...scope });
+  if (result.outcome === 'updated') return;
+  if (result.status === 403) throw new HostRequestError('NOT_GRANTED', 'Extension is unavailable.');
+  if (result.status === 404) {
+    throw new HostRequestError('NOT_FOUND', mutation.operation === 'link'
+      ? 'Session is not in this project.'
+      : 'No link from this extension matches that URL, or the session is not in this project.');
+  }
+  throw new HostRequestError('HOST_REJECTED', `Could not ${mutation.operation} that item.`);
+};
+
+const linkGuestSession = async (args: GuestLinkContext & {
+  request: SessionLinkRequest;
   t: TranslateFn;
-}): Promise<{ ok: true } | GuestActionFailure> => {
-  const plan = planLinkGuestSession(args.request, args.sessionId, args.directory, Date.now());
+}): Promise<void> => {
+  const plan = planLinkGuestSession(args.request, args.request.sessionId ?? args.sessionId, args.directory, Date.now());
   if (!plan.ok) {
     toast.error(args.t(plan.toastKey));
-    return { ok: false, code: plan.code, message: plan.message };
+    throw new HostRequestError(plan.code, plan.message);
   }
   try {
-    await sessionActions.setLinkedIssue(plan.sessionId, plan.directory, plan.linked, true);
+    await mutateGuestSessionLinks({
+      extension: args.extension, sessionId: plan.sessionId, directory: plan.directory, targeted: args.request.sessionId !== undefined,
+    }, { operation: 'link', entry: plan.linked });
     toast.success(args.t('contextPanel.plugin.sessionLink.linked'));
-    return { ok: true };
-  } catch {
+  } catch (error) {
     toast.error(args.t('contextPanel.plugin.sessionLink.failed'));
-    return { ok: false, code: 'HOST_REJECTED', message: 'Could not link that item.' };
+    throw error;
   }
 };
+
+const unlinkGuestSession = async (args: GuestLinkContext & { request: SessionUnlinkRequest }): Promise<void> => {
+  const sessionId = args.request.sessionId ?? args.sessionId;
+  if (!args.directory) throw new HostRequestError('HOST_REJECTED', 'Open a project first.');
+  if (!sessionId) throw new HostRequestError('NO_SESSION', 'No open session.');
+  await mutateGuestSessionLinks({
+    extension: args.extension, sessionId, directory: args.directory, targeted: args.request.sessionId !== undefined,
+  }, { operation: 'unlink', url: args.request.url });
+};
+
+export const guestSessionLinkEffects = (frame: GuestLinkContext & { t: TranslateFn }) => ({
+  sessionLink: (request: SessionLinkRequest) => linkGuestSession({ ...frame, request }),
+  sessionUnlink: (request: SessionUnlinkRequest) => unlinkGuestSession({ ...frame, request }),
+});
 
 type PromptGuestPlan =
   | { ok: false; code: HostRequestErrorCode; message: string; toastKey: I18nKey }
@@ -285,7 +398,7 @@ export const promptGuestSession = async (args: {
     args.compose(plan.text, 'replace');
     return { ok: true, result: { sent: 'skipped' } };
   }
-  const sent = await sendGuestFirstMessage(plan.sessionId, plan.directory, plan.text);
+  const sent = await sendGuestFirstMessage(plan.sessionId, plan.directory, plan.text, captureGuestPromptSelection(plan.sessionId, plan.directory));
   if (sent === 'no-model') {
     toast.error(args.t('contextPanel.plugin.prompt.noModel'));
   } else if (sent === 'failed') {
@@ -296,6 +409,7 @@ export const promptGuestSession = async (args: {
 
 export const startGuestSession = async (args: {
   request: StartSessionRequest;
+  extension: GuestLinkExtension;
   directory: string | null;
   t: TranslateFn;
   assertAuthorized: () => void;
@@ -336,17 +450,17 @@ export const startGuestSession = async (args: {
     return { directory: latest.path, name: latest.name ?? latest.label, branch: latest.branch,
       status: latest.worktreeStatus === 'not-a-repo' ? 'invalid' : latest.worktreeStatus ?? 'ready' };
   };
-  const createTargetSession = async (title: string, directory: string): Promise<CreatedSession | null> => {
+  const createTargetSession = async (title: string, requestedDirectory: string): Promise<CreatedSession | null> => {
+    let directory = requestedDirectory;
     if (metadata && project) {
       failure = 'bootstrap-failed';
       const wait = await getWorktreeSetupWaitEnabled(project);
       assertCurrent();
       if (wait) await waitForWorktreeBootstrap(metadata.path);
+      directory = await resolveWorktreeStartDirectory(project, metadata.path);
     }
     assertCurrent();
     failure = 'session-create-failed';
-    // v2 creates the session on a selection, so the first prompt runs on the
-    // model the extension asked for without a switch message in the transcript.
     const session = await sessionActions.createSession(
       title,
       directory,
@@ -366,7 +480,7 @@ export const startGuestSession = async (args: {
     if (metadata) {
       const latest = project ? guestProjectWorktrees(project.path).find((entry) => entry.path === metadata?.path) : undefined;
       metadata = { ...metadata, worktreeStatus: latest?.worktreeStatus ?? metadata.worktreeStatus };
-      useSessionUIStore.getState().setWorktreeMetadata(session.id, metadata);
+      useSessionUIStore.getState().setWorktreeMetadata(session.id, metadata, createdDirectory);
     }
     return { id: session.id, directory: createdDirectory };
   };
@@ -392,7 +506,8 @@ export const startGuestSession = async (args: {
       },
       setLinkedIssue: async (sessionId, directory, issue) => {
         assertCurrent();
-        await sessionActions.setLinkedIssue(sessionId, directory, issue, true).catch(() => { linked = false; });
+        await mutateGuestSessionLinks({ extension: args.extension, sessionId, directory }, { operation: 'link', entry: issue })
+          .catch(() => { linked = false; });
         assertCurrent();
       },
       sendFirstMessage: (sessionId, directory, text) => {

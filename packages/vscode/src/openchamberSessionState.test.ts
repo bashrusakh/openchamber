@@ -8,6 +8,7 @@ import {
   isSessionRecordPath,
   mergeMetadataPatch,
   overlaySessionResponseBody,
+  type SessionArchiveOnOpenCode,
   type SessionMetadata,
   type SessionMetadataOnOpenCode,
   type SessionStateFs,
@@ -59,43 +60,158 @@ const createMemoryFs = (initial: Record<string, string> = {}) => {
 };
 
 describe('openchamber session state store', () => {
-  it('archives and unarchives a batch and reads the flags back from disk', async () => {
+  it('rejects a stale metadata update without erasing a concurrent pin', async () => {
+    const memory = createMemoryFs();
+    const store = createSessionStateStore({ dataDir: '/data', fsPromises: memory.fsPromises });
+    const old = { openchamber: { context_obligatory_messages: [{ id: 'old' }] } };
+    const newer = { openchamber: { context_obligatory_messages: [{ id: 'old' }, { id: 'new' }] } };
+    const { openCode, sessions } = createFakeOpenCode({ ses_a: newer });
+
+    const result = await store.compareAndSetMetadata('ses_a', old, { openchamber: { context_obligatory_messages: [{ id: 'copy' }] } }, openCode);
+
+    assert.deepEqual(result, { metadata: newer, conflict: true });
+    assert.deepEqual(sessions.get('ses_a'), newer);
+  });
+
+  it('serializes concurrent conditional metadata writes for one session', async () => {
+    const memory = createMemoryFs();
+    const store = createSessionStateStore({ dataDir: '/data', fsPromises: memory.fsPromises });
+    const { openCode, sessions } = createFakeOpenCode({ ses_a: { initial: true } });
+    const [first, second] = await Promise.all([
+      store.compareAndSetMetadata('ses_a', { initial: true }, { first: true }, openCode),
+      store.compareAndSetMetadata('ses_a', { initial: true }, { second: true }, openCode),
+    ]);
+    assert.equal(first.conflict, false);
+    assert.equal(second.conflict, true);
+    assert.deepEqual(second.metadata, { initial: true, first: true });
+    assert.deepEqual(sessions.get('ses_a'), { initial: true, first: true });
+  });
+
+  it('creates the unread baseline once and reads it back, sharing the web server file', async () => {
     const memory = createMemoryFs();
     const store = createSessionStateStore({ dataDir: '/data', fsPromises: memory.fsPromises, now: () => 1000 });
+    assert.equal(await store.readUnreadBaseline(), 1000);
+    assert.equal(memory.files.get(dataFile('sessions-unread.json')), JSON.stringify({ since: 1000 }));
+    const later = createSessionStateStore({ dataDir: '/data', fsPromises: memory.fsPromises, now: () => 9000 });
+    assert.equal(await later.readUnreadBaseline(), 1000);
+  });
 
-    assert.deepEqual(await store.archive(['ses_a', 'ses_b', 'ses_a'], null), {
-      archived: [{ id: 'ses_a', archivedAt: 1000 }, { id: 'ses_b', archivedAt: 1000 }],
-      failedIds: [],
+  it('leaves an unreadable unread baseline alone', async () => {
+    const memory = createMemoryFs({ [dataFile('sessions-unread.json')]: '{ broken' });
+    const store = createSessionStateStore({ dataDir: '/data', fsPromises: memory.fsPromises, now: () => 9000 });
+    const warn = console.warn;
+    console.warn = () => undefined;
+    try {
+      assert.equal(await store.readUnreadBaseline(), null);
+    } finally {
+      console.warn = warn;
+    }
+    assert.equal(memory.files.get(dataFile('sessions-unread.json')), '{ broken');
+  });
+
+  /** OpenCode's archive route; ids in `refused` answer an error. */
+  const fakeArchive = ({ refused = [] as string[], archived = {} as Record<string, number | null> } = {}) => {
+    const calls: Array<[string, boolean]> = [];
+    const removed: Array<[string, string | undefined]> = [];
+    const stopped: string[] = [];
+    const state = { ...archived };
+    const openCode: SessionArchiveOnOpenCode = {
+      setArchived: async (sessionID, archive) => {
+        calls.push([sessionID, archive]);
+        if (refused.includes(sessionID)) throw Object.assign(new Error('missing'), { name: 'SessionNotFoundError' });
+        await Promise.resolve();
+        state[sessionID] = archive ? 1000 : null;
+      },
+      readArchivedAt: async (sessionID) => (sessionID in state ? state[sessionID] : undefined),
+      remove: async (sessionID, directory) => {
+        if (!(sessionID in state)) return 'missing';
+        removed.push([sessionID, directory]);
+        delete state[sessionID];
+        return 'removed';
+      },
+      stopShells: (sessionID) => { stopped.push(sessionID); },
+    };
+    return { openCode, calls, removed, state, stopped };
+  };
+
+  it('deletes a session only while it is still archived before the cutoff, after a restore queued ahead of it', async () => {
+    // ses_legacy is archived only in the file an older version left.
+    const memory = createMemoryFs({ [dataFile('sessions-archive.json')]: JSON.stringify({ ses_legacy: 100 }) });
+    const store = createSessionStateStore({ dataDir: '/data', fsPromises: memory.fsPromises, now: () => 1000 });
+    // More sessions than the restore sends at once; the one a delete races is last.
+    const others = ['ses_r1', 'ses_r2', 'ses_r3', 'ses_r4', 'ses_r5', 'ses_r6'];
+    const { openCode, removed, state } = fakeArchive({
+      archived: { ...Object.fromEntries(others.map((id) => [id, 100])), ses_old: 100, ses_restored: 100, ses_recent: 900, ses_active: null, ses_legacy: null },
     });
-    assert.deepEqual(await store.readArchived(), { ses_a: 1000, ses_b: 1000 });
-    assert.equal(memory.files.has(store.archivePath), true);
-    // Every write went through a temp file that was renamed into place.
-    assert.equal(memory.writes.every((filePath) => filePath.endsWith('.tmp')), true);
 
-    assert.deepEqual(await store.unarchive(['ses_a']), { restored: [{ id: 'ses_a', archivedAt: null }], failedIds: [] });
-    // The unarchive stays on file: it overrides an archived stamp OpenCode may still carry.
-    assert.deepEqual(await store.readArchived(), { ses_a: null, ses_b: 1000 });
+    const restore = store.unarchive([...others, 'ses_restored'], openCode);
+    const outcomes = await Promise.all(['ses_old', 'ses_restored', 'ses_recent', 'ses_active', 'ses_legacy', 'ses_gone']
+      .map((id) => store.deleteIfArchivedBefore(id, 500, '/repo', openCode)));
+    await restore;
+
+    assert.deepEqual(outcomes, ['deleted', 'kept', 'kept', 'kept', 'deleted', 'missing']);
+    assert.deepEqual(removed.sort(), [['ses_legacy', '/repo'], ['ses_old', '/repo']]);
+    assert.deepEqual(Object.keys(state).sort(), ['ses_active', 'ses_r1', 'ses_r2', 'ses_r3', 'ses_r4', 'ses_r5', 'ses_r6', 'ses_recent', 'ses_restored']);
+    assert.deepEqual(await store.readArchived(), {});
   });
 
-  it('keeps a change another process made between two of its own writes', async () => {
-    const memory = createMemoryFs();
-    const store = createSessionStateStore({ dataDir: '/data', fsPromises: memory.fsPromises, now: () => 1000 });
-    await store.archive(['ses_a']);
-    // The desktop app archives ses_c in the same file.
-    memory.files.set(store.archivePath, JSON.stringify({ ses_a: 1000, ses_c: 2000 }));
-
-    await store.archive(['ses_b']);
-
-    assert.deepEqual(await store.readArchived(), { ses_a: 1000, ses_b: 1000, ses_c: 2000 });
-  });
-
-  it('reports every id as failed when the archive file cannot be read', async () => {
+  it('keeps a session whose archive file cannot be read', async () => {
     const memory = createMemoryFs();
     memory.fsPromises.readFile = async () => { throw new Error('EACCES'); };
-    const store = createSessionStateStore({ dataDir: '/data', fsPromises: memory.fsPromises });
+    const store = createSessionStateStore({ dataDir: '/data', fsPromises: memory.fsPromises, now: () => 1000 });
+    const { openCode, removed } = fakeArchive({ archived: { ses_old: 100 } });
+    const warn = console.warn;
+    console.warn = () => undefined;
+    try {
+      await assert.rejects(store.deleteIfArchivedBefore('ses_old', 500, undefined, openCode), /could not be read/);
+    } finally {
+      console.warn = warn;
+    }
+    assert.deepEqual(removed, []);
+  });
 
-    assert.deepEqual(await store.archive(['ses_a']), { archived: [], failedIds: ['ses_a'] });
-    assert.equal(await store.readArchived(), null);
+  it('archives and restores on OpenCode, reports what it refused, stops the commands of what it archived, and writes no file', async () => {
+    const memory = createMemoryFs();
+    const store = createSessionStateStore({ dataDir: '/data', fsPromises: memory.fsPromises, now: () => 1000 });
+    const { openCode, calls, stopped } = fakeArchive({ refused: ['ses_missing'] });
+
+    assert.deepEqual(await store.archive(['ses_a', 'ses_missing', 'ses_a'], null, openCode), {
+      archived: [{ id: 'ses_a', archivedAt: 1000 }],
+      failedIds: ['ses_missing'],
+    });
+    assert.deepEqual(await store.unarchive(['ses_a'], openCode), { restored: [{ id: 'ses_a', archivedAt: null }], failedIds: [] });
+    assert.deepEqual(calls, [['ses_a', true], ['ses_missing', true], ['ses_a', false]]);
+    assert.deepEqual(stopped, ['ses_a']);
+    assert.deepEqual(memory.writes, []);
+  });
+
+  it('drops the entry of a session OpenCode now holds, and writes nothing when there is none', async () => {
+    const memory = createMemoryFs({ [dataFile('sessions-archive.json')]: JSON.stringify({ ses_a: 500, ses_c: 2000 }) });
+    const store = createSessionStateStore({ dataDir: '/data', fsPromises: memory.fsPromises, now: () => 1000 });
+    const { openCode } = fakeArchive();
+
+    await store.unarchive(['ses_a'], openCode);
+    assert.deepEqual(await store.readArchived(), { ses_c: 2000 });
+    const writes = memory.writes.length;
+    await store.archive(['ses_b'], null, openCode);
+    assert.equal(memory.writes.length, writes);
+  });
+
+  it('keeps OpenCode changes when the archive file cannot be read', async () => {
+    const memory = createMemoryFs();
+    memory.fsPromises.readFile = async () => { throw new Error('EACCES'); };
+    const store = createSessionStateStore({ dataDir: '/data', fsPromises: memory.fsPromises, now: () => 1000 });
+    const { openCode } = fakeArchive({ refused: ['ses_down'] });
+    const warn = console.warn;
+    console.warn = () => undefined;
+    try {
+      assert.deepEqual(await store.archive(['ses_a', 'ses_down'], null, openCode), {
+        archived: [{ id: 'ses_a', archivedAt: 1000 }],
+        failedIds: ['ses_down'],
+      });
+    } finally {
+      console.warn = warn;
+    }
     assert.deepEqual(memory.writes, []);
   });
 
@@ -173,6 +289,21 @@ describe('overlaySessionResponseBody', () => {
     });
     assert.deepEqual(overlaySessionResponseBody({ data: { id: 'ses_a', time: {} } }, archived, null), {
       data: { id: 'ses_a', time: { archived: 1234 } },
+    });
+  });
+
+  it('serves turns that ended before the unread baseline as seen', () => {
+    const list: JsonValue = {
+      data: [
+        { id: 'ses_old', time: { created: 1, idle: 100 } },
+        { id: 'ses_new', time: { created: 1, idle: 900, viewed: 50 } },
+      ],
+    };
+    assert.deepEqual(overlaySessionResponseBody(list, null, null, 500), {
+      data: [
+        { id: 'ses_old', time: { created: 1, idle: 100, viewed: 100 } },
+        { id: 'ses_new', time: { created: 1, idle: 900, viewed: 50 } },
+      ],
     });
   });
 

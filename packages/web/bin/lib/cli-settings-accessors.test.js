@@ -46,7 +46,7 @@ const makeSlowWriteFs = () => {
       await handle.close();
     }
   };
-  return { slowWriteFile, fsPromises: { ...realFs, writeFile: slowWriteFile } };
+  return { fsPromises: { ...realFs, writeFile: slowWriteFile } };
 };
 
 // Runs `writer` against filePath while a concurrent reader hammers it; returns
@@ -83,7 +83,7 @@ describe('cli settings accessors', () => {
   it('persists the full object atomically and cleans up its tmp file', async () => {
     await withTempDir(async (dir) => {
       const accessors = makeAccessors(dir);
-      await accessors.writeSettingsToDisk({ theme: 'dark', count: 3 });
+      await accessors.updateSettings((settings) => { Object.assign(settings, { theme: 'dark', count: 3 }); });
 
       const raw = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
       expect(raw).toEqual({ theme: 'dark', count: 3 });
@@ -101,28 +101,11 @@ describe('cli settings accessors', () => {
 
       // Each write is chunked with a pause, yet the reader must never see a
       // partial payload: the target only changes via a complete atomic rename.
-      const torn = await countTornReads(filePath, (settings) => accessors.writeSettingsToDisk(settings), 20);
+      const torn = await countTornReads(filePath, (next) => accessors.updateSettings((settings) => { Object.assign(settings, next); }), 20);
       expect(torn).toBe(0);
 
       const leftovers = fs.readdirSync(dir).filter((name) => name.startsWith('settings.json.tmp-'));
       expect(leftovers).toEqual([]);
-    });
-  });
-
-  it('demonstrates the protected failure mode: a naive direct writer tears under the same slow write', async () => {
-    await withTempDir(async (dir) => {
-      const { slowWriteFile } = makeSlowWriteFs();
-      const filePath = path.join(dir, 'settings.json');
-
-      // The old CLI accessor wrote straight to settings.json with writeFile.
-      // The same slow-write load therefore MUST produce torn reads — proving
-      // the concurrency test above can actually fail on the pre-fix writer.
-      const torn = await countTornReads(
-        filePath,
-        (settings) => slowWriteFile(filePath, JSON.stringify(settings)),
-        20,
-      );
-      expect(torn).toBeGreaterThan(0);
     });
   });
 

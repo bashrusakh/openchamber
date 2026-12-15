@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createNotificationTemplateRuntime } from './template-runtime.js';
@@ -51,6 +55,14 @@ describe('notification template message extraction', () => {
     })).toBe('final answer');
   });
 
+  // See issue #7651: a cut before formatting left a long code block open, so the notification showed code.
+  it('reads the whole reply so a notification cuts only its plain text', () => {
+    const runtime = createRuntime();
+    const reply = `Intro.\n\n\`\`\`py\n${'value_x = 1\n'.repeat(200)}\`\`\`\n\nAll tests pass.`;
+
+    expect(runtime.extractLastMessageText({ properties: { info: { parts: [{ type: 'text', text: reply }] } } })).toBe(reply);
+  });
+
   it('ignores untyped parts even when they contain text', () => {
     const runtime = createRuntime();
 
@@ -65,6 +77,16 @@ describe('notification template message extraction', () => {
         },
       },
     })).toBe('typed final answer');
+  });
+
+  it('preserves unchecked fields beside a checked text field', () => {
+    const runtime = createRuntime();
+
+    expect(runtime.extractTextFromParts([
+      { type: 'text', text: 7, content: 'fallback' },
+      { type: 'text', text: '', content: 'content' },
+      { type: 'text', text: 'text', content: { unchecked: true } },
+    ])).toBe('7\ncontent\ntext');
   });
 
   it('excludes reasoning parts when fetching assistant messages', async () => {
@@ -112,5 +134,186 @@ describe('notification template session info', () => {
 
     expect(seenHeaders[0]).toMatchObject({ Authorization: 'Basic dGVzdDp0ZXN0' });
     expect(variables.session_name).toBe('Nightly cleanup');
+  });
+
+  it('passes an event title through without promising a string', async () => {
+    const runtime = createRuntime();
+    const variables = await runtime.buildTemplateVariables({ properties: { sessionTitle: { unchecked: true } } });
+
+    expect(variables.session_name).toEqual({ unchecked: true });
+    expect(runtime.resolveNotificationTemplate('{session_name}', variables)).toBe('[object Object]');
+  });
+
+  it('keeps inherited template-variable lookups and invalid-template fallbacks', async () => {
+    const runtime = createRuntime();
+    const variables = await runtime.buildTemplateVariables({});
+
+    expect(runtime.resolveNotificationTemplate('{constructor}', variables)).toBe(String(Object));
+    expect(runtime.resolveNotificationTemplate(7, variables)).toBe('');
+    expect(runtime.shouldApplyResolvedTemplateMessage(7, 'resolved', variables)).toBe(true);
+    expect(runtime.shouldApplyResolvedTemplateMessage('{last_message}', 'resolved', variables)).toBe(false);
+  });
+});
+
+describe('notification template project of the session', () => {
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const settings = {
+    activeProjectId: 'open',
+    projects: [
+      { id: 'open', label: 'dotfiles', path: '/work/dotfiles' },
+      { id: 'own', label: 'opencode-claude', path: '/work/opencode-claude' },
+    ],
+  };
+  // What runtime.js builds from `session.idle`: no location on the event.
+  const turnEnded = { properties: { sessionTitle: 'Fix login', turnEnded: true, info: { sessionID: 'ses_1', role: 'assistant', finish: 'stop' } } };
+
+  it('names the session\'s project, not the one open in the UI, when a turn ends', async () => {
+    globalThis.fetch = vi.fn(async () => Response.json({ id: 'ses_1', title: 'Fix login', location: { directory: '/work/opencode-claude' } }));
+    const runtime = createRuntime(settings);
+
+    const variables = await runtime.buildTemplateVariables(turnEnded, 'ses_1');
+
+    expect(variables.project_name).toBe('opencode-claude');
+    expect(variables.worktree).toBe('/work/opencode-claude');
+  });
+
+  it('reads the session\'s project through the host source runtime.js passes', async () => {
+    globalThis.fetch = vi.fn(async () => Response.json({ id: 'ses_1', title: 'Fix login', location: { directory: '/work/opencode-claude' } }));
+    const runtime = createRuntime(settings);
+    // runtime.js builds its own source for the host; it is not this runtime's internal one.
+    const source = {
+      buildOpenCodeUrl: (path) => path,
+      getOpenCodeAuthHeaders: () => ({}),
+      fetchImpl: (...args) => globalThis.fetch(...args),
+    };
+
+    const variables = await runtime.buildTemplateVariables(turnEnded, 'ses_1', source);
+
+    expect(variables.project_name).toBe('opencode-claude');
+    expect(variables.worktree).toBe('/work/opencode-claude');
+  });
+
+  it('takes the directory the event names without reading the session', async () => {
+    globalThis.fetch = vi.fn();
+    const runtime = createRuntime(settings);
+
+    const variables = await runtime.buildTemplateVariables({ properties: { ...turnEnded.properties, directory: '/work/opencode-claude' } }, 'ses_1');
+
+    expect(variables.project_name).toBe('opencode-claude');
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  const createRuntimeWith = (deps) => createNotificationTemplateRuntime({
+    readSettingsFromDisk: async () => settings,
+    persistSettings: vi.fn(async () => {}),
+    buildOpenCodeUrl: (path) => path,
+    getOpenCodeAuthHeaders: () => ({}),
+    resolveGitBinaryForSpawn: () => 'git',
+    ...deps,
+  });
+  const turnEndedIn = (directory) => ({ properties: { ...turnEnded.properties, directory } });
+
+  it('names the project of a worktree the session runs in, and keeps the worktree as {worktree}', async () => {
+    const resolvePrimaryWorktreeRoot = vi.fn(async () => ({ root: '/work/opencode-claude' }));
+    const runtime = createRuntimeWith({ resolvePrimaryWorktreeRoot });
+
+    const variables = await runtime.buildTemplateVariables(turnEndedIn('/data/worktrees/fix-login'), 'ses_1');
+
+    expect(resolvePrimaryWorktreeRoot).toHaveBeenCalledWith('/data/worktrees/fix-login');
+    expect(variables.project_name).toBe('opencode-claude');
+    expect(variables.worktree).toBe('/data/worktrees/fix-login');
+  });
+
+  it.skipIf(process.platform === 'win32')('reads {branch} through a Git override whose path has a space', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-template-git-'));
+    try {
+      const repository = path.join(root, 'repo');
+      fs.mkdirSync(repository);
+      execFileSync('git', ['init', '-q', '-b', 'feature/x'], { cwd: repository });
+      execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: repository });
+      const wrapper = path.join(root, 'Git App', 'git');
+      fs.mkdirSync(path.dirname(wrapper));
+      fs.writeFileSync(wrapper, '#!/bin/sh\nexec git "$@"\n', { mode: 0o755 });
+      const runtime = createRuntimeWith({
+        resolveGitBinaryForSpawn: () => wrapper,
+        resolvePrimaryWorktreeRoot: async (directory) => ({ root: directory }),
+      });
+
+      const variables = await runtime.buildTemplateVariables(turnEndedIn(repository), 'ses_1');
+
+      expect(variables.branch).toBe('feature/x');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('names a directory registered as a project by that project without asking git', async () => {
+    const resolvePrimaryWorktreeRoot = vi.fn();
+    const runtime = createRuntimeWith({ resolvePrimaryWorktreeRoot });
+
+    const variables = await runtime.buildTemplateVariables(turnEndedIn('/work/dotfiles'), 'ses_1');
+
+    expect(variables.project_name).toBe('dotfiles');
+    expect(resolvePrimaryWorktreeRoot).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the folder name for a directory outside every project', async () => {
+    const runtime = createRuntimeWith({ resolvePrimaryWorktreeRoot: async (directory) => ({ root: directory }) });
+
+    const variables = await runtime.buildTemplateVariables(turnEndedIn('/tmp/scratch'), 'ses_1');
+
+    expect(variables.project_name).toBe('scratch');
+  });
+
+  it('names a standalone chat Chats', async () => {
+    const resolvePrimaryWorktreeRoot = vi.fn();
+    const runtime = createRuntimeWith({ resolvePrimaryWorktreeRoot, chatRoots: ['/data/chats'] });
+
+    const variables = await runtime.buildTemplateVariables(turnEndedIn('/data/chats/session-7bdcaff2'), 'ses_1');
+
+    expect(variables.project_name).toBe('Chats');
+    expect(variables.worktree).toBe('/data/chats/session-7bdcaff2');
+    expect(resolvePrimaryWorktreeRoot).not.toHaveBeenCalled();
+  });
+});
+
+describe('notification template session info for a chat of an isolated space', () => {
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const spaceSource = (title) => ({
+    buildOpenCodeUrl: (path) => `http://space${path}`,
+    getOpenCodeAuthHeaders: () => ({}),
+    fetchImpl: vi.fn(async () => Response.json({ data: { id: 'ses_1', title } })),
+    isSpace: true,
+  });
+  const renamed = (title) => ({ type: 'session.updated', properties: { info: { id: 'ses_1', title } } });
+
+  it('never lets a space\'s event name a host chat', async () => {
+    globalThis.fetch = vi.fn(async () => Response.json({ id: 'ses_1', title: 'Host chat' }));
+    const runtime = createRuntime();
+
+    runtime.maybeCacheSessionInfoFromEvent(renamed('Claimed by a space'), { spaceId: 'space1' });
+    const variables = await runtime.buildTemplateVariables({ properties: { info: {} } }, 'ses_1');
+
+    expect(variables.session_name).toBe('Host chat');
+  });
+
+  it('reads a space\'s chat inside the space, past what the host knows', async () => {
+    globalThis.fetch = vi.fn(async () => Response.json({ id: 'ses_1', title: 'Host chat' }));
+    const runtime = createRuntime();
+    runtime.maybeCacheSessionInfoFromEvent(renamed('Host chat'));
+    const source = spaceSource('Space chat');
+
+    const variables = await runtime.buildTemplateVariables({ properties: { info: {} } }, 'ses_1', source);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    const again = await runtime.buildTemplateVariables({ properties: { info: {} } }, 'ses_1');
+
+    expect(variables.session_name).toBe('Space chat');
+    expect(again.session_name).toBe('Host chat');
   });
 });

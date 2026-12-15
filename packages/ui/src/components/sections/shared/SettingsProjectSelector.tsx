@@ -9,51 +9,42 @@ import {
 import { ProjectLabel, ProjectPickerSheet } from '@/components/chat/composer/ui/DraftTargetSelectors';
 import { useProjectsStore } from '@/stores/useProjectsStore';
 import { useUIStore } from '@/stores/useUIStore';
-import { useSettingsDirectory } from '@/hooks/useSettingsDirectory';
+import { SettingsTargetAreaContext, SettingsTargetSelection, useSettingsTarget } from '@/lib/settings/machine-target';
+import { locationOf } from '@/lib/locations/location';
+import { useNodesStore } from '@/lib/locations/nodes-store';
 import { dropdownTriggerVariants } from '@/components/ui/dropdown-trigger';
 import { useThemeSystem } from '@/contexts/useThemeSystem';
 import { Icon } from '@/components/icon/Icon';
 import { isVSCodeRuntime } from '@/lib/desktop';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/lib/i18n';
-import type { ProjectEntry } from '@/lib/api/types';
-
-/** Settings sections list projects alphabetically, unlike the sidebar's manual order. */
-const sortSettingsProjects = (projects: ProjectEntry[]): ProjectEntry[] => {
-  return [...projects].sort((a, b) => (a.label || a.path).localeCompare(b.label || b.path));
-};
+import { useProjectsInSidebarOrder } from '@/components/session/sidebar/list/useProjectsInSidebarOrder';
 
 export const SettingsProjectSelector: React.FC<{ className?: string }> = ({ className }) => {
   const { t } = useI18n();
   const { currentTheme } = useThemeSystem();
   const isMobile = useUIStore((state) => state.isMobile);
   const [sheetOpen, setSheetOpen] = React.useState(false);
-  const projects = useProjectsStore((state) => state.projects);
-  // Settings-only selection. Picking a project here used to call
-  // `setActiveProject`, which relocates the chat, the session list and the file
-  // tree; reading another project's configuration must not move the app.
-  const settingsDirectory = useSettingsDirectory();
-  const setSettingsProjectPath = useUIStore((state) => state.setSettingsProjectPath);
+  const sortedProjects = useProjectsInSidebarOrder(useProjectsStore((state) => state.projects));
+  const area = React.useContext(SettingsTargetAreaContext);
+  const target = useSettingsTarget(area);
+  const node = useNodesStore((state) => target.machine ? state.nodes.get(target.machine) : null);
+  const select = React.useContext(SettingsTargetSelection);
+  if (isVSCodeRuntime() || (!target.directories.length && !target.directory)) return null;
 
-  const isVSCode = React.useMemo(() => isVSCodeRuntime(), []);
-
-  const sortedProjects = React.useMemo(() => sortSettingsProjects(projects), [projects]);
-
-  const activeProject = React.useMemo(() => {
-    return sortedProjects.find((p) => p.path === settingsDirectory) ?? sortedProjects[0] ?? null;
-  }, [settingsDirectory, sortedProjects]);
-
-  if (isVSCode || !activeProject) {
-    return null;
-  }
-
-  const handleSelect = (projectId: string) => {
-    const project = sortedProjects.find((entry) => entry.id === projectId);
-    if (project) setSettingsProjectPath(project.path);
+  const checkout = (path: string) => ({
+    id: path, path, label: node?.projects.find((project) => project.directory === path)?.name || locationOf(path).path,
+  });
+  const global = { id: 'machine-only', path: '', label: t('settings.common.scope.global') };
+  const projects = [global, ...(target.machine
+    ? [...new Set(target.directories)].map(checkout)
+    : sortedProjects.filter((project) => locationOf(project.path).kind === 'local'))];
+  const activeProject = target.directory ? projects.find((p) => p.path === target.directory) ?? checkout(target.directory) : global;
+  const handleSelect = (id: string) => {
+    const project = projects.find((entry) => entry.id === id);
+    if (project) select?.(area, target.machine, project.path || null);
   };
 
-  // Mobile reuses the composer's bottom-sheet project picker: a select popup
-  // over a phone viewport cannot scroll far enough for long project lists.
   if (isMobile) {
     return (
       <>
@@ -79,7 +70,7 @@ export const SettingsProjectSelector: React.FC<{ className?: string }> = ({ clas
         <ProjectPickerSheet
           open={sheetOpen}
           onClose={() => setSheetOpen(false)}
-          projects={sortedProjects}
+          projects={projects}
           selectedProjectId={activeProject.id}
           onSelectProject={handleSelect}
           theme={currentTheme}
@@ -109,7 +100,7 @@ export const SettingsProjectSelector: React.FC<{ className?: string }> = ({ clas
           </SelectValue>
         </SelectTrigger>
         <SelectContent fitContent>
-          {sortedProjects.map((project) => (
+          {projects.map((project) => (
             <SelectItem key={project.id} value={project.id} className="max-w-[24rem] truncate">
               <ProjectLabel project={project} theme={currentTheme} />
             </SelectItem>

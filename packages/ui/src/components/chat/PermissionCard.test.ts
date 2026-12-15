@@ -2,7 +2,8 @@ import { describe, expect, test } from 'bun:test';
 
 import { getVisiblePermissionPatterns } from './permissionCardPatterns';
 import { permissionFilePreviewsSchema } from './permissionFilePreviews';
-import { canSavePermission, describeSavePatterns, permissionSummaryMetadataSchema, summarizePermission } from './permissionSummary';
+import type { Part, ToolPart } from '@/lib/opencode/model';
+import { canSavePermission, describeSavePatterns, permissionSummaryMetadataSchema, shellCommandOfCall, summarizePermission } from './permissionSummary';
 import { permissionShortcutReply } from './usePermissionResponse';
 
 describe('permission file previews', () => {
@@ -38,6 +39,18 @@ describe('getVisiblePermissionPatterns', () => {
 
     expect(getVisiblePermissionPatterns(['bunx eslint *', command], command)).toEqual(['bunx eslint *']);
   });
+
+  test('omits subcommand patterns already contained in a multiline or piped command', () => {
+    const command = "python3 - <<'PY' 2>&1 | head -20\nimport sys\nprint(sys.version)\nPY";
+
+    expect(getVisiblePermissionPatterns(["python3 - <<'PY' 2>&1", 'head -20'], command)).toEqual([]);
+  });
+
+  test('keeps a pattern that only appears inside a quoted argument', () => {
+    const command = "printf '%s\\n' 'echo from hook'";
+
+    expect(getVisiblePermissionPatterns(['echo from hook'], command)).toEqual(['echo from hook']);
+  });
 });
 
 describe('summarizePermission', () => {
@@ -49,6 +62,11 @@ describe('summarizePermission', () => {
     expect(summary.metadataExplained).toBe(true);
   });
 
+  test('names an any-folder request in words instead of a bare "*"', () => {
+    const summary = summarizePermission('external_directory', ['*'], permissionSummaryMetadataSchema.parse(undefined), false);
+    expect(summary.targets).toEqual([{ value: '*', isPath: false, labelKey: 'chat.permissionCard.summary.anyFolderOutsideProject' }]);
+  });
+
   test('keeps the raw details available for tools it cannot explain', () => {
     const summary = summarizePermission('linear_create_issue', ['*'], permissionSummaryMetadataSchema.parse({ title: 'x' }), true);
     expect(summary).toEqual({ titleKey: 'chat.permissionCard.summary.tool', tool: 'linear_create_issue', targets: [], metadataExplained: false });
@@ -57,6 +75,26 @@ describe('summarizePermission', () => {
   test('reports a search scope and ignores malformed metadata', () => {
     expect(summarizePermission('grep', ['TODO'], permissionSummaryMetadataSchema.parse({ path: 'src' }), true).scope).toBe('src');
     expect(summarizePermission('glob', ['*.ts'], permissionSummaryMetadataSchema.parse({ path: 42 }), true).scope).toBeUndefined();
+  });
+});
+
+describe('shellCommandOfCall', () => {
+  const toolPart = (callID: string, tool: string, input: ToolPart['state']['input']): Part => ({
+    id: callID, sessionID: 'ses_1', messageID: 'msg_1', type: 'tool', callID, tool,
+    state: { status: 'running', input, time: { start: 1 } },
+  });
+
+  test('finds the command of the shell call that raised the request', () => {
+    const parts = [toolPart('call_1', 'read', { filePath: '/etc/hosts' }), toolPart('call_2', 'shell', { command: 'find ~/Library/Logs -name "*.log' })];
+    expect(shellCommandOfCall(parts, 'call_2')).toBe('find ~/Library/Logs -name "*.log');
+  });
+
+  // undefined sends the card to read the message from OpenCode; null settles it without a command.
+  test('tells a call that is not loaded yet from one that has no shell command', () => {
+    expect(shellCommandOfCall(undefined, 'call_2')).toBeUndefined();
+    expect(shellCommandOfCall([toolPart('call_1', 'shell', { command: 'ls' })], 'call_2')).toBeUndefined();
+    expect(shellCommandOfCall([toolPart('call_1', 'read', { command: 'ls' })], 'call_1')).toBeNull();
+    expect(shellCommandOfCall([toolPart('call_1', 'shell', { command: '  ' })], 'call_1')).toBeNull();
   });
 });
 
@@ -77,7 +115,10 @@ describe('always allow without anything to save', () => {
     expect(canSavePermission(['git *'])).toBe(true);
   });
 
-  const press = (key: string, shiftKey = false) => ({ key, shiftKey, altKey: true, metaKey: false, ctrlKey: false });
+  // SAFETY: shortcut matching reads only the fields set here.
+  const press = (key: string, shiftKey = false, modifiers: Partial<KeyboardEvent> = {}) => ({
+    key, code: key, shiftKey, altKey: true, metaKey: false, ctrlKey: false, ...modifiers,
+  }) as KeyboardEvent;
 
   test('Alt+Shift+Enter sends nothing when there is nothing to save', () => {
     expect(permissionShortcutReply(press('Enter', true), false)).toBeNull();
@@ -88,7 +129,14 @@ describe('always allow without anything to save', () => {
   test('Alt+Shift+Enter still answers always when there is something to save', () => {
     expect(permissionShortcutReply(press('Enter', true), true)).toBe('always');
     expect(permissionShortcutReply(press('Enter'), true)).toBe('once');
-    expect(permissionShortcutReply({ ...press('Enter'), altKey: false }, true)).toBeNull();
-    expect(permissionShortcutReply({ ...press('Enter'), metaKey: true }, true)).toBeNull();
+    expect(permissionShortcutReply(press('Enter', false, { altKey: false }), true)).toBeNull();
+    expect(permissionShortcutReply(press('Enter', false, { metaKey: true }), true)).toBeNull();
+  });
+
+  test('rebinding moves the reply to the new key and frees the old one', () => {
+    const overrides = { permission_allow_once: 'alt+y', permission_deny: '__unassigned__' };
+    expect(permissionShortcutReply(press('y', false, { code: 'KeyY' }), false, overrides)).toBe('once');
+    expect(permissionShortcutReply(press('Enter'), false, overrides)).toBeNull();
+    expect(permissionShortcutReply(press('Backspace'), false, overrides)).toBeNull();
   });
 });

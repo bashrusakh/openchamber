@@ -4,18 +4,17 @@ import { Input } from '@/components/ui/input';
 import { toast } from '@/components/ui';
 import { ModelSelector } from '@/components/sections/agents/ModelSelector';
 import { AgentSelector } from '@/components/sections/commands/AgentSelector';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
+  SettingsCheckboxRow,
   SettingsFieldRow,
   SettingsSection,
-  SETTINGS_CUSTOM_TRIGGER_CLASS,
   SETTINGS_HELPER_CLASS,
-  SETTINGS_SELECT_ROW_TRIGGER_CLASS,
 } from '@/components/sections/shared/SettingsSection';
-import { selectProvidersForDirectory, useConfigStore } from '@/stores/useConfigStore';
-import { modelVariantNames } from '@/lib/modelVariants';
+import { selectIsModelMissingFromCatalog, useConfigStore } from '@/stores/useConfigStore';
+import { parseModelIdentifier } from '@/lib/modelIdentifier';
 import { isPrimaryMode } from '@/components/chat/mobileControlsUtils';
-import { updateSharedProjectSetup, type ProjectRef } from '@/lib/openchamberConfig';
+import { updateProjectSetup, updateSharedProjectSetup, type ProjectRef } from '@/lib/openchamberConfig';
+import { isVSCodeRuntime } from '@/lib/desktop';
 import { ensureSharedSetupTrusted, resetSharedSetupTrust } from '@/lib/sharedTrustConfirmation';
 import { useI18n } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
@@ -23,26 +22,23 @@ import { Icon } from '@/components/icon/Icon';
 import type { useProjectIdentityForm } from './useProjectIdentityForm';
 import type { ProjectSetupState } from './useProjectSetup';
 import { ProjectSetupUnavailable } from './ProjectSettingsBits';
+import { ProjectRepositorySection } from './ProjectRepositorySection';
 
 type ProjectIdentityFormState = ReturnType<typeof useProjectIdentityForm>;
 
-const NO_VARIANT_VALUE = '__default__';
-
-const formatVariantLabel = (variant: string): string => variant.charAt(0).toUpperCase() + variant.slice(1);
-
 const ChatDefaultsSection: React.FC<{ form: ProjectIdentityFormState }> = ({ form }) => {
   const { t } = useI18n();
-  const providers = useConfigStore((state) => selectProvidersForDirectory(state, form.project?.path));
   const { parsedDefaultModel, defaultVariant } = form;
-
-  const availableVariants = React.useMemo(() => {
-    const { providerId, modelId } = parsedDefaultModel;
-    if (!providerId || !modelId) return [];
-    const model = providers
-      .find((provider) => provider.id === providerId)
-      ?.models.find((entry) => entry.id === modelId);
-    return modelVariantNames(model);
-  }, [parsedDefaultModel, providers]);
+  const modelUnavailableNote = useConfigStore((state) => {
+    const directory = form.project?.path;
+    if (!selectIsModelMissingFromCatalog(state, directory, parsedDefaultModel.providerId, parsedDefaultModel.modelId)) return null;
+    const global = parseModelIdentifier(state.settingsDefaultModel);
+    const globalRuns = global !== null
+      && !selectIsModelMissingFromCatalog(state, directory, global.providerId, global.modelId);
+    return globalRuns
+      ? 'settings.projects.page.field.projectModelUnavailableUsesGlobal' as const
+      : 'settings.projects.page.field.projectModelUnavailable' as const;
+  });
 
   if (!form.project) return null;
 
@@ -50,7 +46,6 @@ const ChatDefaultsSection: React.FC<{ form: ProjectIdentityFormState }> = ({ for
     <SettingsSection
       title={t('settings.projects.page.section.chatDefaults')}
       info={t('settings.projects.page.section.chatDefaultsDescription')}
-      divider={false}
       contentClassName="space-y-0"
     >
       <SettingsFieldRow settingsItem="projects.default-agent" label={t('settings.projects.page.field.projectAgent')}>
@@ -59,49 +54,29 @@ const ChatDefaultsSection: React.FC<{ form: ProjectIdentityFormState }> = ({ for
           agentName={form.defaultAgent || ''}
           onChange={(agentName) => form.setDefaultAgent(agentName || undefined)}
           filter={(agent) => isPrimaryMode(agent.mode)}
-          className={SETTINGS_CUSTOM_TRIGGER_CLASS}
         />
       </SettingsFieldRow>
 
-      <SettingsFieldRow settingsItem="projects.default-model" label={t('settings.projects.page.field.projectModel')}>
+      <SettingsFieldRow
+        settingsItem="projects.default-model"
+        label={t('settings.projects.page.field.projectModel')}
+        description={modelUnavailableNote
+          ? <span className="text-[var(--status-warning)]">{t(modelUnavailableNote)}</span>
+          : undefined}
+      >
         <ModelSelector
           directory={form.project.path}
           providerId={parsedDefaultModel.providerId}
           modelId={parsedDefaultModel.modelId}
           onChange={form.handleDefaultModelChange}
-          className={SETTINGS_CUSTOM_TRIGGER_CLASS}
+          variant={defaultVariant}
+          onVariantChange={form.handleDefaultVariantChange}
         />
       </SettingsFieldRow>
-
-      {availableVariants.length > 0 ? (
-        <SettingsFieldRow settingsItem="projects.default-thinking" label={t('settings.projects.page.field.projectThinking')}>
-          <Select
-            value={defaultVariant ?? NO_VARIANT_VALUE}
-            onValueChange={(value) => form.handleDefaultVariantChange(value === NO_VARIANT_VALUE ? undefined : value)}
-          >
-            <SelectTrigger className={SETTINGS_SELECT_ROW_TRIGGER_CLASS} aria-label={t('settings.projects.page.field.projectThinking')}>
-              <SelectValue>
-                {defaultVariant ? formatVariantLabel(defaultVariant) : t('settings.projects.page.option.thinkingDefault')}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={NO_VARIANT_VALUE}>{t('settings.projects.page.option.thinkingDefault')}</SelectItem>
-              {availableVariants.map((variant) => (
-                <SelectItem key={variant} value={variant}>{formatVariantLabel(variant)}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </SettingsFieldRow>
-      ) : null}
     </SettingsSection>
   );
 };
 
-/**
- * The team's file in the repo: whether it is there and readable, whether
- * its commands may run on this machine, and the plans folder it names.
- * Actions and setup commands are shared from their own tabs.
- */
 const TeamFileSection: React.FC<{ projectRef: ProjectRef; setupState: ProjectSetupState }> = ({ projectRef, setupState }) => {
   const { t } = useI18n();
   const { load, reload } = setupState;
@@ -161,7 +136,6 @@ const TeamFileSection: React.FC<{ projectRef: ProjectRef; setupState: ProjectSet
         <ProjectSetupUnavailable setupState={setupState} />
       ) : (
         <>
-          {/* What the file is and what it holds, said once in a sentence. */}
           <p className={cn('max-w-[40rem]', setup.shared.status === 'invalid' ? 'typography-meta text-[var(--status-warning)]' : SETTINGS_HELPER_CLASS)}>
             {setup.shared.status === 'invalid'
               ? t('settings.projects.shared.invalid', { path: setup.shared.path, reason: setup.shared.reason ?? '' })
@@ -222,6 +196,38 @@ const TeamFileSection: React.FC<{ projectRef: ProjectRef; setupState: ProjectSet
   );
 };
 
+const NotesTodosSection: React.FC<{ projectRef: ProjectRef; setupState: ProjectSetupState }> = ({ projectRef, setupState }) => {
+  const { t } = useI18n();
+  const { load, reload } = setupState;
+  const [busy, setBusy] = React.useState(false);
+  if (load.state !== 'ready') return null;
+
+  const toggle = async (next: boolean) => {
+    setBusy(true);
+    try {
+      if (!(await updateProjectSetup(projectRef, { notesTodosInRepository: next }))) {
+        toast.error(t('settings.projects.notesTodos.toast.saveFailed'));
+      }
+      await reload();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <SettingsSection title={t('settings.projects.notesTodos.title')}>
+      <SettingsCheckboxRow
+        settingsItem="projects.notes-todos.repository"
+        checked={load.setup.personal.notesTodosInRepository}
+        disabled={busy}
+        onChange={(next) => void toggle(next)}
+        label={t('settings.projects.notesTodos.inRepository')}
+        description={t('settings.projects.notesTodos.inRepositoryDescription')}
+      />
+    </SettingsSection>
+  );
+};
+
 export const ProjectGeneralTab: React.FC<{
   form: ProjectIdentityFormState;
   projectRef: ProjectRef;
@@ -229,6 +235,8 @@ export const ProjectGeneralTab: React.FC<{
 }> = ({ form, projectRef, setupState }) => (
   <>
     <ChatDefaultsSection form={form} />
+    {isVSCodeRuntime() ? null : <ProjectRepositorySection projectRef={projectRef} />}
+    {isVSCodeRuntime() ? null : <NotesTodosSection projectRef={projectRef} setupState={setupState} />}
     <TeamFileSection projectRef={projectRef} setupState={setupState} />
   </>
 );

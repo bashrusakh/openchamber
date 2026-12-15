@@ -14,7 +14,6 @@ export const createVSCodeSettingsAPI = (): SettingsAPI => ({
     return {
       settings: {
         ...payload,
-        // Override with VS Code settings
         lastDirectory: window.__VSCODE_CONFIG__?.workspaceFolder || payload.lastDirectory || '',
       },
       source: 'web',
@@ -26,7 +25,6 @@ export const createVSCodeSettingsAPI = (): SettingsAPI => ({
   },
 
   async restartOpenCode(): Promise<{ restarted: boolean }> {
-    await sendBridgeMessage('api:config/reload');
-    return { restarted: true };
+    return sendBridgeMessage<{ restarted: boolean }>('api:config/reload');
   },
 });

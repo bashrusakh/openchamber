@@ -1,7 +1,10 @@
 import { expect, spyOn, test } from 'bun:test';
 import { getRuntimeApiBaseUrl, getRuntimeKey, initializeRuntimeEndpoint } from '@/lib/runtime-switch';
+import { settingsClientId } from '@/lib/settings/surface';
 import { useConfigStore } from './useConfigStore';
-import { useQuotaStore } from './useQuotaStore';
+import { quotaScopeOf, useQuotaStore } from './useQuotaStore';
+
+const scope = () => quotaScopeOf(useQuotaStore.getState());
 
 test('Electron dev loads usage through its same-origin proxy before Settings opens', async () => {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
@@ -19,12 +22,17 @@ test('Electron dev loads usage through its same-origin proxy before Settings ope
     },
   });
   const requests: string[] = [];
+  const settingsPath = `/api/config/settings?surface=desktop&client=${settingsClientId}`;
   const network = spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
     const path = input.toString();
     requests.push(path);
-    if (path === '/api/config/settings?surface=desktop') {
+    if (path === settingsPath) {
       return Response.json({ usageDropdownProviders: ['codex'] });
     }
+    if (path === '/api/quota/extensions') {
+      return Response.json({ extensions: [] });
+    }
+    if (path === '/api/quota/providers') return Response.json({ providers: ['codex'] });
     if (path === '/api/quota/codex') {
       return Response.json({
         providerId: 'codex', providerName: 'Codex', ok: true, configured: true, fetchedAt: 123,
@@ -44,14 +52,14 @@ test('Electron dev loads usage through its same-origin proxy before Settings ope
     useQuotaStore.getState().resetForRuntimeSwitch();
     await useQuotaStore.getState().ensureLoadedForRuntime();
 
-    expect(requests).toEqual(['/api/config/settings?surface=desktop', '/api/quota/codex']);
+    expect(requests).toEqual([settingsPath, '/api/quota/extensions', '/api/quota/providers', '/api/quota/codex']);
     expect(getRuntimeKey()).toBe('local');
     expect(getRuntimeApiBaseUrl()).toBe('');
-    expect(useQuotaStore.getState().loadedRuntimeKey).toBe('local');
-    expect(useQuotaStore.getState().results[0]?.usage?.windows['5h'].remainingPercent).toBe(58);
+    expect(scope().loadedRuntimeKey).toBe('local');
+    expect(scope().results[0]?.usage?.windows['5h'].remainingPercent).toBe(58);
 
     await useQuotaStore.getState().ensureLoadedForRuntime();
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(4);
   } finally {
     useQuotaStore.getState().resetForRuntimeSwitch();
     useConfigStore.setState({ isInitialized: previousInitialized });

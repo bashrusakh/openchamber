@@ -19,6 +19,7 @@ import {
 import { AddPluginDialog } from './AddPluginDialog';
 import { PluginsGrid, type PluginDeleteTarget } from './PluginsGrid';
 import { SettingsSection } from '@/components/sections/shared/SettingsSection';
+import { useIntegrationPolicyState } from '@/components/sections/shared/useIntegrationPolicyBlock';
 import {
   useAutosave,
   AUTOSAVE_SAVED,
@@ -27,13 +28,12 @@ import {
   type AutosaveResult,
 } from '@/components/sections/shared/SettingsAutosave';
 import { getRuntimeKey } from '@/lib/runtime-switch';
-import { useProjectsStore } from '@/stores/useProjectsStore';
+import { PluginStoreContext, usePluginPageStore } from '@/hooks/usePluginPageStore';
 import { RegistryBanner } from './RegistryBanner';
 import { PluginStatusBanner } from './PluginStatusBanner';
 import { configEntryRuntimeTarget, pluginFileRuntimeTarget } from './pluginLoadState';
 import {
-  usePluginsStore,
-  getPluginsConfigDirectory,
+  getPluginRegistryKey,
   type PluginDraft,
   type PluginEntry,
   type PluginFile,
@@ -114,10 +114,14 @@ const ScopeBadge: React.FC<{ scope: PluginScope; label: string }> = ({ scope, la
 };
 
 export const PluginsPage: React.FC = () => {
-  const { t } = useI18n();
+  const value = usePluginPageStore();
+  return <PluginStoreContext.Provider value={value}><PluginEditor /></PluginStoreContext.Provider>;
+};
 
-  const projectDirectory = useProjectsStore((state) => state.getActiveProject()?.path);
-  const configDirectory = projectDirectory?.trim() || getPluginsConfigDirectory();
+const PluginEditor: React.FC = () => {
+  const { t } = useI18n();
+  const { store: usePluginsStore, directory: getPluginsConfigDirectory } = React.useContext(PluginStoreContext);
+  const configDirectory = getPluginsConfigDirectory();
   const loadedDirectory = usePluginsStore((state) => state.loadedDirectory);
   const loadedRuntimeKey = usePluginsStore((state) => state.loadedRuntimeKey);
   const catalogIsCurrent = loadedDirectory === configDirectory && loadedRuntimeKey === getRuntimeKey();
@@ -135,6 +139,8 @@ export const PluginsPage: React.FC = () => {
   const [isAddOpen, setIsAddOpen] = React.useState(false);
   const [deleteTarget, setDeleteTarget] = React.useState<PluginDeleteTarget | null>(null);
   const [isDeleting, setIsDeleting] = React.useState(false);
+  const policyRevision = usePluginsStore((state) => state.policyRevision);
+  const policy = useIntegrationPolicyState(configDirectory, policyRevision);
 
   React.useEffect(() => {
     const handleOpenAdd = () => setIsAddOpen(true);
@@ -142,8 +148,6 @@ export const PluginsPage: React.FC = () => {
     return () => window.removeEventListener('openchamber:settings-open-plugin-add', handleOpenAdd);
   }, []);
 
-  // The page opens on the plugin grid; leaving it drops the selection so the
-  // next visit starts there again.
   React.useEffect(() => () => {
     usePluginsStore.getState().setSelected(null);
   }, []);
@@ -167,6 +171,7 @@ export const PluginsPage: React.FC = () => {
   );
 
   const [isLoadingFile, setIsLoadingFile] = React.useState(false);
+  const [failedFileKey, setFailedFileKey] = React.useState<string | null>(null);
   const originalFileContentById = React.useRef(new Map<string, string>());
   const hydratedDraft = React.useRef<{ id: string; directory: string | null; value: PluginDraft } | null>(null);
   const fileKey = JSON.stringify([configDirectory, selectedId]);
@@ -204,7 +209,15 @@ export const PluginsPage: React.FC = () => {
         const result = await readFile(selectedFile.id);
         if (cancelled || getPluginsConfigDirectory() !== configDirectory) return;
         setIsLoadingFile(false);
-        const content = result?.content ?? '';
+        if (!result) {
+          originalFileContentById.current.delete(fileKey);
+          hydratedDraft.current = null;
+          setFailedFileKey(fileKey);
+          setDraft(null);
+          return;
+        }
+        setFailedFileKey(null);
+        const content = result.content;
         originalFileContentById.current.set(fileKey, content);
         hydrate(selectedFile.id, buildFileDraft(selectedFile, content));
       })();
@@ -220,9 +233,6 @@ export const PluginsPage: React.FC = () => {
     };
   }, [selectedEntry, selectedFile, readFile, setDraft, catalogIsCurrent, configDirectory, fileKey]);
 
-  // One routine for both shapes the page edits: a registry entry (spec +
-  // options) and a plugin file (its contents). Text fields commit on blur, so
-  // this runs with whatever the draft holds at that moment.
   const save = React.useCallback(async (): Promise<AutosaveResult> => {
     if (!draft || !catalogIsCurrent || getPluginsConfigDirectory() !== configDirectory) return AUTOSAVE_UNCHANGED;
 
@@ -236,6 +246,7 @@ export const PluginsPage: React.FC = () => {
       if (!options.ok) return autosaveFailed(t('settings.plugins.page.field.options.invalidJson'));
 
       const result = await updateEntry(selectedEntry.id, { spec, options: options.value });
+      if (result.invalidSpec) return autosaveFailed(t('settings.plugins.validation.specUnloadable'));
       if (!result.ok) {
         return autosaveFailed(result.message || t('settings.plugins.toast.reloadFailed'));
       }
@@ -246,7 +257,9 @@ export const PluginsPage: React.FC = () => {
     }
 
     if (selectedFile && draft.mode === 'file') {
-      const originalContent = originalFileContentById.current.get(fileKey) ?? '';
+      if (hydratedDraft.current?.id !== selectedFile.id || hydratedDraft.current.directory !== configDirectory) return AUTOSAVE_UNCHANGED;
+      const originalContent = originalFileContentById.current.get(fileKey);
+      if (originalContent === undefined) return AUTOSAVE_UNCHANGED;
       if (draft.content === originalContent) return AUTOSAVE_UNCHANGED;
 
       const result = await updateFile(selectedFile.id, { content: draft.content });
@@ -325,6 +338,9 @@ export const PluginsPage: React.FC = () => {
   if (selectedEntry && draft && draft.mode === 'entry') {
     const optionsResult = parseOptionsJson(draft.optionsJson);
     const optionsValid = optionsResult.ok;
+    const blockedByConfig = selectedEntry.policyResource
+      ? policy.status === 'ready' && selectedEntry.switchState !== 'off' && policy.isBlockedByRule(selectedEntry.policyResource)
+      : false;
 
     return (
       <>
@@ -344,10 +360,13 @@ export const PluginsPage: React.FC = () => {
         )}
         onBlurCapture={autosave.onBlurCapture}
       >
-        <SettingsSection divider={false}>
+        <SettingsSection>
           <div className="flex flex-col gap-3">
             <PluginStatusBanner target={selectedEntryTarget} name={selectedEntry.spec} />
-            <RegistryBanner entryId={selectedEntry.id} spec={selectedEntry.spec} />
+            {blockedByConfig ? (
+              <p className="typography-meta text-muted-foreground">{t('settings.plugins.switch.blockedByConfig')}</p>
+            ) : null}
+            <RegistryBanner entryId={selectedEntry.id} registryKey={getPluginRegistryKey(selectedEntry)} />
           </div>
         </SettingsSection>
 
@@ -371,6 +390,7 @@ export const PluginsPage: React.FC = () => {
           settingsItem="plugins.options"
         >
           <Textarea
+            dir="ltr"
             value={draft.optionsJson}
             onChange={(e) =>
               setDraft({ ...draft, optionsJson: e.target.value })
@@ -395,7 +415,16 @@ export const PluginsPage: React.FC = () => {
     );
   }
 
-  if (selectedFile && draft && draft.mode === 'file') {
+  if (selectedFile && failedFileKey === fileKey) {
+    return <SettingsPageLayout title={selectedFile.fileName} titleLeading={backButton}>
+      <p role="alert">{t('filesView.error.readFileFailed')}</p>
+    </SettingsPageLayout>;
+  }
+  if (selectedFile && draft && draft.mode === 'file' && hydratedDraft.current?.id === selectedFile.id && hydratedDraft.current.directory === configDirectory) {
+    const blockedByConfig = selectedFile.policyResource
+      ? policy.status === 'ready' && selectedFile.switchState !== 'off' && policy.isBlockedByRule(selectedFile.policyResource)
+      : false;
+
     return (
       <>
       <SettingsPageLayout
@@ -425,8 +454,13 @@ export const PluginsPage: React.FC = () => {
         )}
         onBlurCapture={autosave.onBlurCapture}
       >
-        <SettingsSection divider={false}>
-          <PluginStatusBanner target={selectedFileTarget} name={selectedFile.fileName} />
+        <SettingsSection>
+          <div className="flex flex-col gap-3">
+            <PluginStatusBanner target={selectedFileTarget} name={selectedFile.fileName} />
+            {blockedByConfig ? (
+              <p className="typography-meta text-muted-foreground">{t('settings.plugins.switch.blockedByConfig')}</p>
+            ) : null}
+          </div>
         </SettingsSection>
 
         <SettingsSection
@@ -439,8 +473,6 @@ export const PluginsPage: React.FC = () => {
               setDraft({ ...draft, content: e.target.value })
             }
             onKeyDown={(event) => {
-              // The file editor is long enough that leaving the field to save
-              // is a chore; the usual shortcut writes it where you are.
               if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
                 event.preventDefault();
                 autosave.requestSave();

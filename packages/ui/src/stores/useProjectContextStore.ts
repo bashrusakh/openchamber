@@ -1,13 +1,3 @@
-/**
- * Project context store: notes, todos, and plan links, keyed by project.
- *
- * Replaces the `openchamber:project-notes-updated` / `openchamber:project-plan-saved`
- * window events that previously forced every mounted panel to re-read the whole
- * config. Writers now mutate the store and every reader re-renders from it.
- *
- * Storage is server-owned; this store is a cache with optimistic mutations.
- * See `packages/web/server/lib/project-context/DOCUMENTATION.md`.
- */
 
 import { create } from 'zustand';
 import { getRuntimeKey } from '@/lib/runtime-switch';
@@ -27,8 +17,10 @@ import {
   updateProjectNote,
   updateProjectPlan,
   writeProjectTodo,
+  type ProjectContextData,
   type ProjectNote,
   type ProjectNoteSource,
+  type ProjectNotesTodosStore,
   type ProjectPlanLink,
   type ProjectRef,
   type ProjectTodoChange,
@@ -39,21 +31,17 @@ interface ProjectContextEntry {
   notes: ProjectNote[];
   todos: ProjectTodoItem[];
   plans: ProjectPlanLink[];
-  /** The team's shared plans folder, when the project has one; sharing a plan needs it. */
   sharedPlansDir: string | null;
-  /** True once an authoritative load has succeeded at least once. */
+  sharedPlansError: string | null;
+  notesTodosStore: ProjectNotesTodosStore | null;
   loaded: boolean;
   loading: boolean;
-  /** Last load or save failure. Never clears cached data on its own. */
   error: string | null;
 }
 
 interface MutationFlags {
-  /** A note write is in flight; a slower load must not overwrite the list. */
   notes: boolean;
-  /** A todo write is in flight; same rule. */
   todos: boolean;
-  /** A plan write is in flight; same rule. */
   plans: boolean;
   revisions: { notes: number; todos: number; plans: number };
 }
@@ -77,9 +65,7 @@ interface ProjectContextActions {
   savePlan: (project: ProjectRef, planId: string, raw: string) => Promise<boolean>;
   setPlanPinned: (project: ProjectRef, planId: string, pinned: boolean) => Promise<boolean>;
   deletePlan: (project: ProjectRef, planId: string) => Promise<boolean>;
-  /** Move a plan into the team's shared folder, or back; the plan gets a new id. */
-  movePlan: (project: ProjectRef, planId: string, direction: 'share' | 'unshare') => Promise<boolean>;
-  /** Remember the session a plan was just sent to; its card then leads there. */
+  movePlan: (project: ProjectRef, planId: string, direction: 'share' | 'unshare') => Promise<string | null>;
   linkPlanSession: (project: ProjectRef, planId: string, sessionId: string) => Promise<boolean>;
   reset: () => void;
 }
@@ -91,18 +77,13 @@ export const EMPTY_PROJECT_CONTEXT_ENTRY: ProjectContextEntry = {
   todos: [],
   plans: [],
   sharedPlansDir: null,
+  sharedPlansError: null,
+  notesTodosStore: null,
   loaded: false,
   loading: false,
   error: null,
 };
 
-/**
- * Per-project write chains and in-flight mutation flags.
- *
- * Kept outside the store because they are coordination state, not rendered
- * state: putting them in the store would re-render every consumer whenever a
- * write starts or finishes.
- */
 const writeChains = new Map<string, Promise<unknown>>();
 const mutationFlags = new Map<string, MutationFlags>();
 
@@ -114,10 +95,6 @@ const flagsFor = (projectId: string): MutationFlags => {
   return created;
 };
 
-/**
- * Serialize writes per project so two saves cannot interleave into a
- * last-writer-wins race against the server's own read-modify-write.
- */
 const enqueueWrite = <T>(projectId: string, field: 'notes' | 'todos' | 'plans', operation: () => Promise<T>): Promise<T> => {
   const flags = flagsFor(projectId);
   const previous = writeChains.get(projectId) ?? Promise.resolve();
@@ -136,6 +113,7 @@ const errorMessage = (error: unknown, fallback: string): string => (
 export const useProjectContextStore = create<ProjectContextStore>((set, get) => {
   let generation = 0;
   const loads = new Map<string, { promise: Promise<void>; refresh: () => void }>();
+  const bodySaves = new Map<string, { stored: string; open: number }>();
   const patchEntry = (projectId: string, patch: Partial<ProjectContextEntry>) => {
     set((state) => ({
       entries: {
@@ -149,6 +127,16 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
     get().entries[projectId] ?? EMPTY_PROJECT_CONTEXT_ENTRY
   );
 
+  const plansOf = (projectId: string, context: ProjectContextData, movedPlanId?: string): Pick<ProjectContextEntry, 'plans' | 'sharedPlansDir' | 'sharedPlansError'> => {
+    if (!context.sharedPlansError) return { plans: context.plans, sharedPlansDir: context.sharedPlansDir, sharedPlansError: null };
+    const committed = currentEntry(projectId);
+    return {
+      plans: [...context.plans, ...committed.plans.filter((plan) => plan.source === 'shared' && plan.id !== movedPlanId)],
+      sharedPlansDir: committed.sharedPlansDir,
+      sharedPlansError: context.sharedPlansError,
+    };
+  };
+
   return {
     entries: {},
 
@@ -158,13 +146,6 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
       return get().entries[projectId] ?? EMPTY_PROJECT_CONTEXT_ENTRY;
     },
 
-    /**
-     * Load authoritative context.
-     *
-     * A failure sets `error` and leaves any previously loaded data in place:
-     * an unreachable server must not read as "this project has no notes",
-     * which is exactly how a user loses trust in a notes panel.
-     */
     load: (project, options = {}) => {
       const projectId = resolveProjectContextId(project);
       if (!projectId) return Promise.resolve();
@@ -185,8 +166,6 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
         do {
           const forced = refreshAgain;
           refreshAgain = false;
-          // A peer notification can precede our own save response. Read after
-          // admitted local writes finish, without changing ordinary load dedupe.
           if (forced) {
             while (current()) {
               const writes = writeChains.get(projectId);
@@ -207,13 +186,15 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
               continue;
             }
             const committed = currentEntry(projectId);
+            const keepTodos = flags.todos || flags.revisions.todos !== revisions.todos;
+            const loadedPlans = plansOf(projectId, data);
 
-            // Completed writes still outrank a snapshot requested before them.
             patchEntry(projectId, {
               notes: flags.notes || flags.revisions.notes !== revisions.notes ? committed.notes : data.notes,
-              todos: flags.todos || flags.revisions.todos !== revisions.todos ? committed.todos : data.todos,
-              plans: flags.plans || flags.revisions.plans !== revisions.plans ? committed.plans : data.plans,
-              sharedPlansDir: data.sharedPlansDir,
+              todos: keepTodos ? committed.todos : data.todos,
+              notesTodosStore: keepTodos ? committed.notesTodosStore : data.notesTodosStore,
+              ...loadedPlans,
+              plans: flags.plans || flags.revisions.plans !== revisions.plans ? committed.plans : loadedPlans.plans,
               loaded: true,
               error: null,
             });
@@ -234,20 +215,11 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
       return promise;
     },
 
-    /**
-     * Optimistically apply todos, then persist.
-     *
-     * With `change` only that one todo is sent, so a todo an agent added since
-     * the last read is not overwritten by this list; without it (reorder,
-     * clearing completed) the whole list is. On failure the previous list is
-     * restored, so the panel never shows a state that is not on disk without
-     * also showing the error.
-     */
     saveTodos: async (project, todos, change) => {
       const projectId = resolveProjectContextId(project);
       if (!projectId) return false;
 
-      const previous = currentEntry(projectId).todos;
+      const { todos: previous, notesTodosStore } = currentEntry(projectId);
       patchEntry(projectId, { todos, error: null });
 
       const flags = flagsFor(projectId);
@@ -256,13 +228,11 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
 
       try {
         const committed = await enqueueWrite(projectId, 'todos', () => (
-          change ? writeProjectTodo(project, change) : saveProjectTodos(project, todos)
+          change ? writeProjectTodo(project, change) : saveProjectTodos(project, todos, notesTodosStore)
         ));
         if (committed) {
-          patchEntry(projectId, { todos: committed.todos, loaded: true });
+          patchEntry(projectId, { todos: committed.todos, notesTodosStore: committed.notesTodosStore, loaded: true });
         } else {
-          // Someone, usually an agent, removed the todo first: nothing failed,
-          // the list on screen is just behind.
           refreshAfterWrite = true;
         }
         return true;
@@ -271,6 +241,7 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
           todos: previous,
           error: errorMessage(error, 'Failed to save project todos'),
         });
+        if (!change) refreshAfterWrite = true;
         return false;
       } finally {
         flags.todos = false;
@@ -278,15 +249,6 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
       }
     },
 
-    /**
-     * Create a note. Not optimistic: the id and timestamps come from the
-     * server, and a placeholder row that cannot be edited or pinned is worse
-     * than a brief wait.
-     *
-     * The caller may be a chat action running while the panel is not mounted,
-     * so the committed list is adopted wholesale rather than spliced into a
-     * possibly-empty local one.
-     */
     createNote: async (project, value) => {
       const projectId = resolveProjectContextId(project);
       const body = value.body.trim();
@@ -316,9 +278,13 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
       const trimmed = body.trim();
       if (!projectId || !trimmed) return false;
 
-      const previous = currentEntry(projectId).notes;
+      const notes = currentEntry(projectId).notes;
+      const key = `${projectId}/${noteId}`;
+      const save = bodySaves.get(key) ?? { stored: notes.find((note) => note.id === noteId)?.body ?? trimmed, open: 0 };
+      save.open += 1;
+      bodySaves.set(key, save);
       patchEntry(projectId, {
-        notes: previous.map((note) => (note.id === noteId ? { ...note, body: trimmed } : note)),
+        notes: notes.map((note) => (note.id === noteId ? { ...note, body: trimmed } : note)),
         error: null,
       });
 
@@ -331,19 +297,25 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
           patchEntry(projectId, { notes: currentEntry(projectId).notes.filter((note) => note.id !== noteId) });
           return false;
         }
+        save.stored = saved.body;
         patchEntry(projectId, {
           notes: currentEntry(projectId).notes.map((note) => (note.id === noteId ? saved : note)),
         });
         return true;
       } catch (error) {
-        patchEntry(projectId, { notes: previous, error: errorMessage(error, 'Failed to save note') });
+        const current = currentEntry(projectId).notes;
+        patchEntry(projectId, {
+          notes: save.open > 1 ? current : current.map((note) => (note.id === noteId ? { ...note, body: save.stored } : note)),
+          error: errorMessage(error, 'Failed to save note'),
+        });
         return false;
       } finally {
         flags.notes = false;
+        save.open -= 1;
+        if (save.open === 0 && bodySaves.get(key) === save) bodySaves.delete(key);
       }
     },
 
-    /** Sends `pinned` alone, so it cannot roll back a concurrent body edit. */
     setNotePinned: async (project, noteId, pinned) => {
       const projectId = resolveProjectContextId(project);
       if (!projectId) return false;
@@ -397,11 +369,6 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
       }
     },
 
-    /**
-     * Create a plan. Not optimistic: the id and file name are assigned by the
-     * server, and a placeholder row that cannot be opened is worse than a
-     * short wait.
-     */
     createPlan: async (project, value) => {
       const projectId = resolveProjectContextId(project);
       if (!projectId) return null;
@@ -411,7 +378,7 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
 
       try {
         const { plan, context } = await enqueueWrite(projectId, 'plans', () => createProjectPlan(project, value));
-        patchEntry(projectId, { plans: context.plans, loaded: true, error: null });
+        patchEntry(projectId, { ...plansOf(projectId, context), loaded: true, error: null });
         return plan;
       } catch (error) {
         patchEntry(projectId, { error: errorMessage(error, 'Failed to create plan') });
@@ -421,11 +388,6 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
       }
     },
 
-    /**
-     * Persist an edited plan and fold the refreshed title back into the list,
-     * so renaming a plan's heading in the editor is reflected in the panel
-     * without a reload. Resolves false when the plan is gone.
-     */
     savePlan: async (project, planId, raw) => {
       const projectId = resolveProjectContextId(project);
       if (!projectId) return false;
@@ -487,7 +449,7 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
 
     movePlan: async (project, planId, direction) => {
       const projectId = resolveProjectContextId(project);
-      if (!projectId) return false;
+      if (!projectId) return null;
 
       const flags = flagsFor(projectId);
       flags.plans = true;
@@ -498,13 +460,13 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
         ));
         if (!result) {
           patchEntry(projectId, { plans: currentEntry(projectId).plans.filter((plan) => plan.id !== planId) });
-          return false;
+          return null;
         }
-        patchEntry(projectId, { plans: result.context.plans, sharedPlansDir: result.context.sharedPlansDir, error: null });
-        return true;
+        patchEntry(projectId, { ...plansOf(projectId, result.context, planId), error: null });
+        return result.plan.id;
       } catch (error) {
         patchEntry(projectId, { error: errorMessage(error, direction === 'share' ? 'Failed to share plan' : 'Failed to make plan personal') });
-        return false;
+        return null;
       } finally {
         flags.plans = false;
       }
@@ -520,7 +482,7 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
       try {
         const result = await enqueueWrite(projectId, 'plans', () => linkProjectPlanSession(project, planId, sessionId));
         if (!result) return false;
-        patchEntry(projectId, { plans: result.context.plans, error: null });
+        patchEntry(projectId, { ...plansOf(projectId, result.context), error: null });
         return true;
       } catch (error) {
         patchEntry(projectId, { error: errorMessage(error, 'Failed to link plan to session') });
@@ -542,7 +504,7 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
 
       try {
         const context = await enqueueWrite(projectId, 'plans', () => deleteProjectPlan(project, planId));
-        patchEntry(projectId, { plans: context.plans });
+        patchEntry(projectId, plansOf(projectId, context));
         return true;
       } catch (error) {
         patchEntry(projectId, {
@@ -555,10 +517,10 @@ export const useProjectContextStore = create<ProjectContextStore>((set, get) => 
       }
     },
 
-    /** Drop every cached project. Used when the active runtime changes. */
     reset: () => {
       generation += 1;
       loads.clear();
+      bodySaves.clear();
       writeChains.clear();
       mutationFlags.clear();
       set({ entries: {} });

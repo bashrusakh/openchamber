@@ -9,7 +9,9 @@ const createRouteRegistry = () => {
   return {
     app: {
       get(path, handler) {
-        routes.set(`GET ${path}`, handler);
+        for (const route of Array.isArray(path) ? path : [path]) {
+          routes.set(`GET ${route}`, handler);
+        }
       },
       post(path, handler) {
         routes.set(`POST ${path}`, handler);
@@ -35,6 +37,7 @@ const createMockRequest = () => {
 
   return {
     headers: {},
+    params: {},
     on(event, handler) {
       listeners.set(event, handler);
       return this;
@@ -157,7 +160,7 @@ describe('local SSE routes', () => {
     }
   });
 
-  it('serves OpenChamber SSE with nginx-safe headers', () => {
+  it('serves OpenChamber SSE with nginx-safe headers', async () => {
     const { app, getRoute } = createRouteRegistry();
     const clients = new Set();
 
@@ -172,7 +175,7 @@ describe('local SSE routes', () => {
     const req = createMockRequest();
     const res = createMockResponse();
 
-    handler(req, res);
+    await handler(req, res);
 
     expect(res.statusCode).toBe(200);
     expect(res.getHeader('content-type')).toContain('text/event-stream');
@@ -185,5 +188,40 @@ describe('local SSE routes', () => {
 
     req.emit('close');
     expect(clients.has(res)).toBe(false);
+  });
+
+  it('beats the OpenChamber SSE at the interval the client asks for, held between 15 and 30 s', async () => {
+    vi.useFakeTimers();
+    try {
+      const { app, getRoute } = createRouteRegistry();
+      registerScheduledTaskRoutes(app, {
+        getOpenChamberEventClients: () => new Set(),
+        writeSseEvent(res, payload) {
+          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        },
+      });
+      const handler = getRoute('GET', '/api/openchamber/events');
+      const beatsInFiveMinutes = async (heartbeat) => {
+        const req = createMockRequest();
+        req.query = heartbeat === undefined ? {} : { heartbeat };
+        const res = createMockResponse();
+        await handler(req, res);
+        vi.advanceTimersByTime(300_000);
+        req.emit('close');
+        return res.body.split('openchamber:heartbeat').length - 1;
+      };
+
+      // No parameter is a client built before it: the old 25 s.
+      expect(await beatsInFiveMinutes(undefined)).toBe(12);
+      expect(await beatsInFiveMinutes('25000')).toBe(12);
+      expect(await beatsInFiveMinutes('30000')).toBe(10);
+      expect(await beatsInFiveMinutes('15000')).toBe(20);
+      expect(await beatsInFiveMinutes('120000')).toBe(10);
+      expect(await beatsInFiveMinutes('1000')).toBe(20);
+      expect(await beatsInFiveMinutes('junk')).toBe(12);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

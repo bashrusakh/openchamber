@@ -1,0 +1,248 @@
+import { z } from 'zod';
+import { BRIEF_MAX_LENGTH, briefFill, changeStrands, holdsStrandsSection, readBriefDocument, writeBriefDocument } from './brief-document.js';
+import { answeredAfter, applyDigestChanges, DIGEST_SECTIONS, digestPatch, LEAD_BOT_KEYS, LEAD_COLOR_KEYS, LEAD_HEX_COLOR, LEAD_NO_COLOR, openDigest, parseDigestInput, readLead, sectionInputSchema } from './metadata.js';
+import type { AppliedDigest } from './metadata.js';
+import { createOneAtATime } from './one-at-a-time.js';
+import type { MetadataDecider, SessionMetadata } from '../openchamber-sessions/session-metadata-store.js';
+import type { ControlInput } from '../openchamber-control/contracts.js';
+import type { LeadBriefStore } from './brief-store.js';
+
+interface LeadSession {
+  id: string;
+  metadata: SessionMetadata | null | undefined;
+  directory: string;
+}
+
+export interface LeadActionDependencies {
+  getSession: (sessionId: string) => Promise<LeadSession | null>;
+  updateMetadata: (sessionId: string, decide: MetadataDecider, directory: string) => Promise<{ changed: boolean }>;
+  briefs: Pick<LeadBriefStore, 'pathOf' | 'read' | 'write'>;
+  handOver: (sessionId: string, leadId: string) => Promise<{ sessionId: string; leadId: string }>;
+  createError: (message: string, status: number) => Error;
+  now?: () => number;
+}
+
+type LeadActionInput = Pick<ControlInput, 'brief' | 'edits' | 'strands' | 'tracks' | 'questions' | 'news' | 'suggestions' | 'sessionId' | 'leadId' | 'add' | 'remove' | 'at' | 'icon' | 'color'>;
+
+type DigestWriteOutcome = { applied: AppliedDigest | { error: string } | null };
+type AnswerWriteOutcome = { answered: string[] | null };
+
+type SavedDigest = {
+  sessionId: string;
+  saved: true;
+  questions: string[];
+  tracks: string[];
+  news: number;
+  answeredRemoved?: string[];
+  droppedFromSuggestions?: string[];
+  note?: string;
+};
+
+const editSchema = z.object({ find: z.string().min(1), replace: z.string() });
+const strandSchema = z.union([z.object({ id: z.string(), text: z.string(), close: z.literal(false).optional() }).transform(({ id, text }) => ({ id, text })), z.object({ id: z.string(), close: z.literal(true) })]);
+const listOrJson = <Item extends z.ZodType>(item: Item) => z.union([
+  z.array(item),
+  z.string().transform((text, context) => {
+    try {
+      return JSON.parse(text);
+    } catch {
+      context.addIssue({ code: 'custom', message: 'not a JSON list' });
+      return z.NEVER;
+    }
+  }).pipe(z.array(item)),
+]);
+const briefInputSchema = z.object({ brief: z.string().optional(), edits: listOrJson(editSchema).optional(), strands: listOrJson(strandSchema).optional() });
+const handoverInputSchema = z.object({ sessionId: z.string().min(1), leadId: z.string().min(1) });
+const answerInputSchema = z.object({ sessionId: z.string().min(1), add: z.array(z.string()).optional(), remove: z.array(z.string()).optional() });
+const avatarInputSchema = z.object({
+  sessionId: z.string().min(1),
+  at: z.number().finite(),
+  icon: z.enum(LEAD_BOT_KEYS),
+  color: z.union([z.enum(LEAD_COLOR_KEYS), z.string().regex(LEAD_HEX_COLOR).transform((hex) => hex.toLowerCase())]).nullable(),
+});
+const digestInputSchema = z.object({ questions: sectionInputSchema, tracks: sectionInputSchema, news: sectionInputSchema, suggestions: sectionInputSchema });
+
+const BRIEF_FIELDS = briefInputSchema.keyof().options;
+const DIGEST_FIELD_HINTS = new Map(Object.entries({
+  needsYou: 'What needs the user goes in questions, a card each: { id, title, about, question, options, recommended }.',
+  now: 'A line per piece of work goes in tracks: { id, title, line, sessionId }.',
+  strands: 'Digest rows go in tracks. strands belongs to lead.brief.',
+}));
+const CALL_FIELDS = ['action', 'sessionId', 'directory', 'projectId'];
+const placeholderSchema = z.union([z.undefined(), z.null(), z.literal(false), z.literal(''), z.array(z.unknown()).length(0), z.strictObject({})]);
+
+export const leadFieldError = (action: string, input: LeadActionInput) => {
+  if (action !== 'lead.brief' && action !== 'lead.digest') return null;
+  const fields = action === 'lead.brief' ? BRIEF_FIELDS : DIGEST_SECTIONS;
+  const unknown = Object.entries(input)
+    .filter(([name, value]) => {
+      if (action === 'lead.digest' && name === 'strands') return value !== undefined;
+      return !fields.some((field) => field === name) && !CALL_FIELDS.includes(name) && !placeholderSchema.safeParse(value).success;
+    })
+    .map(([name]) => name);
+  if (unknown.length === 0) return null;
+  const moved = action === 'lead.digest' && unknown.some((name) => DIGEST_FIELD_HINTS.has(name))
+    ? ` ${unknown.flatMap((name) => DIGEST_FIELD_HINTS.get(name) ?? []).join(' ')}`
+    : '';
+  return `${action} has no ${unknown.join(', ')}; it takes ${fields.join(', ')}.${moved} Nothing was saved.`;
+};
+
+const READ_FIRST = 'Read the brief with lead.brief and no arguments, then edit what it says now. Nothing was saved.';
+
+const applyEdits = (body: string, edits: readonly z.infer<typeof editSchema>[]): { body: string } | { error: string } => {
+  let result = body;
+  for (const [index, edit] of edits.entries()) {
+    const first = result.indexOf(edit.find);
+    if (first === -1) return { error: `Edit ${index + 1}: its find text is not in the brief. ${READ_FIRST}` };
+    if (result.indexOf(edit.find, first + 1) !== -1) return { error: `Edit ${index + 1}: its find text appears more than once; include more of the surrounding text. Nothing was saved.` };
+    result = result.slice(0, first) + edit.replace + result.slice(first + edit.find.length);
+  }
+  return { body: result };
+};
+
+export const createLeadActions = ({ getSession, updateMetadata, briefs, handOver, createError, now = Date.now }: LeadActionDependencies) => {
+  const oneBriefWriteAtATime = createOneAtATime();
+  const requireLead = async (sessionId: string | null) => {
+    if (!sessionId) throw createError('Call this from the lead session itself', 400);
+    const session = await getSession(sessionId);
+    if (!session) throw createError(`Session not found: ${sessionId}`, 404);
+    if (!readLead(session.metadata)) {
+      throw createError('This session is not a lead. Only the user makes an existing session a lead, from its menu.', 409);
+    }
+    return session;
+  };
+
+  const nextBrief = (stored: string | null, input: z.infer<typeof briefInputSchema>) => {
+    if (input.brief !== undefined && input.edits !== undefined) throw createError('Send either brief, the whole text, or edits, not both. Nothing was saved.', 400);
+    if (stored === null && input.brief === undefined) throw createError('There is no brief yet to change. Write it with brief first. Nothing was saved.', 409);
+    const current = readBriefDocument(stored ?? '');
+    const edited = input.brief === undefined ? applyEdits(current.free, input.edits ?? []) : { body: input.brief };
+    if ('error' in edited) throw createError(edited.error, 409);
+    const free = edited.body.trim();
+    if (!free) throw createError('That would leave the brief empty; there is nothing to clear it with. Nothing was saved.', 400);
+    if (holdsStrandsSection(free)) throw createError('brief and edits change the text above the strands; the strands stay as they are. Leave the Strands section out and change it with strands. Nothing was saved.', 400);
+    const changed = changeStrands(current.strands, input.strands ?? []);
+    if ('error' in changed) throw createError(`${changed.error}. Nothing was saved.`, 409);
+    return { document: { free, strands: changed.strands }, changed: changed.changed };
+  };
+
+  const brief = async (sessionId: string | null, input: LeadActionInput) => {
+    const parsed = briefInputSchema.safeParse(input);
+    if (!parsed.success) throw createError('brief is the goal, outcomes and rules as markdown text; edits is a list of { find, replace }; strands is a list of { id, text } or { id, close: true }. Nothing was saved.', 400);
+    const session = await requireLead(sessionId);
+    const { brief: whole, edits, strands } = parsed.data;
+    if (whole === undefined && edits === undefined && strands === undefined) {
+      const stored = await briefs.read(session.id);
+      if (stored === null) return { sessionId: session.id, brief: '', limit: BRIEF_MAX_LENGTH, empty: true };
+      const document = readBriefDocument(stored);
+      return { sessionId: session.id, brief: document.free, strands: document.strands, ...briefFill(document), empty: false, file: briefs.pathOf(session.id) };
+    }
+    return oneBriefWriteAtATime(session.id, async () => {
+      const { document, changed } = nextBrief(await briefs.read(session.id), parsed.data);
+      const body = writeBriefDocument(document);
+      if (body.length > BRIEF_MAX_LENGTH) {
+        throw createError(`The brief would be ${body.length} characters; the limit is ${BRIEF_MAX_LENGTH}. Close finished strands and condense the rest: rules and outcomes, not history. Nothing was saved.`, 400);
+      }
+      await briefs.write(session.id, `${body}\n`);
+      const saved = { sessionId: session.id, saved: true, ...briefFill(document), file: briefs.pathOf(session.id) };
+      return strands === undefined ? saved : { ...saved, strands: changed };
+    });
+  };
+
+  const digest = async (sessionId: string | null, input: LeadActionInput) => {
+    const fields = digestInputSchema.safeParse(input);
+    if (!fields.success) throw createError('questions, tracks, news and suggestions are lists. Nothing was saved.', 400);
+    const session = await requireLead(sessionId);
+    const lead = readLead(session.metadata);
+    if (DIGEST_SECTIONS.every((name) => fields.data[name] === undefined || fields.data[name] === null)) {
+      const open = lead ? openDigest(lead) : undefined;
+      return { sessionId: session.id, empty: !open, digest: open ?? null };
+    }
+    if (await briefs.read(session.id) === null) {
+      throw createError('This lead has no brief yet. Write the brief with lead.brief first, then send the digest again. Nothing was saved.', 409);
+    }
+    const parsed = parseDigestInput(fields.data);
+    if ('error' in parsed) throw createError(`${parsed.error}. Nothing was saved.`, 400);
+    const outcome: DigestWriteOutcome = { applied: null };
+    const { changed } = await updateMetadata(session.id, (current) => {
+      const stored = readLead(current);
+      if (!stored || stored.at !== lead?.at) return null;
+      const applied = applyDigestChanges(stored, parsed.changes, now());
+      outcome.applied = applied;
+      return 'error' in applied ? null : digestPatch(applied);
+    }, session.directory);
+    const written = outcome.applied;
+    if (written && 'error' in written) throw createError(`${written.error}. Nothing was saved.`, 409);
+    if (!changed || !written) throw createError('The user turned this session back into an ordinary one just now. Nothing was saved.', 409);
+    const notes = [
+      written.answeredRemoved.length > 0 ? 'The user answered the questions in answeredRemoved, so they left the queue; their answers reached you in a message.' : null,
+      written.droppedSuggestions.length > 0 ? 'The user dismissed the suggestions in droppedFromSuggestions before, so they were left out. Do not offer them again.' : null,
+    ].filter(Boolean);
+    const saved: SavedDigest = {
+      sessionId: session.id,
+      saved: true,
+      questions: written.digest.questions.map(({ id }) => id),
+      tracks: written.digest.tracks.map(({ id }) => id),
+      news: written.digest.news.length,
+    };
+    if (written.answeredRemoved.length > 0) saved.answeredRemoved = written.answeredRemoved;
+    if (written.droppedSuggestions.length > 0) saved.droppedFromSuggestions = written.droppedSuggestions;
+    if (notes.length > 0) saved.note = notes.join(' ');
+    return saved;
+  };
+
+  const handover = async (input: LeadActionInput, contextSessionId: string | null) => {
+    if (contextSessionId) throw createError('Only the user hands a session to a lead', 403);
+    const parsed = handoverInputSchema.safeParse(input);
+    if (!parsed.success) throw createError('sessionId and leadId are required', 400);
+    return handOver(parsed.data.sessionId, parsed.data.leadId);
+  };
+
+  const answer = async (input: LeadActionInput, contextSessionId: string | null) => {
+    if (contextSessionId) throw createError("Only the user answers a lead's questions", 403);
+    const parsed = answerInputSchema.safeParse(input);
+    if (!parsed.success) throw createError('sessionId is required; add and remove are lists of <id>@<at>', 400);
+    const session = await requireLead(parsed.data.sessionId);
+    const outcome: AnswerWriteOutcome = { answered: null };
+    await updateMetadata(session.id, (current) => {
+      const stored = readLead(current);
+      if (!stored) return null;
+      const answered = answeredAfter(stored, parsed.data.add ?? [], parsed.data.remove ?? []);
+      outcome.answered = answered;
+      const unchanged = answered.length === (stored.answered ?? []).length && answered.every((key, index) => stored.answered?.[index] === key);
+      return unchanged ? null : { openchamber: { lead: { answered } } };
+    }, session.directory);
+    if (!outcome.answered) throw createError('The user turned this session back into an ordinary one just now. Nothing was saved.', 409);
+    return { sessionId: session.id, answered: outcome.answered };
+  };
+
+  const avatar = async (input: LeadActionInput, contextSessionId: string | null) => {
+    if (contextSessionId) throw createError("Only the user picks a lead's face", 403);
+    const parsed = avatarInputSchema.safeParse(input);
+    if (!parsed.success) throw createError(`sessionId, at, icon (one of ${LEAD_BOT_KEYS.join(', ')}) and color (one of ${LEAD_COLOR_KEYS.join(', ')}, a #rrggbb color or null) are required`, 400);
+    const { sessionId: id, at, icon, color } = parsed.data;
+    const session = await requireLead(id);
+    const outcome = { written: false };
+    await updateMetadata(session.id, (current) => {
+      if (readLead(current)?.at !== at) return null;
+      outcome.written = true;
+      return { openchamber: { lead: { avatar: { icon, color: color ?? LEAD_NO_COLOR } } } };
+    }, session.directory);
+    if (!outcome.written) throw createError('This session stopped being that lead just now. Nothing was saved.', 409);
+    return { sessionId: session.id, avatar: { icon, color } };
+  };
+
+  const execute = async (action: string, input: LeadActionInput, contextSessionId: string | null) => {
+    if (action === 'lead.handover') return handover(input, contextSessionId);
+    if (action === 'lead.answer') return answer(input, contextSessionId);
+    if (action === 'lead.avatar') return avatar(input, contextSessionId);
+    if (action === 'lead.brief' || action === 'lead.digest') {
+      const error = leadFieldError(action, input);
+      if (error) throw createError(error, 400);
+      return action === 'lead.brief' ? brief(contextSessionId, input) : digest(contextSessionId, input);
+    }
+    throw createError(`Unsupported lead action: ${action}`, 400);
+  };
+
+  return { execute };
+};

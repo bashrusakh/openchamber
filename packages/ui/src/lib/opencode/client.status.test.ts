@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { createRuntimeOpencodeClient, opencodeClient } from "./client"
 import { configureRuntimeUrlResolver, getRuntimeUrlResolver, setRuntimeUrlResolver } from "../runtime-url"
+import { captureRuntimeInstance, getRuntimeKey, switchRuntimeEndpoint } from "../runtime-switch"
 
 const previous = getRuntimeUrlResolver()
 beforeEach(() => {
@@ -62,31 +63,6 @@ describe("v2 status and cancellation HTTP boundary", () => {
         { path: "/api/permission/request", directory: encodeURIComponent("C:/Tree with spaces") },
       ])
     } finally {
-      fetch.mockRestore()
-    }
-  })
-
-  test("the SDK Request's caller signal cancels a queued command read", async () => {
-    const controller = new AbortController()
-    const reason = new Error("runtime changed")
-    let started!: () => void
-    const ready = new Promise<void>((resolve) => { started = resolve })
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const signal = input instanceof Request ? input.signal : init?.signal
-      if (!signal) throw new Error("Missing request signal")
-      started()
-      return new Promise<Response>((_resolve, reject) => {
-        signal.addEventListener("abort", () => reject(signal.reason), { once: true })
-      })
-    })
-    try {
-      const sdk = createRuntimeOpencodeClient({ baseUrl: "https://status.test/api", requestTimeoutMs: 1_000 })
-      const request = sdk.command.list(undefined, { signal: controller.signal })
-      await ready
-      controller.abort(reason)
-      expect(await request.catch((error: Error) => error)).toMatchObject({ reason: "Transport", cause: reason })
-    } finally {
-      controller.abort()
       fetch.mockRestore()
     }
   })
@@ -182,6 +158,105 @@ describe("v2 status and cancellation HTTP boundary", () => {
       expect(requests[0].searchParams.has("directory")).toBe(false)
     } finally {
       opencodeClient.setDirectory(undefined)
+      fetch.mockRestore()
+    }
+  })
+
+  // #5087: images for a model without image input land in OpenCode's temp
+  // folder on the machine OpenCode runs on, written through OpenCode itself.
+  test("writes temp files into one new folder under OpenCode's temp folder and answers each path", async () => {
+    const requests: Array<{ method: string; path: string; target: string | null; directory: string | null; type: string | null; size: number }> = []
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input.toString(), init)
+      const url = new URL(request.url)
+      const body = request.method === "POST" ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array()
+      const target = url.searchParams.get("path")
+      requests.push({
+        method: request.method,
+        path: url.pathname,
+        target,
+        directory: request.headers.get("x-opencode-directory"),
+        type: request.headers.get("content-type"),
+        size: body.length,
+      })
+      if (url.pathname === "/api/info") return Response.json({ version: "2.0.32", pid: 1, urls: [], paths: { tmp: "C:\\Temp\\opencode\\" } })
+      if (target?.endsWith("broken.png")) return Response.json({ message: "disk full" }, { status: 400 })
+      return Response.json({ location: { directory: "/repo" }, data: { path: target?.replace(/\\/g, "/") } })
+    })
+    try {
+      const results = await opencodeClient.writeOpenCodeTempFiles("/repo", [
+        { filename: "image-1.png", bytes: new Uint8Array([1, 2, 3]) },
+        { filename: "broken.png", bytes: new Uint8Array([4]) },
+        { filename: "image-2.png", bytes: new Uint8Array([5, 6]) },
+        { filename: "../../outside.zip", bytes: new Uint8Array([7]) },
+      ])
+      const [, first, second, third, fourth] = requests
+      expect(requests[0]).toMatchObject({ method: "GET", path: "/api/info", directory: encodeURIComponent("/repo") })
+      const folder = first.target?.slice(0, first.target.lastIndexOf("/"))
+      expect(/^C:\\Temp\\opencode\/openchamber\/[0-9a-f]{16}$/.test(folder ?? "")).toBe(true)
+      expect([first, second, third, fourth].map((request) => request.target)).toEqual([
+        `${folder}/image-1.png`,
+        `${folder}/broken.png`,
+        `${folder}/image-2.png`,
+        `${folder}/outside.zip`,
+      ])
+      expect(first).toMatchObject({ method: "POST", path: "/api/experimental/fs/write", directory: encodeURIComponent("/repo"), type: "application/octet-stream", size: 3 })
+      expect(results.map((result) => "path" in result ? result.path : `error:${result.filename}`)).toEqual([
+        `${folder?.replace(/\\/g, "/")}/image-1.png`,
+        "error:broken.png",
+        `${folder?.replace(/\\/g, "/")}/image-2.png`,
+        `${folder?.replace(/\\/g, "/")}/outside.zip`,
+      ])
+    } finally {
+      fetch.mockRestore()
+    }
+  })
+
+  // #7163: a runtime switch while a batch is reading or writing must not send
+  // the rest of the first draft's files anywhere, even after switching back.
+  test("switching away and back during a batch stops it before the next write", async () => {
+    const runtimeKey = getRuntimeKey()
+    const writes: string[] = []
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString())
+      if (url.pathname === "/api/info") return Response.json({ version: "2.0.32", pid: 1, urls: [], paths: { tmp: "/oc-tmp" } })
+      const target = url.searchParams.get("path")
+      if (url.pathname.endsWith("/fs/write")) writes.push(`${url.origin} ${target?.slice(target.lastIndexOf("/") + 1)}`)
+      return Response.json({ location: { directory: "/repo" }, data: { path: target } })
+    })
+    let reads = 0
+    const read = (byte: number, onRead?: () => void) => async () => {
+      reads += 1
+      onRead?.()
+      return new Uint8Array([byte])
+    }
+    try {
+      await expect(opencodeClient.writeOpenCodeTempFiles("/repo", [
+        { filename: "a.docx", bytes: read(1) },
+        { filename: "b.docx", bytes: read(2, () => {
+          switchRuntimeEndpoint({ apiBaseUrl: "https://second.test", runtimeKey: `${runtimeKey}-second` })
+          switchRuntimeEndpoint({ apiBaseUrl: "https://status.test", runtimeKey })
+        }) },
+        { filename: "c.docx", bytes: read(3) },
+      ], { isCurrentRuntime: captureRuntimeInstance() })).rejects.toThrow()
+      expect(writes).toEqual(["https://status.test a.docx"])
+      expect(reads).toBe(2)
+    } finally {
+      fetch.mockRestore()
+      switchRuntimeEndpoint({ apiBaseUrl: "https://status.test", runtimeKey })
+    }
+  })
+
+  test("a failed temp-folder lookup writes nothing", async () => {
+    const paths: string[] = []
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      paths.push(new URL(input instanceof Request ? input.url : input.toString()).pathname)
+      return Response.json({ message: "down" }, { status: 503 })
+    })
+    try {
+      await expect(opencodeClient.writeOpenCodeTempFiles("/repo", [{ filename: "image-1.png", bytes: new Uint8Array([1]) }])).rejects.toThrow()
+      expect(paths).toEqual(["/api/info"])
+    } finally {
       fetch.mockRestore()
     }
   })

@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { spawnManagedOpenCodeProcess } from './managed-opencode-process';
+import { createManagedProcessRegistry } from './opencodeProcessRegistry';
 
 const alive = (pid: number) => {
   try { process.kill(pid, 0); return true; } catch { return false; }
@@ -11,18 +12,18 @@ const alive = (pid: number) => {
 const readPids = async (marker: string) => (await fs.readFile(marker, 'utf8').catch(() => ''))
   .trim().split('\n').filter(Boolean).map(Number);
 
-for (const mode of ['timeout', 'malformed', 'abort', 'ready']) {
+for (const mode of ['timeout', 'malformed', 'abort', 'ready', 'ready-stdio']) {
   test(`managed ${mode} reaps parent and SIGTERM-resistant descendant`, async () => {
     const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-vscode-managed-'));
     const marker = path.join(cwd, 'pids');
     const registry = path.join(cwd, 'registry');
-    const previous = process.env.OPENCHAMBER_MANAGED_PROCESS_REGISTRY;
-    process.env.OPENCHAMBER_MANAGED_PROCESS_REGISTRY = registry;
     const descendant = `process.on('SIGTERM', () => {}); require('node:fs').appendFileSync(${JSON.stringify(marker)}, process.pid + '\\n'); process.stdout.write('ready'); setInterval(() => {}, 1000);`;
     let message = '';
     // OpenCode 2.x prints the line without the `opencode ` prefix.
     if (mode === 'malformed') message = 'server listening without URL\n';
     if (mode === 'ready') message = 'server listening on http://127.0.0.1:45678\n';
+    // `serve --stdio`, used on Windows, prints only the URL as JSON.
+    if (mode === 'ready-stdio') message = '{"url":"http://127.0.0.1:45678"}\n';
     const script = `
       require('node:fs').appendFileSync(${JSON.stringify(marker)}, process.pid + '\\n');
       const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: ['ignore', 'pipe', 'ignore'] });
@@ -31,6 +32,7 @@ for (const mode of ['timeout', 'malformed', 'abort', 'ready']) {
     `;
     const controller = new AbortController();
     const server = spawnManagedOpenCodeProcess(process.execPath, ['-e', script], {
+      registry: createManagedProcessRegistry({ directory: registry }),
       cwd, env: process.env, port: 45678, timeoutMs: 1500,
       signal: controller.signal, sourceBinary: process.execPath, appBundleHint: '',
     });
@@ -49,7 +51,7 @@ for (const mode of ['timeout', 'malformed', 'abort', 'ready']) {
       }
       if (mode === 'abort') controller.abort();
       const error = await result;
-      if (mode === 'ready') {
+      if (mode === 'ready' || mode === 'ready-stdio') {
         assert.equal(error, null);
         assert.equal(server.url, 'http://127.0.0.1:45678');
         await Promise.all([server.close(), server.close()]);
@@ -64,8 +66,6 @@ for (const mode of ['timeout', 'malformed', 'abort', 'ready']) {
     } finally {
       await server.close().catch(() => {});
       for (const pid of await readPids(marker)) if (alive(pid)) process.kill(pid, 'SIGKILL');
-      if (previous === undefined) delete process.env.OPENCHAMBER_MANAGED_PROCESS_REGISTRY;
-      else process.env.OPENCHAMBER_MANAGED_PROCESS_REGISTRY = previous;
       await fs.rm(cwd, { recursive: true, force: true });
     }
   });

@@ -1,6 +1,6 @@
 {
   "name": "@openchamber/example-tasks-demo",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "openchamber": {
     "apiVersion": 1,
@@ -9,13 +9,18 @@
         "id": "tasks-demo",
         "name": "Task Board",
         "icon": "task",
-        "entry": "panel/index.html"
+        "entry": "panel/index.html",
+        "mobile": true
       },
       "attach": {
         "mode": "dialog",
         "entry": "panel/attach.html"
       },
-      "page": { "entry": "panel/page.html", "title": "Tasks board" },
+      "page": {
+        "entry": "panel/page.html",
+        "title": "Tasks board",
+        "mobile": true
+      },
       "capabilities": [
         "prompt",
         "sessions",
@@ -49,7 +54,29 @@
       ],
       "tools": [
         {
-          "match": "mcp.tasks.*",
+          "match": "tasks_get",
+          "name": "Task",
+          "icon": "task",
+          "title": "{input.id}",
+          "output": "card",
+          "card": {
+            "label": "{output.id}",
+            "title": "{output.title}",
+            "status": {
+              "value": "{output.status}",
+              "tones": {
+                "In progress": "info",
+                "In review": "warning"
+              }
+            },
+            "open": {
+              "label": "Open task",
+              "item": "{output.id}"
+            }
+          }
+        },
+        {
+          "match": "tasks_*",
           "name": "Tasks",
           "icon": "checkbox-circle",
           "title": "{input.id}",
@@ -60,7 +87,22 @@
             "status"
           ]
         }
-      ]
+      ],
+      "links": {
+        "action": "open",
+        "identifier": {
+          "keys": [
+            "DEMO"
+          ]
+        },
+        "urls": {
+          "origin": "https://example.com",
+          "identifier": "short-code",
+          "item": [
+            "/tasks/{id}"
+          ]
+        }
+      }
     }
   },
   "dependencies": {

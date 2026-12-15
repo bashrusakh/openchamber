@@ -35,21 +35,63 @@ describe('chooseBridgeGitGenerationModel', () => {
     assert.deepEqual(choice, { providerID: 'openrouter', modelID: 'meta/llama-3' });
   });
 
+  test('the selected thinking variant travels with the small-model override', () => {
+    const choice = chooseBridgeGitGenerationModel(
+      {},
+      { smallModelUseDefault: false, smallModelOverride: 'openai/gpt-4.1-mini', smallModelVariant: 'high' },
+      catalogOf('openai/gpt-4.1-mini'),
+    );
+    assert.deepEqual(choice, { providerID: 'openai', modelID: 'gpt-4.1-mini', variant: 'high' });
+  });
+
+  test('a variant the catalog lists for the model is kept', () => {
+    const choice = chooseBridgeGitGenerationModel(
+      {},
+      { smallModelUseDefault: false, smallModelOverride: 'openai/gpt-4.1-mini', smallModelVariant: 'high' },
+      catalogOf('openai/gpt-4.1-mini'),
+      null,
+      (_providerID, _modelID, variant) => variant === 'high',
+    );
+    assert.deepEqual(choice, { providerID: 'openai', modelID: 'gpt-4.1-mini', variant: 'high' });
+  });
+
+  test('a variant the catalog knows the model does not list is dropped', () => {
+    const choice = chooseBridgeGitGenerationModel(
+      {},
+      { smallModelUseDefault: false, smallModelOverride: 'openai/gpt-4.1-mini', smallModelVariant: 'high' },
+      catalogOf('openai/gpt-4.1-mini'),
+      null,
+      () => false,
+    );
+    assert.deepEqual(choice, { providerID: 'openai', modelID: 'gpt-4.1-mini' });
+  });
+
+  test('a title-agent variant is carried and validated the same way', () => {
+    const choice = chooseBridgeGitGenerationModel(
+      {},
+      {},
+      catalogOf('sidecar/tiny-model'),
+      { providerID: 'sidecar', modelID: 'tiny-model', variant: 'low' },
+      (_providerID, _modelID, variant) => variant === 'low',
+    );
+    assert.deepEqual(choice, { providerID: 'sidecar', modelID: 'tiny-model', variant: 'low' });
+  });
+
   test('override is ignored when smallModelUseDefault is not false', () => {
     const hasModel = catalogOf('openai/gpt-4.1-mini');
     for (const useDefault of [true, undefined, 'false']) {
       const choice = chooseBridgeGitGenerationModel(
         {},
-        { smallModelUseDefault: useDefault, smallModelOverride: 'openai/gpt-4.1-mini' },
+        { smallModelUseDefault: useDefault, smallModelOverride: 'openai/gpt-4.1-mini', smallModelVariant: 'high' },
         hasModel,
       );
       assert.deepEqual(choice, { providerID: 'zen', modelID: BRIDGE_ZEN_DEFAULT_MODEL });
     }
   });
 
-  test('override is ignored when it is not in the catalog or malformed', () => {
+  test('override is ignored when it is malformed', () => {
     const hasModel = catalogOf('openai/gpt-4.1-mini');
-    for (const override of ['openai/gpt-4o', 'openai', '/gpt-4.1-mini', 'openai/', '  ', 42]) {
+    for (const override of ['openai', '/gpt-4.1-mini', 'openai/', '  ', 42]) {
       const choice = chooseBridgeGitGenerationModel(
         {},
         { smallModelUseDefault: false, smallModelOverride: override },
@@ -118,13 +160,13 @@ describe('chooseBridgeGitGenerationModel', () => {
     );
   });
 
-  test('a title-agent model missing from the catalog falls back to zen', () => {
-    const choice = chooseBridgeGitGenerationModel(
-      {},
-      {},
-      catalogOf('anthropic/claude-sonnet-4'),
-      { providerID: 'sidecar', modelID: 'tiny-model' },
-    );
-    assert.deepEqual(choice, { providerID: 'zen', modelID: BRIDGE_ZEN_DEFAULT_MODEL });
+  test('a chosen model that is unavailable is refused, not replaced', () => {
+    const title = { providerID: 'sidecar', modelID: 'tiny-model' };
+    const settings = { smallModelUseDefault: false, smallModelOverride: 'openai/gpt-4o', zenModel: 'other' };
+    const refused = /openai\/gpt-4o, is turned off or unavailable/;
+    assert.throws(() => chooseBridgeGitGenerationModel({}, settings, catalogOf('sidecar/tiny-model'), title), refused);
+    assert.throws(() => chooseBridgeGitGenerationModel({}, settings, catalogOf('anthropic/claude-sonnet-4'), title), refused);
+    assert.throws(() => chooseBridgeGitGenerationModel({}, {}, catalogOf('anthropic/claude-sonnet-4'), title), /sidecar\/tiny-model/);
+    assert.throws(() => chooseBridgeGitGenerationModel({ providerId: 'openai', modelId: 'gpt-4o', zenModel: 'other' }, {}, () => false), refused);
   });
 });

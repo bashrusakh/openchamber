@@ -13,10 +13,10 @@ import { useI18n } from '@/lib/i18n';
 import { formatGoalTokens } from '@/lib/sessionGoalMetadata';
 import { cn } from '@/lib/utils';
 import type { ModelFieldErrors, ModelRow } from './custom-provider-form';
+import type { ModelPriceField } from './model-numbers';
+import { MODEL_CAPABILITIES } from './model-capabilities';
 
-const MODEL_CAPABILITIES = ['text', 'image', 'audio', 'video', 'pdf'] as const;
-
-export type ModelTextField = 'id' | 'name' | 'variants' | 'contextWindow' | 'maxOutputTokens';
+export type ModelTextField = 'id' | 'name' | 'variants' | 'contextWindow' | 'maxOutputTokens' | ModelPriceField;
 export type ModelCapabilityList = 'inputCapabilities' | 'outputCapabilities';
 
 type Props = {
@@ -27,19 +27,22 @@ type Props = {
   onChange: (key: ModelTextField, value: string) => void;
   onToggleCapability: (target: ModelCapabilityList, capability: string) => void;
   onToolsChange: (tools: boolean) => void;
+  onImageGenerationChange: (imageGeneration: boolean) => void;
   onRemove?: () => void;
 };
+
+const PRICE_FIELDS = [
+  { field: 'inputPrice', labelKey: 'settings.providers.page.custom.models.inputPrice' },
+  { field: 'outputPrice', labelKey: 'settings.providers.page.custom.models.outputPrice' },
+  { field: 'cacheReadPrice', labelKey: 'settings.providers.page.custom.models.cacheReadPrice' },
+  { field: 'cacheWritePrice', labelKey: 'settings.providers.page.custom.models.cacheWritePrice' },
+] as const;
 
 const positive = (value: string): number | null => {
   const parsed = Number(value.trim());
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 };
 
-/**
- * One model of a custom provider. Collapsed, it reads as a single line (name,
- * id, the limits and anything beyond plain text), so a provider with dozens
- * of imported models stays scannable; the editor opens on demand.
- */
 export const CustomProviderModelRow: React.FC<Props> = ({
   model,
   errors,
@@ -48,6 +51,7 @@ export const CustomProviderModelRow: React.FC<Props> = ({
   onChange,
   onToggleCapability,
   onToolsChange,
+  onImageGenerationChange,
   onRemove,
 }) => {
   const { t } = useI18n();
@@ -70,7 +74,7 @@ export const CustomProviderModelRow: React.FC<Props> = ({
   );
 
   return (
-    <div className="border-b border-border/50 last:border-b-0">
+    <div className="border-b border-edge last:border-b-0">
       <div className="flex items-center gap-1 py-1">
         <button
           type="button"
@@ -166,6 +170,29 @@ export const CustomProviderModelRow: React.FC<Props> = ({
             </div>
           </div>
 
+          <div className="space-y-1">
+            <div className="flex items-center gap-1">
+              <span className={SETTINGS_FIELD_LABEL_CLASS}>{t('settings.providers.page.custom.models.prices')}</span>
+              <SettingsInfoHint>{t('settings.providers.page.custom.models.pricesInfo')}</SettingsInfoHint>
+            </div>
+            <div className="grid grid-cols-1 gap-2 @xl:grid-cols-2">
+              {PRICE_FIELDS.map(({ field, labelKey }) => (
+                <div key={field}>
+                  <label className={SETTINGS_FIELD_LABEL_CLASS}>{t(labelKey)}</label>
+                  <Input
+                    inputMode="decimal"
+                    value={model[field]}
+                    onChange={(event) => onChange(field, event.target.value)}
+                    className="mt-1 h-8 rounded-md px-3 font-mono text-xs"
+                    aria-invalid={Boolean(errors?.[field])}
+                    aria-label={t(labelKey)}
+                  />
+                  {fieldError(errors?.[field])}
+                </div>
+              ))}
+            </div>
+          </div>
+
           <div>
             <div className="flex items-center gap-1">
               <label className={SETTINGS_FIELD_LABEL_CLASS}>{t('settings.providers.page.custom.models.variantsLabel')}</label>
@@ -200,6 +227,13 @@ export const CustomProviderModelRow: React.FC<Props> = ({
               </div>
             </div>
           ))}
+
+          <SettingsCheckboxRow
+            checked={model.type === 'image'}
+            onChange={onImageGenerationChange}
+            label={t('settings.providers.page.custom.models.imageGeneration')}
+            ariaLabel={t('settings.providers.page.custom.models.imageGeneration')}
+          />
 
           <SettingsCheckboxRow
             checked={model.tools}

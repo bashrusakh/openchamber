@@ -1,10 +1,15 @@
-import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import { beforeEach, describe, expect, test } from 'bun:test';
 import type { McpDraft } from './useMcpConfigStore';
+import { directoryEnvironment } from './test-support/directoryEnvironment';
+
+const environment = directoryEnvironment({ home: '/workspace', fakeTimers: false });
 
 /** The parts of the MCP write body these tests make claims about. */
 type CapturedMcpBody = {
   protocol?: string | null;
   codemode?: boolean | null;
+  pool?: boolean | null;
+  cwd?: string | null;
   oauth?: {
     client_id?: string;
     callback_port?: number;
@@ -16,37 +21,26 @@ type CapturedRequest = { url: string; method: string; body: CapturedMcpBody };
 
 let captured: CapturedRequest[] = [];
 let listResponse: unknown[] = [];
+let delayedList: Promise<Response> | null = null;
 
 const runtimeFetchMock = async (url: string, init?: RequestInit) => {
   const method = init?.method ?? 'GET';
   if (method === 'GET') {
+    if (delayedList) return delayedList;
     return new Response(JSON.stringify(listResponse), { headers: { 'Content-Type': 'application/json' } });
   }
   captured.push({ url, method, body: JSON.parse(String(init?.body ?? '{}')) });
   return new Response(JSON.stringify({}), { headers: { 'Content-Type': 'application/json' } });
 };
 
-mock.module('@/lib/runtime-fetch', () => ({ runtimeFetch: runtimeFetchMock }));
-
-mock.module('@/lib/opencode/client', () => ({
-  opencodeClient: { getDirectory: () => '/workspace/project' },
-}));
-
-mock.module('@/stores/useProjectsStore', () => ({
-  useProjectsStore: {
-    getState: () => ({ getActiveProject: () => ({ path: '/workspace/project' }) }),
-  },
-}));
-
-mock.module('@/lib/configUpdate', () => ({
-  startConfigUpdate: mock(() => undefined),
-  finishConfigUpdate: mock(() => undefined),
-  updateConfigUpdateMessage: mock(() => undefined),
-}));
-
-mock.module('@/stores/useAgentsStore', () => ({
-  refreshAfterOpenCodeRestart: mock(async () => undefined),
-}));
+environment.respond(async (url, init) => {
+  if (url.pathname.startsWith('/api/config/mcp')) return runtimeFetchMock(`${url.pathname}${url.search}`, init);
+  if (url.pathname === '/api/fs/home') return Response.json({ home: '/workspace', chatsRoot: '/workspace/chats' });
+  if (url.pathname === '/api/location' || url.pathname === '/api/session') return Response.json({}, { status: 401 });
+  throw new Error(`Unexpected request: ${url}`);
+});
+const { useProjectsStore } = await import('./useProjectsStore');
+useProjectsStore.setState({ projects: [{ id: 'project', path: '/workspace/project' }], activeProjectId: 'project' });
 
 const { useMcpConfigStore } = await import('./useMcpConfigStore');
 
@@ -66,7 +60,7 @@ const remoteDraft = (overrides: Partial<McpDraft> = {}): McpDraft => ({
   oauthRedirectUri: '',
   oauthCallbackPort: '',
   oauthAuthServerMetadataUrl: '',
-  protocol: 'legacy',
+  protocol: 'auto',
   timeoutStartup: '',
   timeoutCatalog: '',
   timeoutExecution: '',
@@ -83,8 +77,8 @@ describe('useMcpConfigStore MCP body', () => {
     listResponse = [];
   });
 
-  test('saving legacy writes a removal so the config file stays clean', async () => {
-    await useMcpConfigStore.getState().updateMcp('example', remoteDraft({ protocol: 'legacy' }));
+  test('saving auto writes a removal so OpenCode uses its default negotiation', async () => {
+    await useMcpConfigStore.getState().updateMcp('example', remoteDraft({ protocol: 'auto' }));
     expect(lastBody().protocol).toBeNull();
   });
 
@@ -100,8 +94,8 @@ describe('useMcpConfigStore MCP body', () => {
   });
 
   test('saving a non-default protocol writes the value', async () => {
-    await useMcpConfigStore.getState().updateMcp('example', remoteDraft({ protocol: 'auto' }));
-    expect(lastBody().protocol).toBe('auto');
+    await useMcpConfigStore.getState().updateMcp('example', remoteDraft({ protocol: 'legacy' }));
+    expect(lastBody().protocol).toBe('legacy');
 
     await useMcpConfigStore.getState().updateMcp('example', remoteDraft({ protocol: '2026-07-28' }));
     expect(lastBody().protocol).toBe('2026-07-28');
@@ -112,9 +106,20 @@ describe('useMcpConfigStore MCP body', () => {
       type: 'local',
       url: '',
       command: ['npx', 'some-mcp'],
-      protocol: 'auto',
+      protocol: 'legacy',
+      pool: 'off',
+      cwd: ' ../tools ',
     }));
-    expect(lastBody().protocol).toBe('auto');
+    expect(lastBody().protocol).toBe('legacy');
+    expect(lastBody().pool).toBe(false);
+    expect(lastBody().cwd).toBe('../tools');
+  });
+
+  test('sharing preserves explicit choices and clears an override for default', async () => {
+    for (const [pool, expected] of [['on', true], ['off', false], ['default', null]] as const) {
+      await useMcpConfigStore.getState().updateMcp('example', remoteDraft({ pool }));
+      expect(lastBody().pool).toBe(expected);
+    }
   });
 
   test('the metadata URL is written into the oauth block', async () => {
@@ -148,6 +153,37 @@ describe('useMcpConfigStore round trip', () => {
   beforeEach(() => {
     captured = [];
     listResponse = [];
+  });
+
+  test('a retired read cannot replace the new runtime catalog at the same directory', async () => {
+    const directory = '/same-directory';
+    const store = useMcpConfigStore.getState();
+    let finish!: (response: Response) => void;
+    delayedList = new Promise<Response>((resolve) => { finish = resolve; });
+    const oldRead = store.loadMcpConfigs({ directory, force: true });
+    await environment.settle();
+    store.resetForRuntimeSwitch();
+    delayedList = null;
+    listResponse = [{ name: 'new', type: 'local', command: [] }];
+    expect(await store.loadMcpConfigs({ directory })).toBe(true);
+    finish(Response.json([{ name: 'old', type: 'local', command: [] }]));
+    expect(await oldRead).toBe(false);
+    expect(store.getMcpServersForDirectory(directory).map(({ name }) => name)).toEqual(['new']);
+  });
+
+  test('a forced refresh supplies its result to earlier callers for the same directory', async () => {
+    const store = useMcpConfigStore.getState();
+    const directory = '/overlapping-refresh';
+    let finish!: (response: Response) => void;
+    delayedList = new Promise<Response>((resolve) => { finish = resolve; });
+    const oldRead = store.loadMcpConfigs({ directory });
+    await environment.settle();
+    delayedList = null;
+    listResponse = [{ name: 'replacement', type: 'local', command: [] }];
+    expect(await store.loadMcpConfigs({ directory, force: true })).toBe(true);
+    finish(Response.json([]));
+    expect(await oldRead).toBe(true);
+    expect(store.getMcpServersForDirectory(directory).map(({ name }) => name)).toEqual(['replacement']);
   });
 
   test('a stored entry exposes protocol and the metadata URL to the editor', async () => {

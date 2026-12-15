@@ -1,4 +1,5 @@
 import { rankByQuery } from '@/lib/search/fuzzySearch';
+import { SettingsProjectSelector } from '@/components/sections/shared/SettingsProjectSelector';
 import React from 'react';
 
 import { Button } from '@/components/ui/button';
@@ -17,18 +18,20 @@ import {
 } from '@/components/ui/dialog';
 import { Icon } from '@/components/icon/Icon';
 
-import { useSkillsCatalogStore } from '@/stores/useSkillsCatalogStore';
+import { CatalogStoreContext, useCatalogPageStore, useCatalogStore as useSkillsCatalogStore } from './settingsCatalogStore';
 import { useSkillsStore } from '@/stores/useSkillsStore';
-import { useSettingsDirectory } from '@/hooks/useSettingsDirectory';
+import { hasSettingsCheckout, useSettingsDirectory } from '@/hooks/useSettingsDirectory';
 import { toast } from '@/components/ui';
 import { useShallow } from 'zustand/react/shallow';
 import { cn } from '@/lib/utils';
 import type { SkillsCatalogItem, SkillsCatalogSource } from '@/lib/api/types';
-import { loadDesktopSettings, updateDesktopSettings } from '@/lib/persistence';
+import { readCatalogSettings, writeCatalogSettings } from './catalogSettings';
 import { getCurrentIntlLocale, useI18n } from '@/lib/i18n';
 
 import { AddCatalogDialog } from './AddCatalogDialog';
 import { InstallSkillDialog } from './InstallSkillDialog';
+import { SkillsCatalogRows } from './SkillsCatalogRows';
+import { skillCatalogUrl } from './skillCatalogUrl';
 
 type SkillsMode = 'manual' | 'external';
 
@@ -37,25 +40,6 @@ interface SkillsCatalogPageProps {
   onModeChange: (mode: SkillsMode) => void;
   showModeTabs?: boolean;
 }
-
-const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-
-const getRepoUrl = (source: string): string | null => {
-  const trimmed = source.trim();
-  if (!GITHUB_REPO_PATTERN.test(trimmed)) {
-    return null;
-  }
-  return `https://github.com/${trimmed}`;
-};
-
-const getSkillUrl = (item: SkillsCatalogItem): string | null => {
-  const repoUrl = getRepoUrl(item.repoSource);
-  if (!repoUrl) {
-    return null;
-  }
-  const skillPath = [item.repoSubpath, item.skillDir].filter(Boolean).join('/');
-  return skillPath ? `${repoUrl}/tree/HEAD/${skillPath}` : repoUrl;
-};
 
 let cachedStarsFormatter: { locale: string; formatter: Intl.NumberFormat } | null = null;
 
@@ -164,7 +148,11 @@ const SourceCard: React.FC<{
   );
 };
 
-export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onModeChange, showModeTabs = true }) => {
+export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = (props) => {
+  const store = useCatalogPageStore();
+  return <CatalogStoreContext.Provider value={store}><CatalogContent {...props} /></CatalogStoreContext.Provider>;
+};
+const CatalogContent: React.FC<SkillsCatalogPageProps> = ({ mode, onModeChange, showModeTabs = true }) => {
   const { t } = useI18n();
   const {
     sources,
@@ -208,7 +196,6 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
     void loadCatalog();
   }, [loadCatalog]);
 
-  // Load every source in the background so global search covers all of them.
   React.useEffect(() => {
     const unloaded = sources.filter((src) => !loadedSourceIds[src.id]);
     if (unloaded.length === 0) {
@@ -276,9 +263,9 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
     ? filtered.find((item) => item.installable || item.installed?.isInstalled)?.sourceId
     : selectedSourceId);
   const selectedToInstall = selectedItems.filter((item) => !item.installed?.isInstalled);
-  const selectedToUninstall = selectedItems.filter((item) => item.installed?.isInstalled);
+  const selectedToUninstall = selectedItems.filter((item) => item.installed?.isInstalled && item.installed.scope && item.installed.source);
   const selectableItems = filtered.filter((item) => (
-    (item.installable || item.installed?.isInstalled)
+    (item.installed?.isInstalled ? item.installed.scope && item.installed.source : item.installable)
     && item.sourceId === selectedSourceForBatch
   ));
   const batchSourceLabel = sources.find((source) => source.id === selectedSourceForBatch)?.label;
@@ -324,9 +311,10 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
     const remaining: SkillsCatalogItem[] = [];
     const refreshedSources = new Set<string>();
     for (const item of uninstallItems) {
-      const directory = item.installed?.scope === 'project' ? settingsDirectory : null;
-      const success = (item.installed?.scope !== 'project' || Boolean(directory))
-        && await deleteSkill(item.skillName, directory);
+      const directory = settingsDirectory;
+      const { scope, source, installationId } = item.installed ?? {};
+      const success = scope && source && (scope !== 'project' || hasSettingsCheckout(directory))
+        && await deleteSkill(item.skillName, directory, { scope, source, installationId });
       if (success) {
         refreshedSources.add(item.sourceId);
         setSelectedSkillKeys((current) => {
@@ -353,16 +341,14 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
 
     setIsRemovingCatalog(true);
     try {
-      const settings = await loadDesktopSettings();
-      // A failed load is not an empty list: writing [] here would drop every
-      // other catalog along with the selected one.
+      const settings = await readCatalogSettings(settingsDirectory);
       if (!settings) {
         toast.error(t('settings.skills.catalog.add.toast.saveFailed'));
         return;
       }
       const catalogs = settings.skillCatalogs ?? [];
       const updated = catalogs.filter((c) => c.id !== selectedSourceId);
-      const saved = await updateDesktopSettings({ skillCatalogs: updated });
+      const saved = await writeCatalogSettings(updated, settingsDirectory);
       if (!saved.ok) {
         toast.error(t('settings.skills.catalog.add.toast.saveFailed'));
         return;
@@ -383,8 +369,6 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
     ? t('settings.skills.catalog.page.list.searchTitle')
     : (selectedSource?.label ?? '');
 
-  // The selected source has no items yet and a load is in flight — show the
-  // loading state instead of a stale list from the previously selected source.
   const isSelectedSourceLoading = !isSearching
     && selectedSourceId !== null
     && !loadedSourceIds[selectedSourceId]
@@ -395,7 +379,9 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
       <SettingsPageLayout
         title={t('settings.skills.catalog.page.title')}
         showSaveStatus={false}
+        namedBySidebar
       >
+      <SettingsProjectSelector className="ms-auto mb-4 w-56 max-w-full" />
       {showModeTabs && (
             <div className="mb-4">
               <div className="h-7">
@@ -416,10 +402,6 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
               </div>
             </div>
           )}
-
-        <p className="typography-meta text-muted-foreground mb-4">
-          {t('settings.skills.catalog.page.subtitle')}
-        </p>
 
         <div data-settings-item="skills.catalog.search" className="mb-5">
           <div className="relative max-w-md">
@@ -449,7 +431,6 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
 
         <SettingsSection
           title={t('settings.skills.catalog.page.section.sources')}
-          divider={false}
           settingsItem="skills.catalog.source"
           contentClassName="space-y-0"
         >
@@ -482,7 +463,7 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
                 <span className="typography-ui-label text-muted-foreground block">
                   {t('settings.skills.catalog.page.source.addOwnTitle')}
                 </span>
-                <span className="typography-micro text-muted-foreground/70 block mt-0.5">
+                <span className="typography-micro text-muted-foreground block mt-0.5">
                   {t('settings.skills.catalog.page.source.addOwnDescription')}
                 </span>
               </span>
@@ -518,7 +499,7 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
               <span className="typography-micro font-medium uppercase tracking-wide text-muted-foreground truncate">
                 {listTitle}
               </span>
-              <span className="typography-micro text-muted-foreground/70 shrink-0">
+              <span className="typography-micro text-muted-foreground shrink-0">
                 {t('settings.skills.catalog.page.foundCount', { count: filtered.length })}
               </span>
             </div>
@@ -609,25 +590,27 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
               </div>
             ) : filtered.length === 0 ? (
               <div className="py-8 text-center text-muted-foreground">
-                <p className="typography-body">{t('settings.skills.catalog.page.empty.noSkillsTitle')}</p>
+                <p className="typography-ui-label">{t('settings.skills.catalog.page.empty.noSkillsTitle')}</p>
                 <p className="typography-meta mt-1 opacity-75">{t('settings.skills.catalog.page.empty.noSkillsDescription')}</p>
               </div>
             ) : (
-              <div className="divide-y divide-[var(--surface-subtle)]">
-                {filtered.map((item) => {
+              <SkillsCatalogRows
+                items={filtered}
+                itemKey={itemKey}
+                renderRow={(item) => {
                   const installed = item.installed?.isInstalled;
                   const installedScope = item.installed?.scope;
-                  const skillUrl = getSkillUrl(item);
+                  const skillUrl = skillCatalogUrl(item);
 
                   return (
-                    <div key={`${item.sourceId}:${item.skillDir}`} className="py-2">
+                    <div className="py-2">
                       <div className="flex items-start justify-between gap-4">
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2">
                             <Checkbox
                               checked={selectedSkillKeys.has(itemKey(item))}
                               onChange={(checked) => toggleSelectedSkill(item, checked)}
-                              disabled={(!installed && !item.installable) || Boolean(selectedItems.length > 0 && selectedSourceForBatch !== item.sourceId)}
+                              disabled={(installed ? !installedScope || !item.installed?.source : !item.installable) || Boolean(selectedItems.length > 0 && selectedSourceForBatch !== item.sourceId)}
                               ariaLabel={`${installed ? t('settings.skills.catalog.page.actions.delete') : t('settings.skills.catalog.shared.actions.install')} ${item.skillName}`}
                             />
                             <span className="typography-ui-label font-medium text-foreground truncate">{item.skillName}</span>
@@ -646,10 +629,10 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
                           {item.description ? (
                             <div className="typography-meta text-muted-foreground mt-0.5 line-clamp-2">{item.description}</div>
                           ) : (
-                            <div className="typography-meta text-muted-foreground/50 mt-0.5 italic">{t('settings.skills.catalog.shared.noDescription')}</div>
+                            <div className="typography-meta text-muted-foreground mt-0.5 italic">{t('settings.skills.catalog.shared.noDescription')}</div>
                           )}
 
-                          <div className="typography-micro text-muted-foreground/80 mt-1 flex items-center gap-2 min-w-0">
+                          <div className="typography-micro text-muted-foreground mt-1 flex items-center gap-2 min-w-0">
                             {skillUrl ? (
                               <a
                                 href={skillUrl}
@@ -697,6 +680,7 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
                               size="xs"
                               className="!font-normal h-7 w-7 px-0 text-[var(--status-success)] hover:text-[var(--status-error)]"
                               onClick={() => setUninstallItems([item])}
+                              disabled={!installedScope || !item.installed?.source}
                               title={t('settings.skills.sidebar.deleteDialog.title')}
                             >
                               <Icon name="check" className="h-4 w-4" />
@@ -718,13 +702,12 @@ export const SkillsCatalogPage: React.FC<SkillsCatalogPageProps> = ({ mode, onMo
                       </div>
                     </div>
                   );
-                })}
-              </div>
+                }}
+              />
             )}
         </SettingsSection>
       </SettingsPageLayout>
 
-        {/* Dialogs */}
         <AddCatalogDialog open={catalogDialogOpen} onOpenChange={setCatalogDialogOpen} catalogId={editingCatalogId} />
         <InstallSkillDialog open={installDialogOpen} onOpenChange={setInstallDialogOpen} items={installItems} />
 

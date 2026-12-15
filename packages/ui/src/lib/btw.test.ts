@@ -3,8 +3,11 @@ import type { Message, Part, Session } from '@/lib/opencode/model';
 import type { MessagePage } from '@/lib/opencode/client';
 import type { StartBtwInput } from './btw';
 import { normalizePath } from '@/lib/pathNormalization';
+import { getRuntimeKey } from '@/lib/runtime-switch';
 
 type ForkOptions = { before?: string; directory?: string | null };
+// Stands in for the 404 OpenCode answers when a fork's `before` names a record it does not hold.
+const forkBeforeNotFound = new Error('session.fork failed (404): message not found');
 let forkSessionImpl: (sessionId: string, options?: ForkOptions) => Promise<Session>;
 let getSessionMessagesImpl: (id: string, options?: { limit?: number }, directory?: string | null) => Promise<MessagePage>;
 let sendMessageImpl: (...args: unknown[]) => Promise<unknown>;
@@ -20,10 +23,10 @@ const upsertedSessions: unknown[] = [];
 const childStoreSessions: Session[] = [];
 const currentSessionSwitches: string[] = [];
 const metadataPatches: Array<{ sessionId: string; result: Record<string, unknown> }> = [];
-const parentSyncMessages: Message[] = [];
 const sessionMessageReads: string[] = [];
 
 mock.module('@/lib/opencode/client', () => ({
+  isOpencodeNotFound: (error: Error) => error === forkBeforeNotFound,
   opencodeClient: {
     forkSession: (sessionId: string, options?: ForkOptions) => forkSessionImpl(sessionId, options),
     getSessionMessages: (id: string, options?: { limit?: number }, directory?: string | null) => {
@@ -53,22 +56,29 @@ mock.module('@/sync/session-ui-store', () => ({
 mock.module('@/stores/useGlobalSessionsStore', () => ({
   useGlobalSessionsStore: { getState: () => ({ upsertSession: (session: unknown) => { upsertedSessions.push(session); } }) },
 }));
+const childStore = {
+  getState: () => ({ session: childStoreSessions }),
+  setState: (patch: { session: Session[] }) => { childStoreSessions.length = 0; childStoreSessions.push(...patch.session); },
+};
+// Mirrors ChildStoreManager.getChild: keys are normalized paths.
+const childStores = {
+  getChild: (directory: string) => (normalizePath(directory) === '/project' || normalizePath(directory) === 'C:/project' ? childStore : undefined),
+  children: [],
+};
 mock.module('@/sync/sync-refs', () => ({
   registerSessionDirectory: (sessionId: string, directory: string) => { registeredDirectories.push(`${sessionId}:${directory}`); },
-  getSyncMessages: () => parentSyncMessages,
-  getSyncChildStores: () => ({
-    // Mirrors ChildStoreManager.getChild: keys are normalized paths.
-    getChild: (directory: string) => (normalizePath(directory) === '/project' || normalizePath(directory) === 'C:/project' ? {
-      getState: () => ({ session: childStoreSessions }),
-      setState: (patch: { session: Session[] }) => { childStoreSessions.length = 0; childStoreSessions.push(...patch.session); },
-    } : undefined),
-  }),
+  getAllSyncSessionMap: () => new Map(),
 }));
 
-const { preparePendingBtwSend, btwSessionTitle, startBtwSession, destroyBtwSession, promoteBtwSession, filterBtwTailMessages, findLastCompletedAssistantMessageID, BTW_BOUNDARY_INSTRUCTION, BTW_PROMOTION_NOTICE, buildBtwSyntheticTexts } =
+const { preparePendingBtwSend, btwSessionTitle, startBtwSession, destroyBtwSession, promoteBtwSession, filterBtwTailMessages, buildBtwInFlightNote, BTW_BOUNDARY_INSTRUCTION, BTW_PROMOTION_NOTICE, buildBtwSyntheticTexts } =
   await import('@/lib/btw');
 const { useBtwStore } = await import('@/stores/useBtwStore');
+const { setLiveSessionStores } = await import('@/sync/live-session-writes');
+setLiveSessionStores(childStores);
 const { useSelectionStore } = await import('@/sync/selection-store');
+const { useUIStore } = await import('@/stores/useUIStore');
+const { usePermissionStore } = await import('@/stores/permissionStore');
+const writtenModes: Array<[string, string]> = [];
 
 const makeSession = (id: string, directory?: string): Session => ({
   id,
@@ -86,14 +96,16 @@ const record = (id: string, created = 1): { info: Message; parts: Part[] } => ({
   parts: [],
 });
 
-// SAFETY: `findLastCompletedAssistantMessageID` reads only `id`, `role`,
-// `time` and `finish`, which are the fields spelled out here.
-const assistantMessage = (id: string, completed?: number, finish: string | undefined = completed === undefined ? undefined : 'stop') =>
-  ({ id, sessionID: 'parent-1', role: 'assistant', time: { created: 1, completed }, finish }) as Message;
+// SAFETY: `buildBtwInFlightNote` reads only `role` and `time` of a record,
+// which are the fields spelled out here.
+const assistantMessage = (id: string, completed?: number, created = 1) =>
+  ({ id, sessionID: 'parent-1', role: 'assistant', time: { created, completed } }) as Message;
 
-// SAFETY: same narrow read as `assistantMessage`.
-const userMessage = (id: string) =>
-  ({ id, sessionID: 'parent-1', role: 'user', time: { created: 1 } }) as Message;
+const textPart = (id: string, text: string): Part => ({ id, sessionID: 'parent-1', messageID: 'm', type: 'text', text });
+const runningTool = (id: string, tool: string, input: { command: string }): Part =>
+  ({ id, sessionID: 'parent-1', messageID: 'm', type: 'tool', callID: id, tool, state: { status: 'running', input, time: { start: 1 } } });
+const pendingTool = (id: string, tool: string): Part =>
+  ({ id, sessionID: 'parent-1', messageID: 'm', type: 'tool', callID: id, tool, state: { status: 'pending', input: {}, raw: '' } });
 
 const startInput = {
   parentSessionId: 'parent-1',
@@ -111,8 +123,10 @@ beforeEach(() => {
   childStoreSessions.length = 0;
   currentSessionSwitches.length = 0;
   metadataPatches.length = 0;
-  parentSyncMessages.length = 0;
   sessionMessageReads.length = 0;
+  writtenModes.length = 0;
+  useUIStore.setState({ permissionDefaultMode: 'auto' });
+  usePermissionStore.setState({ setSessionMode: async (sessionId, mode) => { writtenModes.push([sessionId, mode]); } });
   useBtwStore.setState({ byParent: {} });
   forkSessionImpl = () => Promise.reject(new Error('no forkSession stub'));
   getSessionMessagesImpl = () => Promise.resolve(page([record('msg-boundary')]));
@@ -155,19 +169,43 @@ describe('filterBtwTailMessages', () => {
   });
 });
 
-describe('findLastCompletedAssistantMessageID', () => {
-  test('skips an assistant turn that is still streaming', () => {
-    const messages = [assistantMessage('msg-1', 10), userMessage('msg-2'), assistantMessage('msg-3')];
-    expect(findLastCompletedAssistantMessageID(messages)).toBe('msg-1');
+describe('buildBtwInFlightNote', () => {
+  test('describes the running step: its text so far and its tool calls', () => {
+    const note = buildBtwInFlightNote([
+      { info: assistantMessage('msg-2'), parts: [textPart('p1', 'Step 3 is done.'), runningTool('p2', 'shell', { command: 'sleep 45' })] },
+      { info: assistantMessage('msg-1', 10), parts: [textPart('p0', 'An earlier, finished step.')] },
+    ]);
+    expect(note).toContain('Step 3 is done.');
+    expect(note).toContain('- shell (running): {"command":"sleep 45"}');
+    expect(note).not.toContain('An earlier, finished step.');
   });
 
-  test('skips a completed step that ended in a tool call mid-turn', () => {
-    const messages = [assistantMessage('msg-1', 10), userMessage('msg-2'), assistantMessage('msg-3', 20, 'tool-calls')];
-    expect(findLastCompletedAssistantMessageID(messages)).toBe('msg-1');
+  test('a call that settled beside a running one keeps its result', () => {
+    const settled: Part = {
+      id: 'p1', sessionID: 'parent-1', messageID: 'm', type: 'tool', callID: 'p1', tool: 'shell',
+      state: { status: 'error', input: { command: 'npm test' }, error: '3 tests failed', time: { start: 1, end: 2 } },
+    };
+    const note = buildBtwInFlightNote([{ info: assistantMessage('msg-1'), parts: [settled, runningTool('p2', 'shell', { command: 'sleep 45' })] }]);
+    expect(note).toContain('- shell (error): {"command":"npm test"}\n  Result: 3 tests failed');
+    expect(note).toContain('- shell (running): {"command":"sleep 45"}');
   });
 
-  test('a session with no completed assistant turn has no fork point', () => {
-    expect(findLastCompletedAssistantMessageID([userMessage('msg-1')])).toBe(null);
+  test('a call whose input has not streamed yet shows without one', () => {
+    expect(buildBtwInFlightNote([{ info: assistantMessage('msg-1'), parts: [pendingTool('p1', 'shell')] }])
+      ?.endsWith('\n- shell (pending)')).toBe(true);
+  });
+
+  test('keeps the end of a long text, where the step is now', () => {
+    const note = buildBtwInFlightNote([{ info: assistantMessage('msg-1'), parts: [textPart('p1', `${'a'.repeat(5000)}NOW`)] }]);
+    expect(note).toContain('NOW');
+    expect(note?.length).toBeLessThan(2500);
+  });
+
+  test('a settled tail has nothing running', () => {
+    expect(buildBtwInFlightNote([
+      { info: assistantMessage('msg-1', 10), parts: [textPart('p1', 'done')] },
+      { info: assistantMessage('msg-2'), parts: [] },
+    ])).toBeNull();
   });
 });
 
@@ -175,8 +213,8 @@ describe('startBtwSession', () => {
   test('forks, marks the fork, links the parent, and routes the question to the fork', async () => {
     forkSessionImpl = (sessionId, options) => {
       expect(sessionId).toBe('parent-1');
-      // No parent turns at all: an omitted `before` forks the whole transcript.
-      expect(options?.before).toBeUndefined();
+      // At HEAD: OpenCode itself leaves a running step out of the copy.
+      expect(options?.before).toBe(undefined);
       return Promise.resolve(makeSession('fork-1', options?.directory ?? '/project'));
     };
     let sentText: unknown = null;
@@ -195,13 +233,52 @@ describe('startBtwSession', () => {
     expect(registeredDirectories).toEqual(['fork-1:/project']);
     expect(childStoreSessions.map((s) => s.id)).toEqual(['fork-1']);
     expect(sentText).toBe('wtf is kafka');
-    expect(sentOptions).toEqual({ sessionId: 'fork-1', directory: '/project' });
+    expect(sentOptions).toMatchObject({
+      sessionId: 'fork-1',
+      directory: '/project',
+      target: { runtimeKey: getRuntimeKey(), sessionId: 'fork-1', directory: '/project' },
+    });
     expect(metadataPatches).toEqual([
       { sessionId: 'fork-1', result: { openchamber: { kind: 'btw', originalSessionID: 'parent-1', btwBoundaryMessageID: 'msg-boundary' } } },
       { sessionId: 'parent-1', result: { openchamber: { btwSessionID: 'fork-1' } } },
     ]);
     // Transient creating flag is cleared once the flow settles.
     expect(useBtwStore.getState().byParent).toEqual({ 'parent-1': { creating: false } });
+  });
+
+  test('a fork in a space starts in the Settings default, which no server writes for it', async () => {
+    forkSessionImpl = (_sessionId, options) => Promise.resolve(makeSession('fork-1', options?.directory ?? undefined));
+
+    await startBtwSession({ ...startInput, directory: '/spaces/0123456789ab/project' });
+
+    expect(writtenModes).toEqual([['fork-1', 'auto']]);
+  });
+
+  test('a failed write of the default keeps the fork, a failed write of a choice ends it', async () => {
+    forkSessionImpl = (_sessionId, options) => Promise.resolve(makeSession('fork-1', options?.directory ?? undefined));
+    usePermissionStore.setState({ setSessionMode: () => Promise.reject(new Error('write failed')) });
+    const deleted: string[] = [];
+    deleteSessionImpl = (sessionId) => { deleted.push(sessionId); return Promise.resolve(true); };
+
+    const session = await startBtwSession({ ...startInput, directory: '/spaces/0123456789ab/project' });
+    expect(session.id).toBe('fork-1');
+    expect(deleted).toEqual([]);
+
+    let failed = false;
+    await startBtwSession({ ...startInput, parentSessionId: 'parent-2', directory: '/spaces/0123456789ab/project', permissionMode: 'auto' })
+      .catch(() => { failed = true; });
+    expect(failed).toBe(true);
+    expect(deleted).toEqual(['fork-1']);
+  });
+
+  test('a fork on the host leaves the default to the server; a choice is written anywhere', async () => {
+    forkSessionImpl = (_sessionId, options) => Promise.resolve(makeSession('fork-1', options?.directory ?? undefined));
+
+    await startBtwSession(startInput);
+    expect(writtenModes).toEqual([]);
+
+    await startBtwSession({ ...startInput, parentSessionId: 'parent-2', permissionMode: 'ask' });
+    expect(writtenModes).toEqual([['fork-1', 'ask']]);
   });
 
   test('inserts a fork returned with a native Windows path into the normalized directory store', async () => {
@@ -212,30 +289,44 @@ describe('startBtwSession', () => {
     expect(childStoreSessions.map((s) => s.id)).toEqual(['fork-1']);
   });
 
-  test('forks at the last completed assistant turn, not at the in-flight one', async () => {
-    parentSyncMessages.push(assistantMessage('msg-1', 10), userMessage('msg-2'), assistantMessage('msg-3'));
-    const boundaries: Array<string | undefined> = [];
-    forkSessionImpl = (_sessionId, options) => {
-      boundaries.push(options?.before);
-      return Promise.resolve(makeSession('fork-1', '/project'));
+  test('a fork made mid-turn sends the running step with the first question', async () => {
+    getSessionMessagesImpl = (id) => Promise.resolve(id === 'parent-1'
+      ? page([{ info: assistantMessage('msg-2'), parts: [runningTool('p1', 'shell', { command: 'sleep 45' })] }])
+      : page([record('msg-boundary')]));
+    forkSessionImpl = () => Promise.resolve(makeSession('fork-1', '/project'));
+    let sentParts: StartBtwInput['additionalParts'] = [];
+    sendMessageImpl = (...args) => {
+      // SAFETY: `startBtwSession` passes its additional parts as the seventh `sendMessage` argument.
+      sentParts = args[6] as StartBtwInput['additionalParts'];
+      return Promise.resolve();
     };
 
     await startBtwSession(startInput);
 
-    expect(boundaries).toEqual(['msg-1']);
+    expect(sessionMessageReads[0]).toBe('parent-1');
+    expect(sentParts?.length).toBe(2);
+    expect(sentParts?.[0]).toEqual({ text: BTW_BOUNDARY_INSTRUCTION, synthetic: true });
+    expect(sentParts?.[1]?.synthetic).toBe(true);
+    expect(sentParts?.[1]?.text).toContain('- shell (running): {"command":"sleep 45"}');
   });
 
-  test('the boundary falls back to the fork point when the cloned tail reads empty', async () => {
-    parentSyncMessages.push(assistantMessage('msg-1', 10));
-    forkSessionImpl = () => Promise.resolve(makeSession('fork-1', '/project'));
-    getSessionMessagesImpl = () => Promise.resolve(page([]));
+  test('a failed read of the parent forks nothing', async () => {
+    getSessionMessagesImpl = () => Promise.reject(new Error('messages failed'));
+    let attempts = 0;
+    forkSessionImpl = () => { attempts += 1; return Promise.resolve(makeSession('fork-1', '/project')); };
 
-    await startBtwSession(startInput);
+    await expect(startBtwSession(startInput)).rejects.toThrow('messages failed');
+    expect(attempts).toBe(0);
+    expect(useBtwStore.getState().byParent['parent-1']?.creating).toBe(false);
+  });
 
-    // Not `null`: a null boundary would show the whole inherited transcript.
-    expect(metadataPatches[0]?.result).toEqual({
-      openchamber: { kind: 'btw', originalSessionID: 'parent-1', btwBoundaryMessageID: 'msg-1' },
-    });
+  test('a failed fork leaves the panel retryable', async () => {
+    forkSessionImpl = () => Promise.reject(new Error('session.fork failed (400): Cannot fork empty session'));
+
+    await expect(startBtwSession(startInput)).rejects.toThrow('Cannot fork empty session');
+    expect(metadataPatches).toEqual([]);
+    expect(childStoreSessions).toEqual([]);
+    expect(useBtwStore.getState().byParent['parent-1']?.creating).toBe(false);
   });
 
   test('the first question carries the boundary instruction as a synthetic part', async () => {
@@ -283,13 +374,6 @@ describe('startBtwSession', () => {
     ]);
   });
 
-  test('an empty parent produces a marker without a boundary', async () => {
-    forkSessionImpl = () => Promise.resolve(makeSession('fork-1', '/project'));
-    getSessionMessagesImpl = () => Promise.resolve(page([]));
-    await startBtwSession(startInput);
-    expect(metadataPatches[0]?.result).toEqual({ openchamber: { kind: 'btw', originalSessionID: 'parent-1' } });
-  });
-
   test('a failed first send unlinks the parent and deletes the fork', async () => {
     forkSessionImpl = () => Promise.resolve(makeSession('fork-1', '/project'));
     sendMessageImpl = () => Promise.reject(new Error('send failed'));
@@ -307,7 +391,7 @@ describe('startBtwSession', () => {
 
   test('a failed boundary fetch deletes the fork', async () => {
     forkSessionImpl = () => Promise.resolve(makeSession('fork-1', '/project'));
-    getSessionMessagesImpl = () => Promise.reject(new Error('messages failed'));
+    getSessionMessagesImpl = (id) => id === 'fork-1' ? Promise.reject(new Error('messages failed')) : Promise.resolve(page([]));
     const deleted: string[] = [];
     deleteSessionImpl = (sessionId) => { deleted.push(sessionId); return Promise.resolve(true); };
 

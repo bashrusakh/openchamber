@@ -7,11 +7,6 @@ import { Icon } from '@/components/icon/Icon';
 import { useCollapsedSessionActivityState, type CollapsedActivityState } from './collapsedActivityState';
 import { RowMarkTooltip } from './RowMarkTooltip';
 
-// Aggregate rows carry no counters: the elapsed counter is per session and
-// has no meaning for a collapsed group that may hold several running turns,
-// and a request count would need the same per-session breakdown. The blocked
-// states reuse the session row's own badge glyphs and colors so the group
-// header reads the same way as the row it hides.
 export function CollapsedActivityIndicator({
   state,
   className,
@@ -27,7 +22,7 @@ export function CollapsedActivityIndicator({
     return (
       <RowMarkTooltip label={label}>
         <span
-          className={cn('inline-flex shrink-0 items-center', state === 'permission' ? 'text-destructive' : 'text-status-info', className)}
+          className={cn('inline-flex shrink-0 items-center text-status-warning', className)}
           aria-label={label}
         >
           <Icon name={state === 'permission' ? 'shield' : 'question'} className="h-3 w-3" />
@@ -35,15 +30,20 @@ export function CollapsedActivityIndicator({
       </RowMarkTooltip>
     );
   }
-  return <SessionActivityIndicator state={state === 'active' ? 'running' : 'unread'} className={className} tooltip />;
+  return (
+    <SessionActivityIndicator
+      state={state === 'active' ? 'running' : state === 'failed' ? 'failed' : 'unread'}
+      className={className}
+      tooltip
+    />
+  );
 }
 
 export const CollapsedSessionActivityIndicator: React.FC<{
-  nodes: SessionNode[];
+  nodes: readonly SessionNode[];
   blockingSessionIds?: readonly string[];
-  includeUnreadSubtasks: boolean;
-}> = ({ nodes, blockingSessionIds, includeUnreadSubtasks }) => {
-  const resolved = useCollapsedSessionActivityState({ nodes, blockingSessionIds, includeUnreadSubtasks });
+}> = ({ nodes, blockingSessionIds }) => {
+  const resolved = useCollapsedSessionActivityState({ nodes, blockingSessionIds });
   if (!resolved) return null;
   return <CollapsedActivityIndicator state={resolved} />;
 };

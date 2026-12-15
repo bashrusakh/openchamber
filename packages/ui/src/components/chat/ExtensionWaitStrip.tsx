@@ -1,0 +1,101 @@
+import React, { memo } from 'react';
+
+import { Icon } from '@/components/icon/Icon';
+import { toast } from '@/components/ui';
+import { Button } from '@/components/ui/button';
+import { useI18n } from '@/lib/i18n';
+import { useExtensionWaitsStore, type ExtensionWait } from '@/sync/extension-waits';
+import { stopExtensionWaits } from '@/sync/extension-waits-sync';
+import { useMinuteTickerNow } from '@/hooks/useDurationTicker';
+import { timerMinutesLeft, waitOrigin, waitSubject } from './waitPresentation';
+
+const NO_WAITS: readonly ExtensionWait[] = [];
+
+const isRunningTimer = (wait: ExtensionWait | undefined) => wait?.source === 'timer' && wait.status === 'waiting';
+
+const WaitText = ({ wait, now, more = 0 }: { wait: ExtensionWait; now: number; more?: number }) => {
+  const { t } = useI18n();
+  const origin = waitOrigin(wait);
+  const minutesLeft = wait.status === 'waiting' ? timerMinutesLeft(wait, now) : undefined;
+  return (
+    <span className="min-w-0 flex-1 truncate text-start text-sm text-foreground" title={[waitSubject(wait, t), origin].filter(Boolean).join(' · ')}>
+      {t('chat.extensionWait.title', { title: waitSubject(wait, t) })}
+      {origin ? <span className="text-muted-foreground"> · {origin}</span> : null}
+      {minutesLeft !== undefined ? <span className="text-muted-foreground"> · {t('chat.waits.remaining', { minutes: minutesLeft })}</span> : null}
+      {wait.status === 'waking' ? <span className="text-muted-foreground"> · {t('chat.extensionWait.status.waking')}</span> : null}
+      {more > 0 ? <span className="text-muted-foreground"> · +{more}</span> : null}
+    </span>
+  );
+};
+
+export const ExtensionWaitStrip = memo(({ sessionId }: { sessionId: string | null }) => {
+  const { t } = useI18n();
+  const waits = useExtensionWaitsStore(React.useCallback((state) => (sessionId ? state.bySession.get(sessionId) ?? NO_WAITS : NO_WAITS), [sessionId]));
+  const [openFor, setOpenFor] = React.useState<string | null>(null);
+  const listId = React.useId();
+  const shown = waits.find((wait) => wait.status === 'waking') ?? waits[0];
+  const others = waits.filter((wait) => wait !== shown);
+  const expanded = sessionId !== null && openFor === sessionId && others.length > 0;
+  if (openFor !== null && !expanded) setOpenFor(null);
+
+  const now = useMinuteTickerNow(isRunningTimer(shown) || (expanded && others.some(isRunningTimer)));
+
+  if (!shown) return null;
+
+  const handleStop = () => {
+    void stopExtensionWaits(shown.sessionID).catch((error) => {
+      console.warn('[extension-waits] failed to stop waiting', error);
+      toast.error(t('chat.extensionWait.toast.stopFailed'));
+    });
+  };
+
+  return (
+    <div role="status" className="border-b border-edge">
+      {expanded ? (
+        <div id={listId}>
+          {others.map((wait) => (
+            <div key={wait.waitId} className="flex oc-composer-row min-w-0 items-center gap-2 ps-3 pe-3">
+              <Icon name="timer" className="size-3.5 flex-shrink-0 text-muted-foreground" aria-hidden="true" />
+              <WaitText wait={wait} now={now} />
+            </div>
+          ))}
+        </div>
+      ) : null}
+      <div className="flex oc-composer-row min-w-0 items-center gap-2 ps-3 pe-1.5">
+        {others.length === 0 ? (
+          <>
+            <Icon name="timer" className="size-3.5 flex-shrink-0 text-muted-foreground" aria-hidden="true" />
+            <WaitText wait={shown} now={now} />
+          </>
+        ) : (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => setOpenFor(expanded ? null : sessionId)}
+            onMouseDown={(event) => event.preventDefault()}
+            aria-expanded={expanded}
+            aria-controls={expanded ? listId : undefined}
+            className="min-w-0 flex-1 shrink justify-start gap-2 px-0 font-normal normal-case text-muted-foreground hover:!bg-transparent hover:text-foreground has-[>svg]:px-0"
+          >
+            <Icon name="timer" className="size-3.5 shrink-0" aria-hidden="true" />
+            <WaitText wait={shown} now={now} more={others.length} />
+            <Icon name={expanded ? 'arrow-down-s' : 'arrow-up-s'} className="size-4 shrink-0" aria-hidden="true" />
+          </Button>
+        )}
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={handleStop}
+          onMouseDown={(event) => event.preventDefault()}
+          className="shrink-0 text-muted-foreground hover:bg-transparent hover:text-foreground"
+        >
+          {t('chat.extensionWait.actions.stop')}
+        </Button>
+      </div>
+    </div>
+  );
+});
+
+ExtensionWaitStrip.displayName = 'ExtensionWaitStrip';

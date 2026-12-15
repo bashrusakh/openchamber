@@ -1,15 +1,7 @@
 import { create } from 'zustand';
 import { normalizePath } from '@/lib/pathNormalization';
-import { subscribeRuntimeEndpointChanged } from '@/lib/runtime-switch';
+import { captureRuntimeInstance, subscribeRuntimeEndpointChanged } from '@/lib/runtime-switch';
 
-/**
- * Which worktrees this client is removing right now, so their sidebar rows can
- * show it from the user's confirmation until git answers. The row leaves the
- * list when the topology drops it; a failed removal clears the entry and the
- * row returns to normal. The state is local to this client: another window
- * removing the same worktree shows nothing until the topology refresh drops
- * the row.
- */
 type WorktreeRemovalState = {
   removingPaths: ReadonlySet<string>;
 };
@@ -29,7 +21,16 @@ const setRemoving = (path: string, removing: boolean): void => {
   useWorktreeRemovalStore.setState({ removingPaths: next });
 };
 
-export const markWorktreeRemoving = (path: string): void => setRemoving(path, true);
+type WorktreeRemoval = {
+  isCurrent: () => boolean;
+  clear: () => void;
+};
+
+export const markWorktreeRemoving = (path: string): WorktreeRemoval => {
+  setRemoving(path, true);
+  const isCurrent = captureRuntimeInstance();
+  return { isCurrent, clear: () => { if (isCurrent()) setRemoving(path, false); } };
+};
 
 export const clearWorktreeRemoval = (path: string): void => setRemoving(path, false);
 
@@ -44,7 +45,8 @@ export const isWorktreeRemoving = (path: string): boolean =>
 export const useWorktreeRemoving = (path: string | null | undefined): boolean =>
   useWorktreeRemovalStore((state) => selectRemoving(state, path));
 
-// Paths from the previous instance can collide with the next one's.
+export const useRemovingWorktreePaths = (): ReadonlySet<string> => useWorktreeRemovalStore((state) => state.removingPaths);
+
 subscribeRuntimeEndpointChanged(() => {
   if (useWorktreeRemovalStore.getState().removingPaths.size === 0) return;
   useWorktreeRemovalStore.setState({ removingPaths: new Set() });

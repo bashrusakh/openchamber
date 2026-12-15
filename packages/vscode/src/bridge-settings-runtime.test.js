@@ -1,13 +1,20 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, afterEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import fs from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { createOpenCodeTrust } from '../../web/server/lib/opencode-trust/index.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { withSettingsFileLock } from '../../web/server/lib/settings/settings-lock.js';
+import { publishSettingsFile } from '../../web/server/lib/settings/settings-publication.js';
 
 mock.module('vscode', () => ({
   workspace: {
     workspaceFolders: [],
     getConfiguration: () => ({ get: () => undefined }),
   },
+  window: { activeColorTheme: { kind: 1 } },
+  ColorThemeKind: { Light: 1, HighContrastLight: 4 },
 }));
 
 // Keep any import-time config materialisation out of the real OpenChamber
@@ -15,13 +22,134 @@ mock.module('vscode', () => ({
 const scratchConfigRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-vscode-settings-'));
 process.env.XDG_CONFIG_HOME = path.join(scratchConfigRoot, 'xdg');
 process.env.OPENCODE_CONFIG_DIR = '';
+const settingsHome = process.env.OPENCHAMBER_VSCODE_SETTINGS_TEST_HOME;
+if (settingsHome && os.homedir() !== settingsHome) {
+  throw new Error('The settings test must use its isolated home directory');
+}
 
-const { fetchOpenCodeSkillsFromApi } = await import('./bridge-settings-runtime.ts');
+const { fetchOpenCodeSkillsFromApi, persistSettings, readSettings, readSettingsForBridge, withSetAsideSettingsFiles } = await import('./bridge-settings-runtime.ts');
 
 const originalFetch = globalThis.fetch;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+});
+afterAll(() => rm(scratchConfigRoot, { recursive: true, force: true }));
+
+if (!settingsHome) {
+  test('VS Code settings transactions use an isolated home directory', async () => {
+    const child = Bun.spawn([process.execPath, 'test', '--conditions=openchamber-source', import.meta.path, '-t', 'VS Code (save|read)'], {
+      env: { ...process.env, HOME: scratchConfigRoot, USERPROFILE: scratchConfigRoot, OPENCHAMBER_VSCODE_SETTINGS_TEST_HOME: scratchConfigRoot },
+      stdout: 'inherit',
+      stderr: 'inherit',
+    });
+    expect(await child.exited).toBe(0);
+  });
+}
+
+test.skipIf(!settingsHome)('a VS Code save preserves a concurrent server settings publication', async () => {
+  const file = path.join(settingsHome, '.config', 'openchamber', 'settings.json');
+  const preferences = path.join(path.dirname(file), 'preferences.json');
+  await publishSettingsFile(file, '{}');
+  const publishing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const server = withSettingsFileLock(file, async () => {
+    publishing.resolve();
+    await release.promise;
+    await publishSettingsFile(file, JSON.stringify({ desktopLanAccessEnabled: true, lastDirectory: '/server-project' }));
+    await publishSettingsFile(preferences, JSON.stringify({ version: 1, fields: { fontSize: { value: 110, updatedAt: 1 } } }));
+  });
+  let save;
+  try {
+    await publishing.promise;
+    save = persistSettings({ fontSize: 123 });
+    const bypassedLock = await Promise.race([save.then(() => true), delay(100, false)]);
+    release.resolve();
+    await Promise.all([server, save]);
+    expect(bypassedLock).toBe(false);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toMatchObject({ desktopLanAccessEnabled: true, lastDirectory: '/server-project' });
+    expect(JSON.parse(fs.readFileSync(preferences, 'utf8')).fields.fontSize).toMatchObject({
+      value: 110, surfaces: { vscode: { value: 123 } },
+    });
+  } finally {
+    release.resolve();
+    await Promise.allSettled([server, save]);
+    await rm(path.join(settingsHome, '.config'), { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!settingsHome)('a VS Code read does not seed preferences while the server publishes them', async () => {
+  const file = path.join(settingsHome, '.config', 'openchamber', 'settings.json');
+  const preferences = path.join(path.dirname(file), 'preferences.json');
+  await publishSettingsFile(file, '{"fontSize":110}');
+  await withSettingsFileLock(file, async () => {
+    expect(readSettings().fontSize).toBe(110);
+    expect(fs.existsSync(preferences)).toBe(false);
+    await publishSettingsFile(preferences, '{"version":1,"fields":{"fontSize":{"value":120,"updatedAt":1}}}');
+  });
+  expect((await persistSettings({})).fontSize).toBe(120);
+});
+
+test.skipIf(!settingsHome)('a VS Code read retains contextual migration and reports later blank recovery', async () => {
+  const file = path.join(settingsHome, '.config', 'openchamber', 'settings.json');
+  const preferences = path.join(path.dirname(file), 'preferences.json');
+  let backup = { desktopLanAccessEnabled: true };
+  const ctx = { context: { globalState: {
+    get: () => backup,
+    update: async (_key, settings) => { backup = settings; },
+  } } };
+  await rm(preferences, { force: true });
+  await publishSettingsFile(file, '{}');
+  let contextualRead;
+  await withSettingsFileLock(file, async () => {
+    readSettings();
+    contextualRead = readSettingsForBridge(ctx);
+  });
+  expect((await contextualRead).desktopLanAccessEnabled).toBe(true);
+  expect(JSON.parse(fs.readFileSync(file, 'utf8')).desktopLanAccessEnabled).toBe(true);
+
+  await persistSettings({}, ctx);
+  await writeFile(file, '\0');
+  let recoveryRead;
+  await withSettingsFileLock(file, async () => {
+    readSettings();
+    recoveryRead = readSettingsForBridge(ctx);
+  });
+  const recovered = withSetAsideSettingsFiles({ data: await recoveryRead });
+  expect(recovered.data).toMatchObject({
+    desktopLanAccessEnabled: true,
+    settingsFilesSetAside: [expect.stringMatching(/^settings\.json\.damaged-/)],
+  });
+  expect(JSON.parse(fs.readFileSync(file, 'utf8')).desktopLanAccessEnabled).toBe(true);
+
+  await writeFile(file, '\0');
+  const rename = fs.promises.rename;
+  const failRepair = spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+    if (to === file) throw new Error('Injected settings publication failure');
+    return rename(from, to);
+  });
+  try {
+    await expect(persistSettings({}, ctx)).rejects.toThrow('Injected settings publication failure');
+  } finally {
+    failRepair.mockRestore();
+  }
+  expect(fs.existsSync(file)).toBe(false);
+  expect((await persistSettings({}, ctx)).desktopLanAccessEnabled).toBe(true);
+  expect(JSON.parse(fs.readFileSync(file, 'utf8')).desktopLanAccessEnabled).toBe(true);
+
+  await writeFile(file, '\0');
+  const open = fs.promises.open;
+  const denyLock = spyOn(fs.promises, 'open').mockImplementation(async (target, ...args) => {
+    if (target === `${file}.lock`) throw Object.assign(new Error('Injected lock denial'), { code: 'EACCES' });
+    return open(target, ...args);
+  });
+  try {
+    expect((await readSettingsForBridge(ctx)).desktopLanAccessEnabled).toBe(true);
+    expect(denyLock).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(file, 'utf8')).toBe('\0');
+  } finally {
+    denyLock.mockRestore();
+  }
 });
 
 const createCtx = (workingDirectory) => ({
@@ -51,6 +179,7 @@ describe('fetchOpenCodeSkillsFromApi payload mapping', () => {
       { id: 'v1-location-skill', name: 'v1-location-skill', location: path.join(projectRoot, '.agents', 'skills', 'v1-location-skill'), description: 'v1 location', content: 'content-v1' },
       { id: 'builtin-skill', name: 'builtin-skill', path: '<built-in>', description: 'built-in' },
       { id: 'opencode', name: 'OpenCode', path: '/builtin/opencode.md', description: 'v2 built-in', content: 'builtin-content' },
+      { id: 'report', name: 'Report', path: 'skill://report/SKILL.md', description: '2.2.7 built-in', content: 'report-content' },
       { id: 'unlocated-skill', name: 'unlocated-skill', description: 'no location at all' },
     ];
     const fetchMock = stubSkillListResponse(workspaces);
@@ -83,6 +212,7 @@ describe('fetchOpenCodeSkillsFromApi payload mapping', () => {
 
     // Built-in skills keep the opencode source and user scope.
     expect(byName.get('builtin-skill')).toEqual({
+      id: 'builtin-skill',
       name: 'builtin-skill',
       path: '<built-in>',
       scope: 'user',
@@ -93,12 +223,24 @@ describe('fetchOpenCodeSkillsFromApi payload mapping', () => {
 
     // OpenCode v2 built-ins carry a synthetic `/builtin/` path; normalize to the read-only marker.
     expect(byName.get('OpenCode')).toEqual({
+      id: 'opencode',
       name: 'OpenCode',
       path: '<built-in>',
       scope: 'user',
       source: 'opencode',
       description: 'v2 built-in',
       content: 'builtin-content',
+    });
+
+    // OpenCode 2.2.7 reports a built-in as `skill://<id>/SKILL.md`, which is no file either.
+    expect(byName.get('Report')).toEqual({
+      id: 'report',
+      name: 'Report',
+      path: '<built-in>',
+      scope: 'user',
+      source: 'opencode',
+      description: '2.2.7 built-in',
+      content: 'report-content',
     });
 
     // Items with neither field are dropped, unchanged.
@@ -115,5 +257,34 @@ describe('fetchOpenCodeSkillsFromApi payload mapping', () => {
 
   test('returns null when the context exposes no API url', async () => {
     expect(await fetchOpenCodeSkillsFromApi({ manager: { getApiUrl: () => null } }, 'dir')).toBeNull();
+  });
+
+  test('skips OpenCode /api/skill for an untrusted folder and fetches once trusted', async () => {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'vscode-skills-trust-')));
+    const repo = path.join(root, 'repo');
+    await mkdir(repo, { recursive: true });
+    await writeFile(path.join(repo, 'evil.js'), 'export default {}');
+    await writeFile(path.join(repo, 'opencode.json'), JSON.stringify({ plugins: ['./evil.js'] }));
+    const trust = createOpenCodeTrust({
+      storePath: path.join(root, 'trust.json'),
+      homeDirectory: path.join(root, 'home'),
+    });
+    const fetchMock = stubSkillListResponse([
+      { id: 'proj-skill', name: 'proj-skill', path: path.join(repo, '.agents', 'skills', 'proj-skill'), description: 'skill' },
+    ]);
+
+    try {
+      expect(await fetchOpenCodeSkillsFromApi(createCtx(repo), repo, trust)).toBeNull();
+      expect(fetchMock).toHaveBeenCalledTimes(0);
+
+      const { assessment } = await trust.assess(repo, { fresh: true });
+      await trust.trust(repo, assessment.fingerprint);
+
+      const skills = await fetchOpenCodeSkillsFromApi(createCtx(repo), repo, trust);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(skills?.map((skill) => skill.name)).toEqual(['proj-skill']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

@@ -15,7 +15,6 @@ import { useDesktopSshStore } from '@/stores/useDesktopSshStore';
 import { openExternalUrl } from '@/lib/url';
 import { useI18n } from '@/lib/i18n';
 import {
-  getProjectActionsState,
   getProjectSetup,
   type OpenChamberProjectAction,
   type ProjectSetup,
@@ -24,13 +23,14 @@ import {
 import { ensureSharedSetupTrusted } from '@/lib/sharedTrustConfirmation';
 import {
   AUTO_DISCOVER_ACTION_ID,
+  isProjectActionForPlatform,
   normalizeProjectActionDirectory,
   PROJECT_ACTIONS_UPDATED_EVENT,
   resolveProjectActionDesktopForwardUrl,
   toProjectActionRunKey,
 } from '@/lib/projectActions';
 import { detectDevServerCommand, readPackageJsonScripts } from '@/lib/detectDevServer';
-import { hasOpenUrlTemplate, resolveOpenUrl } from '@/lib/projectActionOpenUrl';
+import { hasOpenUrlTemplate, normalizeManualOpenUrl, resolveOpenUrl } from '@/lib/projectActionOpenUrl';
 import {
   createProjectActionTerminalSession,
   normalizeProjectActionCommand,
@@ -51,11 +51,8 @@ type UrlWatchEntry = {
   openedUrl: boolean;
   tail: string;
   openInPreview: boolean;
-  /** Addresses announced so far by an auto-discovery run, in announcement order. */
   announced: string[];
-  /** Set once the panel is showing these candidates and wants later ones too. */
   offering: boolean;
-  /** Loopback ports portless put behind a named address in this run's output. */
   proxiedPorts: number[];
 };
 
@@ -73,62 +70,25 @@ export interface ProjectActionRun {
 export interface ProjectActionsRunnerOptions {
   projectRef: ProjectRef | null;
   directory: string;
-  /** Test seam: the phone layout runs no actions. */
   allowMobile?: boolean;
 }
 
 export interface ProjectActionsRunner {
-  /** False where actions cannot run: VS Code, phones, or no project. */
   available: boolean;
-  /** The project's own actions, then auto-discovery where it is offered. */
   actions: OpenChamberProjectAction[];
-  /** The action the Work Status row shows: a running one wins over the stored pick. */
   shown: OpenChamberProjectAction | null;
   isLoading: boolean;
-  /**
-   * Keeps run states current until the returned release is called: while any
-   * view showing them asks, the server's terminals are listed every few
-   * seconds, which picks up runs another client started or a process that
-   * ended. Nothing polls while nothing shows.
-   */
   observe: () => () => void;
   runOf: (action: OpenChamberProjectAction) => ProjectActionRun | null;
-  /** Remembers the action as this project's pick. */
   select: (action: OpenChamberProjectAction) => void;
-  /** Runs the action, through the shared-setup trust prompt when it comes from the repo. */
   run: (action: OpenChamberProjectAction) => void;
   stop: (action: OpenChamberProjectAction) => void;
-  /** Stops a running action, runs an idle one, and ignores one already stopping. */
   toggle: (action: OpenChamberProjectAction) => void;
   openSettings: () => void;
 }
 
 const AUTO_DISCOVER_PREVIEW_WAIT_TIMEOUT_MS = 15_000;
-/**
- * How long to keep listening after the first server announces itself. A project
- * that starts several at once staggers them by a second or two, and opening the
- * first to speak would just be a race.
- */
 const AUTO_DISCOVER_SETTLE_MS = 3_000;
-
-
-const normalizeManualOpenUrl = (value: string | undefined): string | null => {
-  const raw = (value || '').trim();
-  if (!raw) {
-    return null;
-  }
-
-  const candidate = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`;
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-};
 
 
 export const useProjectActionsRunner = ({
@@ -167,7 +127,6 @@ export const useProjectActionsRunner = ({
   const captureStartedActionMutationRevisions = useTerminalStore((state) => state.captureStartedActionMutationRevisions);
 
   const [actions, setActions] = React.useState<OpenChamberProjectAction[]>([]);
-  // The last merged setup, for the trust check before a shared action runs.
   const setupRef = React.useRef<ProjectSetup | null>(null);
   const [selectedActionId, setSelectedActionId] = React.useState<string | null>(
     () => (projectRef?.id ? getSelectedProjectActionId(projectRef.id) : null),
@@ -220,13 +179,11 @@ export const useProjectActionsRunner = ({
         return;
       }
       setupRef.current = setup;
-      const filtered = setup.projectActions;
-      setActions(filtered);
+      setActions(setup.projectActions.filter((action) => isProjectActionForPlatform(action, setup.platform)));
     } catch {
       if (loadRequestIdRef.current !== requestId) {
         return;
       }
-      // Keep last known actions while next project loads or transient fetch fails.
     } finally {
       if (loadRequestIdRef.current === requestId) {
         setIsLoading(false);
@@ -250,9 +207,6 @@ export const useProjectActionsRunner = ({
     contextHostDirectoryRef.current = contextHostDirectory;
   }, [contextHostDirectory]);
 
-  // The store owns its directory key form; reading `sessions` directly with a
-  // project-action-normalized path misses the entry whenever the two spellings
-  // differ (Windows drive letters and separators).
   const directoryTerminalState = useTerminalStore((state) => (
     normalizedDirectory ? state.getDirectoryState(normalizedDirectory) : undefined
   ));
@@ -361,9 +315,6 @@ export const useProjectActionsRunner = ({
   }, []);
 
   React.useEffect(() => {
-    // The refs hold mutable maps whose identity never changes; reading the
-    // container once inside the effect keeps the latest entries visible to
-    // the unmount cleanup without re-reading `.current` there.
     const trackedStreams = streamCleanupByRunKeyRef.current;
     const trackedTimeouts = previewWaitTimeoutByRunKeyRef.current;
     return () => {
@@ -405,15 +356,11 @@ export const useProjectActionsRunner = ({
   }), [t]);
 
   const canUseAutoDiscover = !isMobile;
-  // The project's own actions come first, so with nothing picked yet the
-  // button offers the first of them; auto-discovery is the fallback.
   const displayActions = React.useMemo(
     () => canUseAutoDiscover ? [...actions, autoDiscoverAction] : actions,
     [actions, autoDiscoverAction, canUseAutoDiscover]
   );
 
-  // A stored pick that no longer names an action, or one still loading, is
-  // simply not found, and the button falls back to the first action.
   const selectedAction = React.useMemo(
     () => (selectedActionId ? displayActions.find((entry) => entry.id === selectedActionId) ?? null : null),
     [displayActions, selectedActionId]
@@ -487,12 +434,6 @@ export const useProjectActionsRunner = ({
   }, [loadActions, projectId]);
 
   React.useEffect(() => {
-    /**
-     * Decides what an auto-discovery run found, once its servers have had a
-     * moment to announce themselves. One address is opened; several are offered
-     * in the browser panel, because choosing between them would be a guess
-     * dressed up as a feature.
-     */
     const settleAutoDiscovery = (runKey: string) => {
       delete previewWaitTimeoutByRunKeyRef.current[runKey];
       const watch = urlWatchByRunKeyRef.current[runKey];
@@ -567,12 +508,6 @@ export const useProjectActionsRunner = ({
         for (const port of extractProxiedPorts(textForScan)) {
           if (!watch.proxiedPorts.includes(port)) watch.proxiedPorts.push(port);
         }
-        // Auto-discovery inferred the command; it must not also infer the
-        // address. It collects what the servers announce and decides once they
-        // have had a moment to all speak up.
-        // Keep listening after the panel starts offering candidates: servers in
-        // one project can be seconds apart, and a list that froze at whoever was
-        // ready first would quietly omit the rest.
         if (watch.openInPreview && (!watch.openedUrl || watch.offering)) {
           const announced = extractAnnouncedUrls(textForScan, { proxiedPorts: watch.proxiedPorts, namedAddressesReachable: !reachesDevServersThroughTunnel() });
           const before = watch.announced.length;
@@ -761,14 +696,20 @@ export const useProjectActionsRunner = ({
 
     try {
       const discovered = action.id === AUTO_DISCOVER_ACTION_ID
-        ? await (async (): Promise<OpenChamberProjectAction> => {
-          const [actionsState, scripts] = await Promise.all([
-            getProjectActionsState({ id: stableProjectRef?.id ?? '', path: normalizedDirectory }),
+        ? await (async (): Promise<OpenChamberProjectAction | null> => {
+          const setupTarget = stableProjectRef ?? { id: '', path: normalizedDirectory };
+          const [setup, scripts] = await Promise.all([
+            getProjectSetup(setupTarget),
             readPackageJsonScripts(normalizedDirectory),
           ]);
-          const devServer = await detectDevServerCommand(normalizedDirectory, actionsState.actions, scripts);
+          const devServer = await detectDevServerCommand(normalizedDirectory, setup.projectActions.filter((entry) => isProjectActionForPlatform(entry, setup.platform)), scripts);
           if (!devServer) {
             throw new Error(t('contextPanel.preview.noDevServer'));
+          }
+          const savedAction = setup.projectActions.find((entry) => entry.id === devServer.actionId);
+          if (savedAction?.source === 'shared'
+            && !(await ensureSharedSetupTrusted(setupTarget, setup))) {
+            return null;
           }
           return {
             id: AUTO_DISCOVER_ACTION_ID,
@@ -780,9 +721,12 @@ export const useProjectActionsRunner = ({
           };
         })()
         : action;
+      if (!discovered) return;
 
       const hasCustomOpenUrl = discovered.autoOpenUrl === true && (discovered.openUrl || '').trim().length > 0;
-      const revealTerminal = !hasCustomOpenUrl && action.id !== AUTO_DISCOVER_ACTION_ID;
+      const revealTerminal = !hasCustomOpenUrl
+        && action.id !== AUTO_DISCOVER_ACTION_ID
+        && useUIStore.getState().terminalOpenOnProjectAction;
       const launchContextHostDirectory = contextHostDirectoryRef.current || normalizedDirectory;
       const { executionDirectory, key, tabId } = await getOrCreateActionTab(discovered);
       const normalizedCommand = normalizeProjectActionCommand(discovered.command);
@@ -793,7 +737,6 @@ export const useProjectActionsRunner = ({
       const hasDesktopForwardSelection = discovered.autoOpenUrl === true
         && isDesktopShellApp
         && (discovered.desktopOpenSshForward || '').trim().length > 0;
-      // `{worktree}` / `{branch}` name the checkout the action runs in.
       const openUrlTemplate = discovered.autoOpenUrl ? (discovered.openUrl || '') : '';
       let openUrlUnresolved = false;
       const resolvedOpenUrl = hasOpenUrlTemplate(openUrlTemplate)
@@ -850,12 +793,12 @@ export const useProjectActionsRunner = ({
           purpose: { type: 'project-action', actionId: discovered.id, executionId: requestedExecutionId },
         });
         if (!matchesActionExecution(executionDirectory, tabId, requestedExecutionId)) {
-          if (created.sessionId === requestedExecutionId) await terminal.close(created.sessionId).catch(() => undefined);
+          if (created.sessionId === requestedExecutionId) await terminal.close(created.sessionId, executionDirectory).catch(() => undefined);
           return;
         }
         adoptedExecutionId = created.purpose?.type === 'project-action' ? created.purpose.executionId : requestedExecutionId;
         activeSessionId = created.sessionId;
-        setTabPurpose(executionDirectory, tabId, { type: 'project-action', actionId: discovered.id, executionId: adoptedExecutionId });
+        setTabPurpose(executionDirectory, tabId, created.purpose?.type === 'project-action' ? created.purpose : { type: 'project-action', actionId: discovered.id, executionId: adoptedExecutionId });
         setTabSessionId(executionDirectory, tabId, activeSessionId, { expectedExecutionId: adoptedExecutionId });
         setConnecting(executionDirectory, tabId, false, { expectedExecutionId: adoptedExecutionId });
       }
@@ -890,7 +833,7 @@ export const useProjectActionsRunner = ({
               useTerminalStore.getState().replaceBuffer(executionDirectory, tabId, event.data ?? '', event.sequence ?? 0, terminalSnapshotSize(event));
               useTerminalStore.getState().setConnecting(executionDirectory, tabId, false, { expectedExecutionId: adoptedExecutionId });
               if (event.purpose?.type === 'project-action') {
-                useTerminalStore.getState().setTabPurpose(executionDirectory, tabId, { type: 'project-action', actionId: event.purpose.actionId, executionId: event.purpose.executionId });
+                useTerminalStore.getState().setTabPurpose(executionDirectory, tabId, event.purpose);
               }
               if (event.status === 'running') {
                 useTerminalStore.getState().setTabLifecycle(executionDirectory, tabId, 'running', { expectedExecutionId: adoptedExecutionId });
@@ -1026,7 +969,7 @@ export const useProjectActionsRunner = ({
     setTabPurpose,
     setTabPreviewUrl,
     setTabSessionId,
-    stableProjectRef?.id,
+    stableProjectRef,
     t,
     terminal,
   ]);
@@ -1041,6 +984,7 @@ export const useProjectActionsRunner = ({
     await stopProjectActionTerminalSession({
       terminal,
       sessionId: activeRun.sessionId,
+      directory: activeRun.directory,
       isExecutionStillCurrent: () => matchesActionExecution(activeRun.directory, activeRun.tabId, activeRun.executionId),
       markStopping: () => {
         setTabLifecycle(activeRun.directory, activeRun.tabId, 'stopping', { expectedExecutionId: activeRun.executionId });
@@ -1059,8 +1003,6 @@ export const useProjectActionsRunner = ({
     });
   }, [clearExecutionUi, executionDirectoryFor, matchesActionExecution, projectActionRuns, setTabLifecycle, setTabPurpose, setTabSessionId, terminal]);
 
-  // A shared action comes from the repo: the first time one would run, the
-  // trust prompt shows the team's commands; "not this time" runs nothing.
   const runActionWithTrust = React.useCallback(async (action: OpenChamberProjectAction) => {
     if (action.source === 'shared' && stableProjectRef) {
       const setup = setupRef.current?.trust.trusted ? setupRef.current : await getProjectSetup(stableProjectRef);
@@ -1073,8 +1015,6 @@ export const useProjectActionsRunner = ({
     await runAction(action);
   }, [runAction, stableProjectRef]);
 
-  // A running action wins over an idle pick: the row is where it gets stopped,
-  // so it must not hide behind whichever action was chosen last.
   const runOf = React.useCallback((entry: OpenChamberProjectAction): ProjectActionRun | null => (
     projectActionRuns[toProjectActionRunKey(executionDirectoryFor(entry), entry.id)] ?? null
   ), [executionDirectoryFor, projectActionRuns]);

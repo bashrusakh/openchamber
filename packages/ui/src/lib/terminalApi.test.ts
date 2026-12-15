@@ -3,21 +3,51 @@ import type { TerminalSessionPurpose, TerminalStreamEvent } from './api/types';
 import type { RelayTunnelWebSocket } from './relay/tunnel-client';
 
 let nextFetchResponse = (): Response => new Response(null, { status: 500 });
-mock.module('./runtime-fetch', () => ({ runtimeFetch: async () => nextFetchResponse() }));
-const socketPaths: string[] = [];
-mock.module('./runtime-url', () => ({ getRuntimeUrlResolver: () => ({ websocket: (path: string) => { socketPaths.push(path); return 'ws://example.test/terminal'; } }) }));
-mock.module('./runtime-auth', () => ({
-  clearRuntimeUrlAuthToken: () => undefined,
-  refreshRuntimeUrlAuthToken: async () => undefined,
+const fetchCalls: Array<{ path: string; directory?: string | null; cwd?: string }> = [];
+mock.module('./runtime-fetch', () => ({
+  runtimeFetch: async (path: string, init?: { directory?: string | null; body?: unknown }) => {
+    const body: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    fetchCalls.push({ path, directory: init?.directory, cwd: body && typeof body === 'object' && 'cwd' in body && typeof body.cwd === 'string' ? body.cwd : undefined });
+    return nextFetchResponse();
+  },
 }));
-mock.module('./relay/runtime-socket', () => ({ openRuntimeWebSocket: () => { throw new Error('not used in tests'); } }));
+const socketPaths: string[] = [];
+const openedSocketUrls: string[] = [];
+let tunnelSessionConfirmed = false;
+let urlTokenMintCalls = 0;
+let mockSocketFactory: (() => RelayTunnelWebSocket) | null = null;
+const mockRuntimeUrlResolver = {
+  websocket: (path: string) => {
+    socketPaths.push(path);
+    return `wss://host.example${path}${path.includes('?') ? '&' : '?'}oc_url_token=short`;
+  },
+  sameOriginCookieWebSocket: (path: string) => `wss://host.example${path}`,
+  auth: (path: string) => `https://host.example${path}`,
+};
+const runtimeUrl = await import('./runtime-url');
+const runtimeAuth = await import('./runtime-auth');
+mock.module('./runtime-url', () => ({ ...runtimeUrl, getRuntimeUrlResolver: () => mockRuntimeUrlResolver }));
+mock.module('./runtime-auth', () => ({
+  ...runtimeAuth,
+  clearRuntimeUrlAuthToken: () => undefined,
+  refreshRuntimeUrlAuthToken: async () => { urlTokenMintCalls += 1; return 'url-token'; },
+  hasSameOriginTunnelSession: async () => tunnelSessionConfirmed,
+}));
+mock.module('./relay/runtime-socket', () => ({
+  openRuntimeWebSocket: (url: string) => {
+    openedSocketUrls.push(url);
+    if (mockSocketFactory) return mockSocketFactory();
+    throw new Error('not used in tests');
+  },
+}));
 
-const { connectTerminalStream, createTerminalSession, disposeTerminalInputTransport, isTerminalCwdMissingError, parseTerminalSession, parseTerminalSessionPurpose, TerminalRequestError, TerminalTransport } = await import('./terminalApi');
+const { connectTerminalStream, createTerminalSession, disposeTerminalInputTransport, listTerminalSessions, isTerminalCwdMissingError, parseTerminalSession, parseTerminalSessionPurpose, TerminalRequestError, TerminalTransport } = await import('./terminalApi');
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 type WireMessage = {
   t: string;
+  z?: number;
   s?: string;
   q?: number;
   v?: number;
@@ -82,6 +112,9 @@ describe('terminal transport', () => {
       actionId: 'build',
       executionId: 'exec-1',
     });
+    // The agent mark survives the parse, or the actions menu could not show who started a run.
+    expect(parseTerminalSessionPurpose({ type: 'project-action', actionId: 'dev', executionId: 'agent-1', agentSessionId: 'ses_a' }))
+      .toEqual({ type: 'project-action', actionId: 'dev', executionId: 'agent-1', agentSessionId: 'ses_a' });
     expect(parseTerminalSessionPurpose({ type: 'project-action', actionId: 'build' })).toBe(undefined);
     expect(parseTerminalSession({
       sessionId: 'term-1',
@@ -179,6 +212,29 @@ describe('terminal transport', () => {
     const thirdEvents: string[] = [];
     transport.subscribe('term-1', { onEvent: (event) => thirdEvents.push(`${event.type}:${event.data ?? ''}`) });
     expect(thirdEvents).toEqual(['snapshot:prompt next']);
+    transport.dispose();
+  });
+
+  test('asks for a gzipped snapshot and applies it before the output that arrived behind it', async () => {
+    const socket = new FakeSocket();
+    const transport = new TerminalTransport({ refreshAuth: async () => '', openSocket: () => socket });
+    const events: string[] = [];
+    transport.subscribe('term-1', { onEvent: (event) => events.push(`${event.type}:${event.data ?? ''}`) });
+    await tick();
+    socket.open();
+    await tick();
+    expect(socket.sent.filter((message) => message.t === 'attach')).toEqual([{ t: 'attach', v: 3, s: 'term-1', z: 1 }]);
+
+    const json = JSON.stringify({ t: 'snapshot', v: 3, s: 'term-1', q: 4, history: 'prompt', status: 'running' });
+    const gzipped = new Uint8Array(await new Response(new Blob([json]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+    const tagged = new Uint8Array(gzipped.length + 1);
+    tagged[0] = 2;
+    tagged.set(gzipped, 1);
+    socket.onmessage?.({ data: tagged.buffer });
+    socket.emit({ t: 'output', v: 3, s: 'term-1', q: 5, d: ' next' });
+    expect(events).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(events).toEqual(['snapshot:prompt', 'data: next']);
     transport.dispose();
   });
 
@@ -573,6 +629,57 @@ describe('terminal transport', () => {
 });
 
 describe('one terminal socket per target', () => {
+  test('opens a confirmed host tunnel with a cookie-backed secure socket and keeps spaces on URL-token auth', async () => {
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const sockets: FakeSocket[] = [];
+    let stopHost: (() => void) | null = null;
+    let stopSpace: (() => void) | null = null;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        location: { origin: 'https://host.example', href: 'https://host.example/' },
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      },
+    });
+    tunnelSessionConfirmed = true;
+    urlTokenMintCalls = 0;
+    openedSocketUrls.length = 0;
+    socketPaths.length = 0;
+    let markOpened: () => void = () => {};
+    const bothOpen = new Promise<void>(resolve => { markOpened = resolve; });
+    mockSocketFactory = () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      queueMicrotask(() => {
+        socket.open();
+        if (sockets.length === 2 && sockets.every(s => s.readyState === 1)) markOpened();
+      });
+      return socket;
+    };
+    try {
+      stopHost = connectTerminalStream('t-cookie-host', () => undefined, () => undefined, '/home/me/app');
+      stopSpace = connectTerminalStream('t-token-space', () => undefined, () => undefined, '/spaces/a1b2c3d4e5f6/app');
+      await bothOpen;
+
+      expect(openedSocketUrls).toEqual([
+        'wss://host.example/api/terminal/ws',
+        'wss://host.example/api/terminal/ws?directory=%2Fspaces%2Fa1b2c3d4e5f6&oc_url_token=short',
+      ]);
+      expect(urlTokenMintCalls).toBe(1);
+      expect(sockets).toHaveLength(2);
+      expect(sockets.every((socket) => socket.readyState === 1)).toBe(true);
+    } finally {
+      stopHost?.();
+      stopSpace?.();
+      disposeTerminalInputTransport();
+      tunnelSessionConfirmed = false;
+      mockSocketFactory = null;
+      if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+
   test('a terminal inside an isolated space is attached over that space\'s socket, a host terminal over the host\'s', async () => {
     socketPaths.length = 0;
     const SPACE = 'a1b2c3d4e5f6';
@@ -583,10 +690,44 @@ describe('one terminal socket per target', () => {
     const stopSpaceAgain = connectTerminalStream('t-space-2', () => undefined, onError, `/spaces/${SPACE}/app/src`);
     await new Promise((resolve) => setTimeout(resolve, 0));
     // The dial fails in this test, which is fine: the path is what is under test.
-    expect(socketPaths).toEqual(['/api/terminal/ws', `/api/spaces/${SPACE}/terminal/ws`]);
+    expect([...socketPaths].sort()).toEqual([
+      '/api/terminal/ws',
+      `/api/terminal/ws?directory=${encodeURIComponent(`/spaces/${SPACE}`)}`,
+    ].sort());
     stopHost();
     stopSpace();
     stopSpaceAgain();
     disposeTerminalInputTransport();
+  });
+
+  test("a terminal on another machine is attached over the hub's socket for that machine, and its working folder goes as the machine's path", async () => {
+    socketPaths.length = 0;
+    fetchCalls.length = 0;
+    const MACHINE = 'f0f00f5875a1';
+    const stop = connectTerminalStream('t-machine', () => undefined, () => undefined, `/nodes/${MACHINE}/home/me/app`);
+    for (let turn = 0; turn < 5 && socketPaths.length === 0; turn += 1) await Promise.resolve();
+    expect(socketPaths).toEqual([`/api/terminal/ws?directory=${encodeURIComponent(`/nodes/${MACHINE}`)}`]);
+    stop();
+    disposeTerminalInputTransport();
+
+    nextFetchResponse = () => new Response(JSON.stringify({ sessionId: 'term-1', cols: 80, rows: 24, status: 'running' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    try {
+      await createTerminalSession({ cwd: `/nodes/${MACHINE}/home/me/app`, cols: 80, rows: 24 });
+      await createTerminalSession({ cwd: '/home/me/app', cols: 80, rows: 24 });
+    } finally {
+      nextFetchResponse = () => new Response(null, { status: 500 });
+    }
+    expect(fetchCalls.map(({ directory, cwd }) => [directory, cwd])).toEqual([
+      [`/nodes/${MACHINE}/home/me/app`, '/home/me/app'],
+      ['/home/me/app', '/home/me/app'],
+    ]);
+
+    nextFetchResponse = () => new Response(JSON.stringify({ sessions: [{ sessionId: 'term-1', cwd: '/home/me/app', cols: 80, rows: 24, status: 'running' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    try {
+      expect((await listTerminalSessions(`/nodes/${MACHINE}/home/me/app`)).map((session) => session.cwd)).toEqual([`/nodes/${MACHINE}/home/me/app`]);
+      expect((await listTerminalSessions('/home/me/app')).map((session) => session.cwd)).toEqual(['/home/me/app']);
+    } finally {
+      nextFetchResponse = () => new Response(null, { status: 500 });
+    }
   });
 });

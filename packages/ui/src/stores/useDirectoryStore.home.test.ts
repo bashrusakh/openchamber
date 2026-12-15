@@ -1,195 +1,168 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test';
-
-/**
- * First visit to a server with a UI password: the store module evaluates
- * before login, when /api/fs/home and system info both answer 401, and the
- * browser has no stored home yet. The home is resolved again after login.
- */
+import { afterEach, describe, expect, test } from 'bun:test';
+import { directoryEnvironment } from './test-support/directoryEnvironment';
+import { switchRuntimeEndpoint } from '@/lib/runtime-switch';
 
 const HOME = '/home/user';
-// Outside the home, as with OPENCHAMBER_DATA_DIR.
 const CHATS_ROOT = '/srv/openchamber/chats';
-
-const storage = new Map<string, string>();
-const testLocalStorage = {
-  getItem: (key: string) => storage.get(key) ?? null,
-  setItem: (key: string, value: string) => {
-    storage.set(key, String(value));
-  },
-  removeItem: (key: string) => {
-    storage.delete(key);
-  },
-  clear: () => {
-    storage.clear();
-  },
-  key: () => null,
-  length: 0,
-} satisfies Storage;
-
-interface TestWindow {
-  localStorage: Storage;
-  matchMedia: () => { matches: boolean };
-  addEventListener: () => void;
-  removeEventListener: () => void;
-}
-
-const setTestWindow = (value: TestWindow | undefined): void => {
-  if (value === undefined) {
-    Reflect.deleteProperty(globalThis, 'window');
-    Reflect.deleteProperty(globalThis, 'localStorage');
-    return;
-  }
-  Object.defineProperty(globalThis, 'window', { value, configurable: true, writable: true });
-  Object.defineProperty(globalThis, 'localStorage', { value: value.localStorage, configurable: true, writable: true });
-};
-
+const environment = directoryEnvironment();
+const storage = environment.storage;
+const settingsUpdates = () => environment.settingsWrites.map((write) => write.changes);
 let loggedIn = false;
 let homeReads = 0;
-const directoriesSet: string[] = [];
-
-mock.module('@/lib/opencode/client', () => ({
-  opencodeClient: {
-    setDirectory: (directory: string) => {
-      directoriesSet.push(directory);
-    },
-    getDirectory: () => directoriesSet.at(-1) ?? '/',
-    getFilesystemHome: async () => {
-      homeReads += 1;
-      // Before login /api/fs/home answers 401, which this read reports as null.
-      return loggedIn ? HOME : null;
-    },
-    getSystemInfo: async () => {
-      if (!loggedIn) throw new Error('UI authentication required');
-      return { homeDirectory: HOME };
-    },
-    getFilesystemHomeInfo: async () => {
-      if (!loggedIn) throw new Error('Failed to resolve the chats root (401)');
-      return { home: HOME, chatsRoot: CHATS_ROOT };
-    },
-  },
-}));
-
-mock.module('@/lib/desktop', () => ({
-  getDesktopHomeDirectory: async () => null,
-  isVSCodeRuntime: () => false,
-  isDesktopShell: () => false,
-}));
-
-const settingsUpdates: Array<Record<string, string>> = [];
-
-mock.module('@/lib/persistence', () => ({
-  updateDesktopSettings: async (changes: Record<string, string>) => {
-    settingsUpdates.push(changes);
-  },
-}));
-
-mock.module('@/lib/runtime-switch', () => ({
-  subscribeRuntimeEndpointChanged: () => () => undefined,
-  getRuntimeApiBaseUrl: () => 'http://127.0.0.1:9',
-  getRuntimeKey: () => 'test',
-}));
-
-mock.module('@/stores/useFileSearchStore', () => ({
-  useFileSearchStore: {
-    getState: () => ({ clearCache: () => undefined, invalidateDirectory: () => undefined }),
-  },
-}));
-
-// Local storage writes land on the next tick.
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+let probeDirectory = async (_directory: string): Promise<'available' | 'missing' | 'unknown'> => 'available';
+environment.respond(async (url, init) => {
+  if (url.pathname === '/api/fs/home') {
+    homeReads += 1;
+    return loggedIn ? Response.json({ home: HOME, chatsRoot: CHATS_ROOT }) : Response.json({}, { status: 401 });
+  }
+  if (url.pathname === '/api/fs/directory-stats') {
+    const { paths } = JSON.parse(String(init?.body));
+    const results = await Promise.all(paths.map(async (path: string) => {
+      const availability = await probeDirectory(path);
+      return { path, isDirectory: availability === 'available', reason: availability === 'missing' ? 'not-found' : 'unavailable' };
+    }));
+    return Response.json({ results });
+  }
+  if (url.pathname === '/api/location' || url.pathname === '/api/session') return Response.json({}, { status: 401 });
+  if (url.pathname === '/api/agent') {
+    const directory = new Headers(init?.headers).get('x-opencode-directory') ?? '';
+    return Response.json({ _tag: 'LocationNotFoundError', message: `Location not found: ${directory}` }, { status: 404 });
+  }
+  throw new Error(`Unexpected request: ${url}`);
+});
+const settle = environment.settle;
+const clientDirectory = async () => (await import('@/lib/opencode/client')).opencodeClient.getDirectory();
 
 describe('home directory on a first visit to a password-protected server', () => {
-  afterEach(() => {
-    setTestWindow(undefined);
-  });
-
   test('starts on "/" before login and moves to the chats root once logged in', async () => {
-    setTestWindow({
-      localStorage: testLocalStorage,
-      matchMedia: () => ({ matches: false }),
-      addEventListener: () => undefined,
-      removeEventListener: () => undefined,
-    });
-    // A browser has no process environment to fall back on; bun test does.
-    // Scrub every variable the store reads for the process home: HOME on
-    // POSIX, and USERPROFILE / HOMEDRIVE+HOMEPATH on Windows. Leaving the
-    // Windows pair behind makes the store bootstrap on the real Windows home.
-    const savedEnv = {
-      HOME: process.env.HOME,
-      USERPROFILE: process.env.USERPROFILE,
-      HOMEDRIVE: process.env.HOMEDRIVE,
-      HOMEPATH: process.env.HOMEPATH,
-    };
+    const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, HOMEDRIVE: process.env.HOMEDRIVE, HOMEPATH: process.env.HOMEPATH };
     const savedCwd = process.cwd;
-    delete process.env.HOME;
-    delete process.env.USERPROFILE;
-    delete process.env.HOMEDRIVE;
-    delete process.env.HOMEPATH;
+    for (const key of Object.keys(savedEnv)) delete process.env[key];
     process.cwd = () => '';
-    const { ensureHomeDirectoryResolved, useDirectoryStore } = await import('@/stores/useDirectoryStore').finally(() => {
+    const { ensureHomeDirectoryResolved, useDirectoryStore } = await import('./useDirectoryStore');
+    try {
+      await ensureHomeDirectoryResolved();
+      await settle();
+      expect(useDirectoryStore.getState()).toMatchObject({ homeDirectory: '/', currentDirectory: '/', isHomeReady: false });
+    } finally {
       for (const [key, value] of Object.entries(savedEnv)) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
       process.cwd = savedCwd;
-    });
-    await settle();
-    expect(useDirectoryStore.getState()).toMatchObject({ homeDirectory: '/', currentDirectory: '/', isHomeReady: false });
-
+    }
     loggedIn = true;
     await ensureHomeDirectoryResolved();
-    // With no project open the app works in the chats root. Every OpenCode
-    // read names the app's directory, and the home started OpenCode over the
-    // whole home folder.
     expect(useDirectoryStore.getState()).toMatchObject({ homeDirectory: HOME, currentDirectory: CHATS_ROOT, isHomeReady: true });
-    expect(directoriesSet).toEqual([CHATS_ROOT]);
+    expect(await clientDirectory()).toBe(CHATS_ROOT);
     await settle();
-    // The fallback is not opening a directory. A stored last directory
-    // becomes a project on the server when there is none, which put the home
-    // in the sidebar and started OpenCode there on every launch.
-    expect(storage.has('lastDirectory')).toBe(false);
-    expect(settingsUpdates.some((changes) => 'lastDirectory' in changes)).toBe(false);
+    expect(storage.getItem('lastDirectory')).toBeNull();
+    expect(settingsUpdates().some((changes) => 'lastDirectory' in changes)).toBe(false);
     expect(useDirectoryStore.getState().hasPersistedDirectory).toBe(false);
-
-    // Once known, the home is not read again.
     const reads = homeReads;
     await ensureHomeDirectoryResolved();
     expect(homeReads).toBe(reads);
   });
 
   test('removing the last project moves to the chats root and forgets the last directory', async () => {
-    setTestWindow({
-      localStorage: testLocalStorage,
-      matchMedia: () => ({ matches: false }),
-      addEventListener: () => undefined,
-      removeEventListener: () => undefined,
-    });
-    const { useDirectoryStore } = await import('@/stores/useDirectoryStore');
+    const { useDirectoryStore } = await import('./useDirectoryStore');
     useDirectoryStore.getState().setDirectory('/home/user/project');
     await settle();
-    expect(storage.get('lastDirectory')).toBe('/home/user/project');
-
-    settingsUpdates.length = 0;
+    expect(storage.getItem('lastDirectory')).toBe('/home/user/project');
+    environment.settingsWrites.length = 0;
     await useDirectoryStore.getState().goToNoProjectDirectory();
     expect(useDirectoryStore.getState()).toMatchObject({ currentDirectory: CHATS_ROOT, hasPersistedDirectory: false });
-    expect(directoriesSet.at(-1)).toBe(CHATS_ROOT);
+    expect(await clientDirectory()).toBe(CHATS_ROOT);
     await settle();
-    // Neither the removed project nor the chats root stays stored: the server
-    // would turn either into a project.
-    expect(storage.has('lastDirectory')).toBe(false);
-    expect(settingsUpdates).toEqual([{ lastDirectory: '' }]);
+    expect(storage.getItem('lastDirectory')).toBeNull();
+    expect(settingsUpdates()).toEqual([{ lastDirectory: '' }]);
   });
 
   test('a known home without a chats root before login is resolved again after login', async () => {
-    const { ensureHomeDirectoryResolved, useDirectoryStore } = await import('@/stores/useDirectoryStore');
-    // A returning visitor whose login expired: the home is stored, no project
-    // is open, and the server names nothing until login.
+    const { ensureHomeDirectoryResolved, useDirectoryStore } = await import('./useDirectoryStore');
     loggedIn = false;
     useDirectoryStore.getState().synchronizeHomeDirectory(HOME, null);
     expect(useDirectoryStore.getState()).toMatchObject({ currentDirectory: HOME, isHomeReady: false });
-
     loggedIn = true;
     await ensureHomeDirectoryResolved();
     expect(useDirectoryStore.getState()).toMatchObject({ currentDirectory: CHATS_ROOT, isHomeReady: true });
+    await settle();
+  });
+});
+
+describe('saved directory restoration', () => {
+  afterEach(() => switchRuntimeEndpoint({ apiBaseUrl: 'https://local.test', runtimeKey: 'test' }));
+  const prepare = async () => {
+    probeDirectory = async () => 'available';
+    const { useDirectoryStore } = await import('./useDirectoryStore');
+    await (await import('./useDirectoryStore')).ensureHomeDirectoryResolved();
+    useDirectoryStore.getState().setDirectory('/saved/chat');
+    await settle();
+    environment.settingsWrites.length = 0;
+    return useDirectoryStore;
+  };
+
+  for (const availability of ['available', 'missing', 'unknown'] as const) {
+    test(`restores a saved directory reported as ${availability}`, async () => {
+      const store = await prepare();
+      const probes: string[] = [];
+      probeDirectory = async (directory) => { probes.push(directory); return availability; };
+      const { applyPersistedDirectoryPreferences } = await import('@/lib/directoryPersistence');
+      const restoration = applyPersistedDirectoryPreferences();
+      await settle();
+      await restoration;
+      await settle();
+      expect(probes).toEqual(['/saved/chat']);
+      if (availability === 'missing') {
+        expect(store.getState()).toMatchObject({ currentDirectory: CHATS_ROOT, hasPersistedDirectory: false });
+        expect(await clientDirectory()).toBe(CHATS_ROOT);
+        expect(storage.getItem('lastDirectory')).toBeNull();
+        expect(settingsUpdates()).toEqual([{ lastDirectory: '' }]);
+      } else {
+        expect(store.getState().currentDirectory).toBe('/saved/chat');
+        expect(storage.getItem('lastDirectory')).toBe('/saved/chat');
+      }
+    });
+  }
+
+  for (const change of ['directory', 'runtime', 'storage'] as const) {
+    test(`ignores a missing-directory probe after a newer ${change}`, async () => {
+      const store = await prepare();
+      let answerProbe: (value: 'missing') => void = () => undefined;
+      probeDirectory = () => new Promise((resolve) => { answerProbe = resolve; });
+      const { applyPersistedDirectoryPreferences } = await import('@/lib/directoryPersistence');
+      const restoration = applyPersistedDirectoryPreferences();
+      await settle();
+      if (change === 'directory') store.getState().setDirectory('/new/project');
+      if (change === 'runtime') switchRuntimeEndpoint({ apiBaseUrl: 'https://other-host.test', runtimeKey: 'other-host' });
+      if (change === 'storage') storage.setItem('lastDirectory', '/new/project');
+      answerProbe('missing');
+      await restoration;
+      await settle();
+      expect(store.getState().currentDirectory).toBe(change === 'directory' ? '/new/project' : '/saved/chat');
+      expect(settingsUpdates().some((changes) => changes.lastDirectory === '')).toBe(false);
+      expect(storage.getItem('lastDirectory')).toBe(change === 'runtime' ? '/saved/chat' : '/new/project');
+    });
+  }
+
+  test('returning to a server whose remembered directory is gone moves to the chats root', async () => {
+    const store = await prepare();
+    probeDirectory = async (directory) => (directory === '/saved/chat' ? 'missing' : 'available');
+    switchRuntimeEndpoint({ apiBaseUrl: 'https://remote.test', runtimeKey: 'remote' });
+    for (let step = 0; step < 4; step += 1) await settle();
+    expect(store.getState()).toMatchObject({ currentDirectory: CHATS_ROOT, hasPersistedDirectory: false });
+    expect(storage.getItem('lastDirectory')).toBeNull();
+    expect(settingsUpdates().at(-1)).toEqual({ lastDirectory: '' });
+  });
+
+  test('does not clear the saved directory if the runtime changes while resolving the fallback', async () => {
+    const store = await prepare();
+    const fallback = store.getState().goToNoProjectDirectory();
+    switchRuntimeEndpoint({ apiBaseUrl: 'https://other-host.test', runtimeKey: 'other-host' });
+    await fallback;
+    await settle();
+    expect(store.getState().currentDirectory).toBe('/saved/chat');
+    expect(storage.getItem('lastDirectory')).toBe('/saved/chat');
+    expect(settingsUpdates().some((changes) => 'lastDirectory' in changes)).toBe(false);
   });
 });

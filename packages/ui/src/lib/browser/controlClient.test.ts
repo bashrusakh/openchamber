@@ -1,13 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 
 type RequestContext = { directory: string | null; sessionId: string | null };
-type Listener = (event: {
-  type: string;
-  requestId: string;
-  action: string;
-  parameters: Record<string, unknown>;
-  context: RequestContext;
-}) => void;
+type Listener = (event: { type: string } & Record<string, unknown>) => void;
 
 const posted: Array<{ requestId: string; ok: boolean; data?: unknown; error?: string }> = [];
 const claims: string[] = [];
@@ -34,6 +28,7 @@ mock.module('@/lib/openchamberEvents', () => ({
 }));
 
 const {
+  registerBrowserCloser,
   registerBrowserController,
   registerBrowserOpener,
   registerSleepingBrowserTab,
@@ -48,15 +43,27 @@ const REPO = '/repo';
 /** Registrations are module-global, so every test unwinds its own. */
 const cleanups: Array<() => void> = [];
 
-const emitOpen = (parameters: Record<string, unknown>, context: RequestContext = UNKNOWN_CONTEXT): void => {
-  listener?.({ type: 'browser-control-request', requestId: 'req-1', action: 'browser.open', parameters, context });
+const emitOpen = (
+  parameters: Record<string, unknown>,
+  context: RequestContext = UNKNOWN_CONTEXT,
+  preferredConnectionId: string | null = null,
+): void => {
+  listener?.({ type: 'browser-control-request', requestId: 'req-1', action: 'browser.open', parameters, context, preferredConnectionId });
 };
 
-const emit = (action: string, parameters: Record<string, unknown>, context: RequestContext = UNKNOWN_CONTEXT): void => {
-  listener?.({ type: 'browser-control-request', requestId: 'req-1', action, parameters, context });
+const emit = (
+  action: string,
+  parameters: Record<string, unknown>,
+  context: RequestContext = UNKNOWN_CONTEXT,
+  preferredConnectionId: string | null = null,
+): void => {
+  listener?.({ type: 'browser-control-request', requestId: 'req-1', action, parameters, context, preferredConnectionId });
 };
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** An Electron renderer's window: the only host that can drive a page. */
+const desktopWindow = () => Object.assign(new EventTarget(), { __OPENCHAMBER_ELECTRON__: {} });
 
 /** A mounted tab that records the actions it ran. */
 const tab = (
@@ -139,17 +146,6 @@ describe('opening a page before any view exists', () => {
     expect(posted).toEqual([]);
   });
 
-  test('claims the request before touching a page', async () => {
-    const ran: string[] = [];
-    cleanups.push(tab('tab-1', ran));
-
-    emit('browser.click', { selector: 'button' });
-    await wait(50);
-
-    expect(claims).toEqual(['req-1']);
-    expect(ran).toEqual(['tab-1:browser.click']);
-  });
-
   test('does not wait for a view when no layout was requested', async () => {
     cleanups.push(registerBrowserOpener(() => 'tab-new'));
 
@@ -159,16 +155,62 @@ describe('opening a page before any view exists', () => {
     expect(posted[0]?.data).toEqual({ url: 'https://example.test', opened: true, tabId: 'tab-new', drivable: false });
   });
 
-  test('on a driving host, an open reports that the page can be driven', async () => {
+  test('on a driving host, an open whose view never appears is drivable and not settled', async () => {
     // Only an Electron renderer can drive the page it shows.
-    Object.defineProperty(globalThis, 'window', { value: { __OPENCHAMBER_ELECTRON__: {} }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'window', { value: desktopWindow(), configurable: true, writable: true });
     cleanups.push(() => Reflect.deleteProperty(globalThis, 'window'));
     cleanups.push(registerBrowserOpener(() => 'tab-new'));
 
     emitOpen({ url: 'https://example.test' });
-    await wait(20);
+    // Past the client's own attach deadline.
+    await wait(2_400);
 
-    expect(posted[0]?.data).toEqual({ url: 'https://example.test', opened: true, tabId: 'tab-new', drivable: true });
+    expect(posted[0]?.data).toEqual({ url: 'https://example.test', opened: true, tabId: 'tab-new', settled: false, drivable: true });
+  });
+
+  test('on a driving host, an open waits for the new view to say how its page came out', async () => {
+    Object.defineProperty(globalThis, 'window', { value: desktopWindow(), configurable: true, writable: true });
+    cleanups.push(() => Reflect.deleteProperty(globalThis, 'window'));
+    const ran: string[] = [];
+    cleanups.push(registerBrowserOpener(() => {
+      setTimeout(() => {
+        cleanups.push(registerBrowserController({
+          tabId: 'tab-new',
+          directory: REPO,
+          ownerSessionId: null,
+          describe: () => ({ title: '', url: '' }),
+          run: async (action) => { ran.push(action); return { title: 'App', settled: true }; },
+        }));
+      }, 120);
+      return 'tab-new';
+    }));
+
+    emitOpen({ url: 'https://example.test' });
+    await wait(400);
+
+    expect(ran).toEqual(['browser.settle']);
+    expect(posted[0]?.data).toEqual({
+      url: 'https://example.test', opened: true, tabId: 'tab-new', title: 'App', settled: true, drivable: true,
+    });
+  });
+
+  test('a failed wait on a new tab still reports the open, as not settled', async () => {
+    Object.defineProperty(globalThis, 'window', { value: desktopWindow(), configurable: true, writable: true });
+    cleanups.push(() => Reflect.deleteProperty(globalThis, 'window'));
+    cleanups.push(registerBrowserController({
+      tabId: 'tab-new',
+      directory: REPO,
+      ownerSessionId: null,
+      describe: () => ({ title: '', url: '' }),
+      run: async () => { throw new Error('The browser panel is not ready'); },
+    }));
+    cleanups.push(registerBrowserOpener(() => 'tab-new'));
+
+    emitOpen({ url: 'https://example.test' });
+    await wait(50);
+
+    expect(posted[0]?.ok).toBe(true);
+    expect(posted[0]?.data).toEqual({ url: 'https://example.test', opened: true, tabId: 'tab-new', settled: false, drivable: true });
   });
 
   test('says the layout was not applied when no view ever appears', async () => {
@@ -201,6 +243,23 @@ describe('choosing the tab an action runs in', () => {
     await wait(50);
 
     expect(ran).toEqual(['shown:browser.click']);
+  });
+
+  test('routes browser.select with its option criterion', async () => {
+    const seen: Array<{ action: string; parameters: Record<string, unknown> }> = [];
+    cleanups.push(registerBrowserController({
+      tabId: 'shown',
+      directory: REPO,
+      ownerSessionId: null,
+      describe: () => ({ title: '', url: '' }),
+      run: async (action, parameters) => { seen.push({ action, parameters }); return {}; },
+    }));
+    setShownBrowserTab(REPO, 'shown');
+
+    emit('browser.select', { selector: '#country', label: 'Canada' });
+    await wait(50);
+
+    expect(seen).toEqual([{ action: 'browser.select', parameters: { selector: '#country', label: 'Canada' } }]);
   });
 
   test('runs in the named tab and passes the rest of the parameters without tabId', async () => {
@@ -236,6 +295,23 @@ describe('choosing the tab an action runs in', () => {
         { id: 'background', title: 'Title background', url: 'https://background.test/', owner: 'user', active: false },
       ],
     });
+  });
+
+  test('a paired session cannot operate a user tab or a matching session on another machine', async () => {
+    const directory = '/nodes/aaaaaaaaaaaa/repo';
+    const ran: string[] = [];
+    cleanups.push(tab('mine', ran, { directory, ownerSessionId: 'session' }));
+    cleanups.push(tab('user', ran, { directory }));
+    cleanups.push(tab('elsewhere', ran, { directory: '/nodes/bbbbbbbbbbbb/repo', ownerSessionId: 'session' }));
+    for (const tabId of ['user', 'elsewhere']) {
+      emit('browser.click', { selector: 'button', tabId }, { directory, sessionId: 'session' });
+      await wait(50);
+      expect(posted.at(-1)?.ok).toBe(false);
+    }
+    emit('browser.snapshot', {}, { directory, sessionId: 'session' });
+    await wait(50);
+    expect(ran).toEqual(['mine:browser.snapshot']);
+    expect(posted.at(-1)?.data).toMatchObject({ tabs: [{ id: 'mine' }] });
   });
 
   test('refuses an unknown tab instead of acting on another one', async () => {
@@ -522,5 +598,298 @@ describe('tabs that have not loaded their page yet', () => {
 
     expect(posted[0]?.ok).toBe(false);
     expect(posted[0]?.error).toContain('could not be loaded');
+  });
+});
+
+/**
+ * Closing is panel state, and only a tab the calling session opened may be
+ * closed. The user's own tab and another session's tab are refused, however
+ * they are reached.
+ */
+describe('closing a tab the session opened', () => {
+  beforeEach(resetRequests);
+
+  afterEach(() => {
+    while (cleanups.length > 0) cleanups.pop()?.();
+  });
+
+  const sessionA: RequestContext = { directory: '/repo-a', sessionId: 'ses_a' };
+
+  /** A panel closer that records what it was asked to remove. */
+  const closer = () => {
+    const closed: Array<{ directory: string; tabId: string }> = [];
+    const cleanup = registerBrowserCloser((directory, tabId) => {
+      closed.push({ directory, tabId });
+      return true;
+    });
+    return { closed, cleanup };
+  };
+
+  test('closes the session\'s own tab, not the one the user sees', async () => {
+    const ran: string[] = [];
+    cleanups.push(tab('tab-a', ran, { directory: '/repo-a', ownerSessionId: 'ses_a' }));
+    cleanups.push(tab('mine', ran, { directory: '/repo-a' }));
+    setShownBrowserTab('/repo-a', 'mine');
+    const { closed, cleanup } = closer();
+    cleanups.push(cleanup);
+
+    emit('browser.close', {}, sessionA);
+    await wait(50);
+
+    expect(closed).toEqual([{ directory: '/repo-a', tabId: 'tab-a' }]);
+    expect(posted[0]).toEqual({ requestId: 'req-1', ok: true, data: { closed: true, tabId: 'tab-a' } });
+  });
+
+  test('closes a named tab the session opened', async () => {
+    const ran: string[] = [];
+    cleanups.push(tab('tab-a', ran, { directory: '/repo-a', ownerSessionId: 'ses_a' }));
+    cleanups.push(tab('tab-a2', ran, { directory: '/repo-a', ownerSessionId: 'ses_a' }));
+    const { closed, cleanup } = closer();
+    cleanups.push(cleanup);
+
+    emit('browser.close', { tabId: 'tab-a' }, sessionA);
+    await wait(50);
+
+    expect(closed).toEqual([{ directory: '/repo-a', tabId: 'tab-a' }]);
+    expect(posted[0]?.data).toEqual({ closed: true, tabId: 'tab-a' });
+  });
+
+  test("never closes the user's tab, even when it is the one on screen", async () => {
+    const ran: string[] = [];
+    cleanups.push(tab('mine', ran, { directory: '/repo-a' }));
+    setShownBrowserTab('/repo-a', 'mine');
+    const { closed, cleanup } = closer();
+    cleanups.push(cleanup);
+
+    emit('browser.close', {}, sessionA);
+    // Past the head start a client holding the session's own tab gets.
+    await wait(600);
+
+    expect(closed).toEqual([]);
+    expect(posted[0]?.ok).toBe(false);
+    expect(posted[0]?.error).toContain('never close a tab the user opened');
+  });
+
+  test('refuses to close a tab another session opened, named by tabId', async () => {
+    const ran: string[] = [];
+    cleanups.push(tab('tab-b', ran, { directory: '/repo-a', ownerSessionId: 'ses_b' }));
+    const { closed, cleanup } = closer();
+    cleanups.push(cleanup);
+
+    emit('browser.close', { tabId: 'tab-b' }, sessionA);
+    await wait(50);
+
+    expect(closed).toEqual([]);
+    expect(posted[0]?.ok).toBe(false);
+    expect(posted[0]?.error).toContain('was not opened by this session');
+  });
+
+  test('says there is no browser to close a tab in when none is registered', async () => {
+    const ran: string[] = [];
+    cleanups.push(tab('tab-a', ran, { directory: '/repo-a', ownerSessionId: 'ses_a' }));
+
+    emit('browser.close', { tabId: 'tab-a' }, sessionA);
+    await wait(50);
+
+    expect(posted[0]?.ok).toBe(false);
+    expect(posted[0]?.error).toContain('no browser here to close a tab in');
+  });
+
+  test("refuses a caller with no session, even naming the user's tab", async () => {
+    const ran: string[] = [];
+    cleanups.push(tab('mine', ran, { directory: REPO }));
+    setShownBrowserTab(REPO, 'mine');
+    const { closed, cleanup } = closer();
+    cleanups.push(cleanup);
+
+    // A user tab has ownerSessionId null; a caller with no session must not
+    // match it and close it.
+    emit('browser.close', { tabId: 'mine' }, UNKNOWN_CONTEXT);
+    await wait(600);
+
+    expect(closed).toEqual([]);
+    expect(posted[0]?.ok).toBe(false);
+    expect(posted[0]?.error).toContain('did not come from a session');
+  });
+
+  test('answers "no such tab" when the named tab is gone and a closer is registered', async () => {
+    const { closed, cleanup } = closer();
+    cleanups.push(cleanup);
+
+    emit('browser.close', { tabId: 'gone' }, sessionA);
+    await wait(600);
+
+    expect(closed).toEqual([]);
+    expect(posted[0]?.ok).toBe(false);
+    expect(posted[0]?.error).toContain('no browser tab with id gone');
+  });
+});
+
+/**
+ * Several windows can be connected to one server, a desktop app on another
+ * machine among them. What any of them could serve goes to the window the user
+ * acted in last; the request names it.
+ */
+describe('the window the user is at claims first', () => {
+  beforeEach(resetRequests);
+
+  afterEach(() => {
+    while (cleanups.length > 0) cleanups.pop()?.();
+  });
+
+  const session: RequestContext = { directory: REPO, sessionId: 'ses_a' };
+
+  /** Names this window's event-stream connection, as the server's ready event does. */
+  const connectAs = (connectionId: string): void => {
+    listener?.({ type: 'event-stream-ready', connectionId });
+  };
+
+  test('a window the user is not at gives the preferred one a head start on a new tab', async () => {
+    cleanups.push(registerBrowserOpener(() => 'tab-new'));
+    connectAs('here');
+
+    emitOpen({ url: 'https://example.test' }, session, 'there');
+    await wait(400);
+    expect(claims).toEqual([]);
+
+    // The preferred window never claimed, so this one serves the request.
+    await wait(1_300);
+    expect(claims).toEqual(['req-1']);
+  });
+
+  test('the window the user is at claims a new tab at once', async () => {
+    cleanups.push(registerBrowserOpener(() => 'tab-new'));
+    connectAs('here');
+
+    emitOpen({ url: 'https://example.test' }, session, 'here');
+    await wait(20);
+
+    expect(claims).toEqual(['req-1']);
+  });
+
+  test("a window the user is not at gives the preferred one a head start on the user's tab", async () => {
+    const ran: string[] = [];
+    cleanups.push(tab('mine', ran));
+    setShownBrowserTab(REPO, 'mine');
+    connectAs('here');
+
+    emit('browser.snapshot', {}, session, 'there');
+    await wait(600);
+    expect(ran).toEqual([]);
+
+    await wait(1_400);
+    expect(ran).toEqual(['mine:browser.snapshot']);
+  });
+
+  test("an action in the session's own tab runs at once wherever the user is", async () => {
+    const ran: string[] = [];
+    cleanups.push(tab('tab-a', ran, { ownerSessionId: 'ses_a' }));
+    connectAs('here');
+
+    emit('browser.click', { selector: 'button' }, session, 'there');
+    await wait(50);
+
+    expect(ran).toEqual(['tab-a:browser.click']);
+  });
+
+  test('a window with no tab for the session lets the window the user is at answer first', async () => {
+    cleanups.push(registerBrowserOpener(() => null));
+    connectAs('here');
+
+    // The preferred window may hold the user's tab; its claim may come over a relay.
+    emit('browser.snapshot', {}, session, 'there');
+    await wait(600);
+    expect(claims).toEqual([]);
+
+    // Nobody else claimed, so this window says why it cannot serve.
+    await wait(1_400);
+    expect(claims).toEqual(['req-1']);
+    expect(posted[0]?.ok).toBe(false);
+  });
+
+  test('the window the user is at waits as long before saying it has no tab for the session', async () => {
+    cleanups.push(registerBrowserOpener(() => null));
+    connectAs('here');
+
+    emit('browser.snapshot', {}, session, 'here');
+    await wait(600);
+    expect(claims).toEqual([]);
+
+    await wait(1_400);
+    expect(claims).toEqual(['req-1']);
+    expect(posted[0]?.ok).toBe(false);
+  });
+});
+
+describe('project-local browser tab ids', () => {
+  const caller = { directory: REPO, sessionId: 'session' };
+  const page = (directory: string, tabId: string, url: string, visible = false) => registerBrowserController({
+    directory, tabId, visible, ownerSessionId: null,
+    describe: () => ({ title: 'Example page', url }),
+    run: async () => ({ url }),
+  });
+
+  beforeEach(resetRequests);
+  afterEach(() => {
+    while (cleanups.length > 0) cleanups.pop()?.();
+  });
+
+  test('a second project registering its first tab does not replace the visible one', async () => {
+    cleanups.push(page(REPO, 'browser', 'https://first.example/', true));
+    cleanups.push(page('/other', 'browser', 'https://second.example/'));
+    setShownBrowserTab(REPO, 'browser');
+    emit('browser.snapshot', {}, caller);
+    await wait(600);
+
+    expect(posted[0]?.data).toEqual({
+      url: 'https://first.example/',
+      tabs: [{ id: 'browser', title: 'Example page', url: 'https://first.example/', owner: 'user', active: true }],
+    });
+  });
+
+  test('a named sleeping tab wakes in the caller’s project even when the same id is mounted elsewhere', async () => {
+    cleanups.push(registerSleepingBrowserTab({
+      directory: REPO, tabId: 'browser', ownerSessionId: null,
+      describe: () => ({ title: '', url: 'https://sleeping.example/' }),
+      wake: () => { cleanups.push(page(REPO, 'browser', 'https://awake.example/')); },
+    }));
+    cleanups.push(page('/other', 'browser', 'https://other.example/', true));
+    setShownBrowserTab('/other', 'browser');
+    emit('browser.snapshot', { tabId: 'browser' }, caller);
+    await wait(100);
+
+    expect(posted[0]?.data).toMatchObject({ url: 'https://awake.example/' });
+  });
+
+  test('a snapshot follows the visible pane when the shown-tab marker is stale', async () => {
+    cleanups.push(page(REPO, 'old', 'https://old.example/'));
+    cleanups.push(page(REPO, 'new', 'https://new.example/', true));
+    setShownBrowserTab(REPO, 'old');
+    emit('browser.snapshot', {}, caller);
+    await wait(600);
+
+    expect(posted[0]?.data).toMatchObject({ url: 'https://new.example/' });
+  });
+
+  test('a tab that mounts while the snapshot is waiting can answer it', async () => {
+    cleanups.push(registerBrowserOpener(() => null));
+    setShownBrowserTab(REPO, 'loading');
+    emit('browser.snapshot', {}, caller);
+    await wait(50);
+    cleanups.push(page(REPO, 'loading', 'https://ready.example/', true));
+    await wait(550);
+
+    expect(posted[0]?.data).toMatchObject({ url: 'https://ready.example/' });
+  });
+
+  test('an unresolved snapshot identifies a navigated tab by its current URL', async () => {
+    cleanups.push(page(REPO, 'browser:https://old.example/', 'https://current.example/'));
+    setShownBrowserTab('/other', 'elsewhere');
+    emit('browser.snapshot', {}, caller);
+    await wait(600);
+
+    expect(posted[0]?.ok).toBe(false);
+    expect(posted[0]?.error).toContain('Example page');
+    expect(posted[0]?.error).toContain('https://current.example/');
   });
 });

@@ -31,6 +31,8 @@ describe('provider writes in enterprise mode', () => {
     agent.post('/api/integration/github-copilot/connect/command').send({ methodID: 'cli' }),
     agent.post('/api/experimental/integration/wellknown').send({ url: 'https://example.test' }),
     agent.put('/api/provider').send({ providerID: 'company-ai', config: {}, scope: 'user' }),
+    agent.delete('/api/provider/company-ai/auth?scope=all'),
+    agent.post('/api/provider/accounts/cred_1/renew'),
     // OpenCode routes these to the key handler too.
     agent.post('/API/integration/openai/connect/key').send({ key: 'sk-test' }),
     agent.post('/api//integration/openai/connect/key').send({ key: 'sk-test' }),
@@ -41,7 +43,7 @@ describe('provider writes in enterprise mode', () => {
     agent.post('/API//credential').send({ integrationID: 'openai', value: { type: 'key', key: 'sk-test' } }),
   ];
 
-  it('refuses connecting a provider, adding a key, or creating a custom provider', async () => {
+  it('refuses connecting a provider, adding a key, or creating or removing a custom provider', async () => {
     process.env.OPENCHAMBER_ENTERPRISE_MODE = '1';
     try {
       const agent = request(createApp(vi.fn()));
@@ -72,6 +74,18 @@ describe('provider writes in enterprise mode', () => {
     const connect = await request(createApp(vi.fn())).post('/api/integration/openai/connect/key').send({ key: 'sk-test' });
     // No proxy in this app: falling through reads as Express's 404.
     expect(connect.status).toBe(404);
+  });
+
+  it('allows renewing a provider account when enterprise mode is off', async () => {
+    configureOpenCodeCredentials({ list: async () => [] });
+    try {
+      const response = await request(createApp(vi.fn()))
+        .post('/api/provider/accounts/cred_missing/renew')
+        .expect(200);
+      expect(response.body).toEqual({ status: 'not_found' });
+    } finally {
+      configureOpenCodeCredentials(null);
+    }
   });
 });
 

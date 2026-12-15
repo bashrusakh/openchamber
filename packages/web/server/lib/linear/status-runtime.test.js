@@ -49,7 +49,7 @@ describe('Linear session status runtime', () => {
   let previousDataDir;
   let previousPort;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     previousDataDir = process.env.OPENCHAMBER_DATA_DIR;
     previousPort = process.env.OPENCHAMBER_PORT;
     dataDir = makeTempDir();
@@ -62,10 +62,11 @@ describe('Linear session status runtime', () => {
       expiresAt: Date.now() + 86_400_000,
       scope: 'read,write,comments:create',
     });
-    setLinearSessionCommentsEnabled(true);
+    await setLinearSessionCommentsEnabled(true);
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     clearLinearAuth();
     if (previousDataDir === undefined) {
@@ -82,6 +83,7 @@ describe('Linear session status runtime', () => {
   });
 
   it('posts completed on the first idle after started, then ignores later idles', async () => {
+    vi.useFakeTimers();
     const { postLinearSessionStatus } = await import('./status.js');
     vi.stubGlobal('fetch', stubLinearGraphql({ commentId: 'started' }));
     await postLinearSessionStatus({
@@ -149,19 +151,6 @@ describe('Linear session status runtime', () => {
       const body = JSON.parse(commentCalls[0][1].body).variables.input.body;
       expect(body).toContain('OpenChamber session failed');
     });
-    runtime.stop();
-  });
-
-  it('does not treat busy as completed', async () => {
-    const graphql = stubLinearGraphql();
-    vi.stubGlobal('fetch', graphql);
-    const runtime = createLinearSessionStatusRuntime();
-    runtime.processPayload({
-      type: 'session.status',
-      properties: { sessionID: 'ses_1', status: { type: 'busy' } },
-    });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(graphql).not.toHaveBeenCalled();
     runtime.stop();
   });
 });

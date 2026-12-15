@@ -4,6 +4,8 @@ import { requireTheme } from '../definition';
 
 import aura_dark_Raw from './aura-dark.json';
 import aura_light_Raw from './aura-light.json';
+import aurora_dark_Raw from './aurora-dark.json';
+import aurora_light_Raw from './aurora-light.json';
 import ayu_dark_Raw from './ayu-dark.json';
 import ayu_light_Raw from './ayu-light.json';
 import carbonfox_dark_Raw from './carbonfox-dark.json';
@@ -24,6 +26,8 @@ import jetbrains_dark_Raw from './jetbrains-dark.json';
 import jetbrains_light_Raw from './jetbrains-light.json';
 import kanagawa_dark_Raw from './kanagawa-dark.json';
 import kanagawa_light_Raw from './kanagawa-light.json';
+import linear_dark_Raw from './linear-dark.json';
+import linear_light_Raw from './linear-light.json';
 import material_dark_Raw from './material-dark.json';
 import material_light_Raw from './material-light.json';
 import monokai_dark_Raw from './monokai-dark.json';
@@ -34,6 +38,8 @@ import nord_dark_Raw from './nord-dark.json';
 import nord_light_Raw from './nord-light.json';
 import osaka_jade_refined_dark_Raw from './osaka-jade-refined-dark.json';
 import osaka_jade_refined_light_Raw from './osaka-jade-refined-light.json';
+import patina_dark_Raw from './patina-dark.json';
+import patina_light_Raw from './patina-light.json';
 import fields_of_the_shire_dark_Raw from './fields-of-the-shire-dark.json';
 import fields_of_the_shire_light_Raw from './fields-of-the-shire-light.json';
 import onedarkpro_dark_Raw from './onedarkpro-dark.json';
@@ -62,6 +68,8 @@ export const presetThemes: Theme[] = [
   fields_of_the_shire_light_Raw,
   aura_dark_Raw,
   aura_light_Raw,
+  aurora_dark_Raw,
+  aurora_light_Raw,
   ayu_dark_Raw,
   ayu_light_Raw,
   carbonfox_dark_Raw,
@@ -82,6 +90,8 @@ export const presetThemes: Theme[] = [
   jetbrains_light_Raw,
   kanagawa_dark_Raw,
   kanagawa_light_Raw,
+  linear_dark_Raw,
+  linear_light_Raw,
   material_dark_Raw,
   material_light_Raw,
   monokai_dark_Raw,
@@ -92,6 +102,8 @@ export const presetThemes: Theme[] = [
   nord_light_Raw,
   osaka_jade_refined_dark_Raw,
   osaka_jade_refined_light_Raw,
+  patina_dark_Raw,
+  patina_light_Raw,
   onedarkpro_dark_Raw,
   onedarkpro_light_Raw,
   opencode_dark_Raw,

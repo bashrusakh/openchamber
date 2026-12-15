@@ -1,12 +1,3 @@
-/**
- * Cycles how this session answers tool permissions: ask, safety net, accept
- * everything. The safety net is left out of the cycle while no classification
- * provider can run it.
- *
- * The pointer guards keep a tap from dismissing the mobile keyboard: on
- * Android's resizes-content viewport the keyboard-close relayout moves this
- * button mid-tap and the click never lands.
- */
 
 import React from 'react';
 
@@ -16,13 +7,17 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useI18n } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import type { PermissionMode } from '@/stores/utils/permissionAutoAccept';
+import { TooltipLabelWithShortcut } from '@/components/ui/action-toolbar';
+import { formatShortcutForDisplay, getEffectiveShortcutCombo } from '@/lib/shortcuts';
+import { useUIStore } from '@/stores/useUIStore';
+import { permissionModesLockLabelKey, type PermissionModesLock } from '@/stores/usePermissionHookStore';
 
 type PermissionAutoAcceptButtonProps = {
     footerIconButtonClass: string;
     iconSizeClass: string;
     isInteractive: boolean;
-    /** Already passed through `displayedPermissionMode`. */
     permissionMode: PermissionMode;
+    modesLock?: PermissionModesLock | null;
     handlePermissionModeCycle: () => void;
     withTooltip?: boolean;
 };
@@ -35,16 +30,20 @@ const MODE_ICON = {
 
 export const PermissionAutoAcceptButton = React.memo(function PermissionAutoAcceptButton(props: PermissionAutoAcceptButtonProps) {
     const { t } = useI18n();
+    const shortcutOverrides = useUIStore((state) => state.shortcutOverrides);
     const {
         footerIconButtonClass,
         iconSizeClass,
         isInteractive,
         permissionMode,
+        modesLock = null,
         handlePermissionModeCycle,
         withTooltip = false,
     } = props;
 
-    const label = permissionMode === 'safety'
+    const label = modesLock
+        ? t(permissionModesLockLabelKey(modesLock))
+        : permissionMode === 'safety'
         ? t('chat.chatInput.permissionMode.safety')
         : permissionMode === 'auto'
             ? t('chat.chatInput.permissionMode.auto')
@@ -58,7 +57,7 @@ export const PermissionAutoAcceptButton = React.memo(function PermissionAutoAcce
             className={cn(
                 footerIconButtonClass,
                 'rounded-md hover:bg-transparent',
-                !isInteractive && 'opacity-30',
+                (!isInteractive || Boolean(modesLock)) && 'opacity-30',
             )}
             onMouseDown={(event) => {
                 event.preventDefault();
@@ -70,7 +69,7 @@ export const PermissionAutoAcceptButton = React.memo(function PermissionAutoAcce
                 }
             }}
             aria-label={label}
-            title={label}
+            {...(withTooltip ? {} : { title: label })}
         >
             <Icon name={icon} className={cn(iconSizeClass)} style={color ? { color } : undefined} />
         </button>
@@ -86,7 +85,7 @@ export const PermissionAutoAcceptButton = React.memo(function PermissionAutoAcce
                 {button}
             </TooltipTrigger>
             <TooltipContent side="top" sideOffset={8}>
-                {label}
+                <TooltipLabelWithShortcut label={label} shortcut={formatShortcutForDisplay(getEffectiveShortcutCombo('toggle_permission_auto_accept', shortcutOverrides), '')} />
             </TooltipContent>
         </Tooltip>
     );

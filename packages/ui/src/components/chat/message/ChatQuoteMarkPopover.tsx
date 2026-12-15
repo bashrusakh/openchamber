@@ -1,16 +1,21 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
 
+import { appendInlineText } from '@/components/chat/composer/text';
+import { useEmojiPicker } from '@/components/emoji/useEmojiPicker';
 import { Icon } from '@/components/icon/Icon';
+import { useCommentEnterSubmit } from '@/components/comments/useCommentEnterSubmit';
+import { InlineDictationButton } from '@/components/dictation/InlineDictationButton';
+import { toast } from '@/components/ui';
+import { buttonVariants } from '@/components/ui/button-variants';
+import { HoverTooltip } from '@/components/ui/row-tooltip';
+import { useQuoteCommentEditor } from '@/hooks/useQuoteCommentEditor';
+import { commentSendRow } from '@/hooks/useStackedCommentField';
 import { useI18n } from '@/lib/i18n';
+import { useFieldHeightMorph } from '@/lib/motion/useSizeMorph';
 import { isIMECompositionEvent } from '@/lib/ime';
 import { cn } from '@/lib/utils';
 
-/**
- * The popover over a marked chat quote: the comment waiting in the composer,
- * with edit and remove. Editing swaps in the same rounded input the selection
- * menu uses to write the comment.
- */
 
 const POPOVER_GAP_PX = 8;
 const VIEWPORT_MARGIN_PX = 12;
@@ -20,13 +25,13 @@ const ACTION_CLASS = 'inline-flex h-7 w-7 shrink-0 items-center justify-center r
 
 export interface ChatQuoteMarkPopoverProps {
     ref?: React.Ref<HTMLDivElement>;
-    /** Viewport rect of the marked fragment. */
     anchorRect: DOMRect;
     comment: string;
     editing: boolean;
     onEditingChange: (editing: boolean) => void;
-    onSave: (text: string) => void;
+    onSave: (text: string) => boolean;
     onRemove: () => void;
+    portalTarget?: HTMLElement | null;
 }
 
 export function ChatQuoteMarkPopover({
@@ -37,71 +42,52 @@ export function ChatQuoteMarkPopover({
     onEditingChange,
     onSave,
     onRemove,
+    portalTarget,
 }: ChatQuoteMarkPopoverProps) {
     const { t } = useI18n();
-    const [draft, setDraft] = React.useState(comment);
     const inputRef = React.useRef<HTMLTextAreaElement>(null);
-
-    const resizeInput = React.useCallback(() => {
-        const element = inputRef.current;
-        if (!element) return;
-        element.style.height = 'auto';
-        element.style.height = `${Math.min(element.scrollHeight, 120)}px`;
-    }, []);
-
-    React.useEffect(() => {
-        if (!editing) return;
-        setDraft(comment);
-        queueMicrotask(() => {
-            const element = inputRef.current;
-            if (!element) return;
-            element.focus();
-            element.setSelectionRange(element.value.length, element.value.length);
-            resizeInput();
-        });
-        // The comment at edit start is the baseline.
-        // oxlint-disable-next-line react-hooks/exhaustive-deps
-    }, [editing]);
+    const emojiPicker = useEmojiPicker(inputRef, editing);
+    const commentKeys = useCommentEnterSubmit();
+    const { draft, setDraft, fieldKey, dictating, stacked } = useQuoteCommentEditor(comment, editing, inputRef);
+    const editBoxRef = React.useRef<HTMLDivElement>(null);
+    useFieldHeightMorph(editBoxRef);
 
     const save = () => {
-        onSave(draft.trim());
+        if (dictating) return;
+        if (!onSave(draft.trim())) {
+            toast.error(t('inlineComment.toast.noRoom'));
+            return;
+        }
         onEditingChange(false);
     };
 
     const placeBelow = anchorRect.top < PLACE_BELOW_THRESHOLD_PX;
-    const left = Math.min(
-        Math.max(anchorRect.left + anchorRect.width / 2, VIEWPORT_MARGIN_PX),
-        window.innerWidth - VIEWPORT_MARGIN_PX,
-    );
+    const left = anchorRect.left + anchorRect.width / 2;
+    const translateX = `clamp(${VIEWPORT_MARGIN_PX - left}px, -50%, calc(100vw - ${left + VIEWPORT_MARGIN_PX}px - 100%))`;
 
     return createPortal(
         <div
             ref={ref}
-            // The glass card's shadow lives here, off its backdrop-filter
-            // element; this box hugs the card, so the radius matches it.
             className={cn(
-                'app-region-no-drag fixed z-50',
+                'app-region-no-drag fixed z-50 w-max max-w-[calc(100vw-24px)]',
                 editing ? 'rounded-3xl' : 'rounded-2xl',
             )}
             style={{
                 left,
                 top: placeBelow ? anchorRect.bottom + POPOVER_GAP_PX : anchorRect.top - POPOVER_GAP_PX,
-                transform: placeBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+                transform: `translate(${translateX}, ${placeBelow ? '0' : '-100%'})`,
             }}
         >
             {editing ? (
-                <div className="oc-glass-popover oc-glass-floating flex items-end gap-2 rounded-3xl py-1 ps-4 pe-1">
+                <div ref={editBoxRef} className="oc-glass-popover oc-glass-floating grid w-80 max-w-full grid-cols-[minmax(0,1fr)_auto_auto] items-end gap-x-2 rounded-3xl py-1 ps-4 pe-1">
                     <textarea
                         ref={inputRef}
                         rows={1}
                         value={draft}
-                        onChange={(event) => {
-                            setDraft(event.target.value);
-                            resizeInput();
-                        }}
+                        onChange={(event) => setDraft(event.target.value)}
                         onKeyDown={(event) => {
                             if (isIMECompositionEvent(event)) return;
-                            if (event.key === 'Enter' && !event.shiftKey) {
+                            if (event.key === 'Enter' && commentKeys.shouldSubmit(event)) {
                                 event.preventDefault();
                                 save();
                             } else if (event.key === 'Escape') {
@@ -109,19 +95,47 @@ export function ChatQuoteMarkPopover({
                                 onEditingChange(false);
                             }
                         }}
+                        enterKeyHint={commentKeys.returnKeySends ? 'send' : undefined}
                         placeholder={t('chat.textSelection.comment.placeholder')}
-                        className="w-64 max-w-[70vw] flex-1 resize-none bg-transparent py-1.5 text-sm leading-5 text-foreground outline-none placeholder:text-muted-foreground placeholder:opacity-60"
+                        className={cn(
+                            'col-start-1 w-full min-w-0 resize-none bg-transparent py-1.5 text-sm leading-5 text-foreground outline-none placeholder:text-muted-foreground placeholder:opacity-60',
+                            dictating ? 'row-start-2' : 'row-start-1',
+                            stacked ? 'col-span-full pe-3' : dictating && 'col-span-2',
+                        )}
                         style={{ minHeight: 0, height: 'auto' }}
                     />
-                    <button
-                        type="button"
-                        onClick={save}
-                        className="mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--primary-base)] text-[var(--primary-foreground)] transition-opacity duration-150 hover:opacity-90"
-                        aria-label={t('chat.textSelection.comment.save')}
-                        title={t('chat.textSelection.comment.save')}
+                    {emojiPicker}
+                    <div
+                        className={cn(
+                            'mb-0.5 flex min-w-0 items-center gap-1 empty:hidden',
+                            dictating
+                                ? 'col-span-full row-start-1 min-h-8 [&>[role=status]]:me-auto'
+                                : cn('col-start-2', stacked ? 'row-start-2' : 'row-start-1'),
+                        )}
+                        onMouseDown={(event) => event.preventDefault()}
                     >
-                        <Icon name="check" className="h-4 w-4" />
-                    </button>
+                        <InlineDictationButton
+                            fieldKey={fieldKey}
+                            panelKey={fieldKey}
+                            showFailureToast={false}
+                            onTranscript={(text) => setDraft((current) => appendInlineText(current, text))}
+                            buttonClassName={cn(buttonVariants({ variant: 'ghost', size: 'icon' }), 'rounded-full focus-visible:bg-interactive-hover')}
+                        />
+                    </div>
+                    <HoverTooltip label={t('chat.textSelection.comment.save')}>
+                        <button
+                            type="button"
+                            onClick={save}
+                            disabled={dictating}
+                            className={cn(
+                                'col-start-3 mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--primary-base)] text-[var(--primary-foreground)] transition-opacity duration-150 hover:opacity-90 disabled:opacity-50',
+                                commentSendRow(dictating, stacked),
+                            )}
+                            aria-label={t('chat.textSelection.comment.save')}
+                        >
+                            <Icon name="check" className="h-4 w-4" />
+                        </button>
+                    </HoverTooltip>
                 </div>
             ) : (
                 <div className="oc-glass-popover oc-glass-floating flex max-w-[min(360px,80vw)] items-start gap-1 rounded-2xl py-1 ps-3 pe-1">
@@ -129,30 +143,32 @@ export function ChatQuoteMarkPopover({
                         <div className="min-w-0 flex-1 whitespace-pre-wrap break-words py-1 text-sm text-foreground">{comment}</div>
                     ) : null}
                     <div className={cn('flex shrink-0 items-center', !comment && '-ms-2')}>
-                        <button
-                            type="button"
-                            className={ACTION_CLASS}
-                            style={{ minHeight: 0, minWidth: 0 }}
-                            onClick={() => onEditingChange(true)}
-                            aria-label={t('chat.chatInput.contextPreview.edit')}
-                            title={t('chat.chatInput.contextPreview.edit')}
-                        >
-                            <Icon name="pencil" className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                            type="button"
-                            className={ACTION_CLASS}
-                            style={{ minHeight: 0, minWidth: 0 }}
-                            onClick={onRemove}
-                            aria-label={t('chat.chatInput.contextPreview.remove')}
-                            title={t('chat.chatInput.contextPreview.remove')}
-                        >
-                            <Icon name="delete-bin" className="h-3.5 w-3.5" />
-                        </button>
+                        <HoverTooltip label={t('chat.chatInput.contextPreview.edit')}>
+                            <button
+                                type="button"
+                                className={ACTION_CLASS}
+                                style={{ minHeight: 0, minWidth: 0 }}
+                                onClick={() => onEditingChange(true)}
+                                aria-label={t('chat.chatInput.contextPreview.edit')}
+                            >
+                                <Icon name="pencil" className="h-3.5 w-3.5" />
+                            </button>
+                        </HoverTooltip>
+                        <HoverTooltip label={t('chat.chatInput.contextPreview.remove')}>
+                            <button
+                                type="button"
+                                className={ACTION_CLASS}
+                                style={{ minHeight: 0, minWidth: 0 }}
+                                onClick={onRemove}
+                                aria-label={t('chat.chatInput.contextPreview.remove')}
+                            >
+                                <Icon name="delete-bin" className="h-3.5 w-3.5" />
+                            </button>
+                        </HoverTooltip>
                     </div>
                 </div>
             )}
         </div>,
-        document.body,
+        portalTarget ?? document.body,
     );
 }

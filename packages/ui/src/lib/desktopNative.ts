@@ -3,7 +3,7 @@ import { hasDesktopInvoke, invokeDesktop, isDesktopShell } from '@/lib/desktop';
 type InvokeArgs = Record<string, unknown>;
 type RelayDevTunnelData = ArrayBuffer | Uint8Array;
 type RelayDevTunnelMessage = { type: 'connect' | 'ready' | 'data' | 'close'; data?: RelayDevTunnelData };
-type RelayDevTunnelEvent = { connectionId: string; remotePort: number; spaceId: string | null; message: RelayDevTunnelMessage };
+type RelayDevTunnelEvent = { connectionId: string; remotePort: number; upstream: string; message: RelayDevTunnelMessage };
 type RelayDevTunnelBridge = {
   relayDevTunnelListen?: (handler: (event: RelayDevTunnelEvent) => void) => void;
   relayDevTunnelPost?: (connectionId: string, message: RelayDevTunnelMessage) => void;
@@ -59,11 +59,6 @@ type DesktopSplashColors = {
   fgDark: string;
 };
 
-/**
- * Tell the shell which theme the window resolved. The splash colours ride
- * along so main can paint the next startup splash from its own store; they
- * are device state and never go through the shared settings document.
- */
 export const setDesktopWindowTheme = async (
   themeMode?: string,
   themeVariant?: string,

@@ -50,6 +50,10 @@ OpenChamber 웹 서버가 바인딩할 주소입니다. 다른 컴퓨터에서 �
 
 자신의 페이지 안 프레임에 OpenChamber를 표시할 수 있는 origin을 공백으로 구분해 지정합니다. 예: `https://dash.example.com`. `*`는 모든 사이트를 허용합니다. 기본값에서는 OpenChamber 자신과 데스크톱·모바일 앱만 임베드할 수 있어, 다른 사이트가 버튼 위에 덮어씌울 수 없습니다.
 
+### `OPENCHAMBER_TRUSTED_PROXIES`
+
+다른 컴퓨터나 다른 컨테이너에서 실행되는 리버스 프록시의 주소를 쉼표로 구분해 지정합니다(예: `192.168.1.10`, `172.18.0.0/16`). OpenChamber는 실패한 로그인 시도를 클라이언트별로 제한하며, 요청이 이 컴퓨터나 여기에 적은 주소에서 올 때만 `X-Forwarded-For`에서 클라이언트 주소를 읽습니다. 목록에 없는 프록시는 클라이언트 하나로 계산되므로, 한 사람의 실패한 시도 때문에 그 뒤의 모든 사람이 한동안 로그인하지 못할 수 있습니다.
+
 ### `OPENCHAMBER_DATA_DIR`
 
 OpenChamber 데이터 디렉터리를 바꿉니다. 기본값은 `~/.config/openchamber`입니다.
@@ -78,11 +82,19 @@ API 응답 압축을 제어합니다. `true` 또는 `1`은 켜고, `false` 또�
 
 자동 감지가 틀렸을 때 업데이트에 사용할 package manager를 강제로 지정합니다.
 
+## 사용량 보고서
+
+### `DO_NOT_TRACK`
+
+`0` 또는 `false` 이외의 값(예: `DO_NOT_TRACK=1`)으로 설정하면 익명 사용량 보고서를 끕니다. 보안 수정이 전달되도록 업데이트 확인은 계속되지만 익명 설치 ID는 더 이상 보내지 않습니다. 설정의 **익명 사용량 보고서 보내기**는 이유와 함께 꺼진 상태로 표시됩니다.
+
 ## 프록시
 
 ### `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`
 
 사용량 한도나 스킬 카탈로그처럼 OpenChamber가 직접 보내는 요청을 프록시로 보냅니다. 소문자 이름도 동작합니다. `NO_PROXY`에 있는 호스트는 직접 연결되며, `localhost`, `127.0.0.1`, `::1`은 항상 직접 연결되므로 로그인 콜백과 로컬 OpenCode 서버는 그대로 동작합니다.
+
+**설정 > 일반 > 아웃바운드 프록시**는 OpenChamber의 할당량 및 사용량 조회, models.dev 메타데이터, 스킬 카탈로그(시스템 ID를 사용하는 Git 포함), 서버 업데이트 확인에 적용됩니다. 인증 정보나 경로가 없는 HTTP 또는 HTTPS 프록시 URL을 입력하세요. 새 요청에 즉시 적용되며 프록시에 연결할 수 없으면 요청이 실패합니다. 필드를 비우고 저장하면 서버 시작 환경으로 돌아갑니다. 이 설정은 모바일 앱, 모바일 웹 인터페이스, VS Code에서 표시되지 않습니다.
 
 ## OpenCode 서버
 
@@ -102,6 +114,22 @@ OpenCode server 포트를 설정합니다. managed OpenCode에서는 이 포트�
 
 OpenChamber가 관리하는 OpenCode server의 bind hostname입니다. 기본값은 `127.0.0.1`입니다.
 
+### `OPENCHAMBER_OPENCODE_HEALTH_TIMEOUT_MS`
+
+OpenCode 상태 확인의 제한 시간을 밀리초로 지정합니다. 기본값은 `5000`입니다.
+
+### `OPENCHAMBER_OPENCODE_HEALTH_CONSECUTIVE_FAILURES`
+
+아직 실행 중인 관리형 OpenCode 프로세스를 다시 시작하기 전까지 집계할 연속 상태 확인 실패 횟수입니다. 기본값은 `20`입니다. 작업 중인 세션이 있으면 다시 시작이 지연될 수 있습니다.
+
+### `OPENCHAMBER_OPENCODE_HEALTH_INTERVAL_MS`
+
+관리형 OpenCode의 상태 확인 간격을 밀리초로 덮어씁니다. 실패를 집계하는 최소 간격도 설정합니다. 기본값은 `0`이며 서버의 `15000`밀리초 간격을 유지합니다.
+
+### `OPENCHAMBER_OPENCODE_HEALTH_CACHE_MS`
+
+OpenChamber가 관리형 OpenCode의 상태 확인 결과를 재사용하는 시간입니다. 단위는 밀리초이며 실패한 결과도 재사용합니다. 기본값은 `750`입니다.
+
 ### `OPENCODE_BINARY`
 
 OpenChamber가 실행할 `opencode` executable 경로입니다.
@@ -117,14 +145,6 @@ agents, skills, snippets, config discovery에 사용할 OpenCode config 디렉�
 ### `OPENCODE_DATA_DIR`
 
 managed OpenCode server의 사용자 지정 데이터 디렉터리입니다.
-
-### `OPENCODE_WSL_DISTRO`
-
-Windows에서 OpenCode 연동에 사용할 WSL distro를 선택합니다.
-
-### `OPENCHAMBER_OPENCODE_WSL_DISTRO`
-
-WSL distro를 선택하는 OpenChamber 전용 alias입니다. 둘 다 설정하면 `OPENCODE_WSL_DISTRO`가 우선합니다.
 
 ### `OPENCODE_JWT_SECRET`
 

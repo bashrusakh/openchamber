@@ -1,7 +1,5 @@
 import React, { act } from 'react';
-import { describe, expect, test } from 'bun:test';
-import { plugin } from 'bun';
-import { pathToFileURL } from 'node:url';
+import { describe, expect, jest, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createRoot } from 'react-dom/client';
 import { Window } from 'happy-dom';
@@ -15,18 +13,8 @@ import type { RuntimeAPIs } from '@/lib/api/types';
 import { I18nProvider } from '@/lib/i18n';
 import ReasoningPart, { ReasoningTimelineBlock } from './ReasoningPart';
 import type { StreamPhase } from '../types';
-
-// Bun does not implement Vite's asset-query imports. Preserve the real asset
-// URL while keeping the renderer and worker client modules unchanged.
-plugin({
-  name: 'reasoning-worker-url',
-  setup(build) {
-    build.onLoad({ filter: /markdown-shiki\.worker\.ts\?worker&url$/ }, ({ path }) => ({
-      contents: `export default ${JSON.stringify(pathToFileURL(path.split('?')[0]).href)};`,
-      loader: 'js',
-    }));
-  },
-});
+import { onRowExpand } from '@/components/chat/lib/scroll/timelineScrollIntent';
+import { loadMarkdownRendererModule } from '../../markdownRendererLoader';
 
 const unavailable = (): never => { throw new Error('Reasoning scrolling must not call runtime APIs'); };
 const runtimeApis: RuntimeAPIs = {
@@ -76,6 +64,7 @@ const DOM_GLOBAL_NAMES = [
   'getComputedStyle',
   'ResizeObserver',
   'MutationObserver',
+  'CustomEvent',
   'IS_REACT_ACT_ENVIRONMENT',
 ] as const;
 
@@ -118,6 +107,7 @@ const installDomStub = () => {
     getComputedStyle: happyWindow.getComputedStyle.bind(happyWindow),
     ResizeObserver: ResizeObserverStub,
     MutationObserver: happyWindow.MutationObserver,
+    CustomEvent: happyWindow.CustomEvent,
     IS_REACT_ACT_ENVIRONMENT: true,
   };
   for (const name of DOM_GLOBAL_NAMES) {
@@ -141,12 +131,13 @@ const installDomStub = () => {
   };
 };
 
-// A reasoning text whose summary (first 120 chars) fits in the header but
-// whose expanded body content should only appear when the disclosure is open.
+// A reasoning text whose summary is cut by the header bound but whose tail
+// should only appear when the disclosure is open.
 const LONG_REASONING =
   'First thought about the task at hand and how to approach it carefully.\n' +
-  'This second line goes into much deeper detail about the internal reasoning ' +
-  'process that should remain hidden in the collapsed header view.';
+  'This second line goes into much deeper detail about the internal reasoning. ' +
+  'Padding sentence so the summary passes the header bound. '.repeat(8) +
+  'UNIQUE_TAIL_MARKER that must stay out of the collapsed header.';
 
 describe('ReasoningTimelineBlock', () => {
   test('renders reasoning traces behind an accessible collapsed disclosure by default', () => {
@@ -214,10 +205,25 @@ describe('ReasoningTimelineBlock', () => {
       </TestProviders>,
     );
 
-    // Deep body content beyond 120 chars should be cut from the summary span
-    expect(markup).not.toContain('remain hidden in the collapsed header view');
+    // Text beyond the header bound is cut from the summary span
+    expect(markup).not.toContain('UNIQUE_TAIL_MARKER');
     // The ellipsis character marks that the text was truncated
     expect(markup).toContain('…');
+  });
+
+  test('keeps a summary that fits the new bound whole', () => {
+    const markup = renderToStaticMarkup(
+      <TestProviders>
+        <ReasoningTimelineBlock
+          text={`Checking the cache path before the wide layout change and confirming the header keeps the whole line ${'word '.repeat(20)}MEDIUMTAILMARKER.`}
+          blockId="reasoning-medium"
+        />
+      </TestProviders>,
+    );
+
+    // Longer than the old 80-character bound, shorter than the header bound.
+    expect(markup).toContain('MEDIUMTAILMARKER');
+    expect(markup).not.toContain('…');
   });
 
   test('omits trailing empty HTML comments from the header summary', () => {
@@ -233,6 +239,118 @@ describe('ReasoningTimelineBlock', () => {
     expect(markup).toContain('Planning accessible icon labels with translations');
     expect(markup).not.toContain('&lt;!-- --&gt;');
   });
+
+  test('keeps text the renderer shows literally in the header summary', () => {
+    const markup = renderToStaticMarkup(
+      <TestProviders>
+        <ReasoningTimelineBlock
+          text={'Rename snake_case_name and GRPC_METHOD_CONSTANT; match **/*.ts; call `run_task_x`; see [the_text](https://example.com/a_b_c).'}
+          blockId="reasoning-literals"
+        />
+      </TestProviders>,
+    );
+
+    // Intraword underscores are not emphasis, and a lone glob star has no run
+    // to pair with, so identifiers, paths and globs reach the header unchanged.
+    expect(markup).toContain('snake_case_name');
+    expect(markup).toContain('GRPC_METHOD_CONSTANT');
+    expect(markup).toContain('**/*.ts');
+    // Code content stays verbatim; the link keeps only its text.
+    expect(markup).toContain('run_task_x');
+    expect(markup).toContain('the_text');
+    expect(markup).not.toContain('example.com');
+  });
+
+  test('pairs a closing run with the nearest opener, leaving a glob intact', () => {
+    const markup = renderToStaticMarkup(
+      <TestProviders>
+        <ReasoningTimelineBlock text="Match **/*.ts, **then** run." blockId="reasoning-glob-pairing" />
+      </TestProviders>,
+    );
+
+    expect(markup).toContain('title="Match **/*.ts, then run."');
+    expect(markup).toContain('>Match **/*.ts, then run.<');
+  });
+
+  test('unwraps nested emphasis that closes with one shared run', () => {
+    const markup = renderToStaticMarkup(
+      <TestProviders>
+        <ReasoningTimelineBlock text="**Resolve *the path*** first." blockId="reasoning-shared-closer" />
+      </TestProviders>,
+    );
+
+    expect(markup).toContain('title="Resolve the path first."');
+    expect(markup).toContain('>Resolve the path first.<');
+  });
+
+  test('drops emphasis delimiters that pair up as markdown', () => {
+    const markup = renderToStaticMarkup(
+      <TestProviders>
+        <ReasoningTimelineBlock
+          text={'An _italic_ and **bold** and ***both*** word, plus __strong__ text. **Key: *reason* here** and *a **b** c*.'}
+          blockId="reasoning-emphasis"
+        />
+      </TestProviders>,
+    );
+
+    expect(markup).toContain('An italic and bold and both word, plus strong text. Key: reason here and a b c.');
+  });
+
+  test('drops list and quote markers the renderer does not show', () => {
+    const markup = renderToStaticMarkup(
+      <TestProviders>
+        <ReasoningTimelineBlock
+          text={'* first step\n* second step\n- third_item\n1. ordered step\n> quoted line'}
+          blockId="reasoning-list"
+        />
+      </TestProviders>,
+    );
+
+    expect(markup).toContain('first step second step third_item 1. ordered step quoted line');
+  });
+
+  test('keeps fenced and inline code content verbatim', () => {
+    const markup = renderToStaticMarkup(
+      <TestProviders>
+        <ReasoningTimelineBlock
+          text={'```ts\nconst snake_case = __init__; // <!-- keep -->\n```\nThen `a_b` and ``a`b`` stay.'}
+          blockId="reasoning-code"
+        />
+      </TestProviders>,
+    );
+
+    expect(markup).toContain('const snake_case = __init__; // &lt;!-- keep --&gt;');
+    expect(markup).toContain('Then a_b and a`b stay.');
+  });
+
+  test('keeps a private-use sentinel the trace itself contains', () => {
+    const markup = renderToStaticMarkup(
+      <TestProviders>
+        <ReasoningTimelineBlock
+          text={'literal \uE0000\uE000 sentinel and `code_span`'}
+          blockId="reasoning-sentinel"
+        />
+      </TestProviders>,
+    );
+
+    expect(markup).toContain('literal \uE0000\uE000 sentinel and code_span');
+  });
+
+  test('a long trace is summarized from its start, without the fence a cut left open', () => {
+    const text = `\`\`\`ts\nconst first = 1;\n${'const next = [value_of * 2;\n'.repeat(20_000)}\`\`\`\n`;
+    const started = performance.now();
+    const markup = renderToStaticMarkup(
+      <TestProviders>
+        <ReasoningTimelineBlock text={text} blockId="reasoning-long-test" />
+      </TestProviders>,
+    );
+    const title = /title="([^"]*)"/.exec(markup)?.[1] ?? '';
+
+    expect(title.startsWith('const first = 1;')).toBe(true);
+    expect(title.endsWith('…')).toBe(true);
+    // Stripping all 560,000 characters took seconds.
+    expect(performance.now() - started).toBeLessThan(500);
+  });
 });
 
 // Regression tests for issue #2020: a persisted reasoning part must not be
@@ -243,7 +361,7 @@ describe('ReasoningPart streaming gating (issue #2020)', () => {
   // complete text, letting us assert full content on first paint.
   const SHORT_REASONING = 'Persisted reasoning text that is already fully available.';
 
-  const BUSY_INDICATOR = 'animate-busy-wave';
+  const BUSY_INDICATOR = 'data-busy-dots';
 
   const makeReasoningPart = (
     time: ReasoningPartFixture['time'],
@@ -315,6 +433,28 @@ describe('ReasoningPart streaming gating (issue #2020)', () => {
     expect(markup).toContain('aria-expanded="false"');
   });
 
+  test('shows an incomplete reasoning paragraph while it streams', async () => {
+    // The throttle clock does not settle the lazy Markdown module import.
+    await loadMarkdownRendererModule();
+    jest.useFakeTimers();
+    const dom = installDomStub();
+    const root = createRoot(dom.container);
+    const render = (text: string) => (
+      <TestProviders><ReasoningPart part={makeReasoningPart({ start: 1_000 }, text)} messageId="msg_2020" streamPhase="streaming" /></TestProviders>
+    );
+    try {
+      await act(async () => { root.render(render('A thought')); });
+      await act(async () => { dom.container.querySelector<HTMLElement>('[role="button"][aria-expanded]')?.click(); });
+      await act(async () => { root.render(render('A thought still in progress')); });
+      await act(async () => { jest.advanceTimersByTime(150); });
+      expect(dom.container.textContent).toContain('A thought still in progress');
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.restore();
+      jest.useRealTimers();
+    }
+  });
+
   test('live in-progress reasoning opens while it streams when the setting asks for it', () => {
     const markup = renderExpandingWhileStreaming();
 
@@ -332,10 +472,7 @@ describe('ReasoningPart streaming gating (issue #2020)', () => {
     expect(markup).toContain('data-scrollable="true"');
   });
 
-  test('a live part with no committed text yet shows the busy header and no empty summary', () => {
-    // The streaming early-return keeps the block mounted before the block-level
-    // reveal commits a first line. The header must read as busy and must not
-    // paint an empty summary row.
+  test('a live part with no text yet shows the busy header and no empty summary', () => {
     const markup = renderPart(makeReasoningPart({ start: 1_000 }, ''), 'streaming');
     const withText = renderPart(makeReasoningPart({ start: 1_000 }), undefined);
 
@@ -385,6 +522,39 @@ describe('ReasoningPart streaming gating (issue #2020)', () => {
       await act(async () => {
         root.unmount();
       });
+      dom.restore();
+    }
+  });
+});
+
+describe('ReasoningTimelineBlock opened by the reader', () => {
+  test('opening tells the timeline before the block grows; closing does not', async () => {
+    const dom = installDomStub();
+    const root = createRoot(dom.container);
+    let opened = 0;
+    const stop = onRowExpand(dom.container, () => { opened += 1; });
+    const header = () => dom.container.querySelector<HTMLElement>('[role="button"][aria-expanded]');
+
+    try {
+      await act(async () => {
+        root.render(
+          <TestProviders>
+            <ReasoningTimelineBlock text={LONG_REASONING} blockId="reasoning-open" />
+          </TestProviders>,
+        );
+      });
+      expect(header()?.getAttribute('aria-expanded')).toBe('false');
+
+      await act(async () => { header()?.click(); });
+      expect(header()?.getAttribute('aria-expanded')).toBe('true');
+      expect(opened).toBe(1);
+
+      await act(async () => { header()?.click(); });
+      expect(header()?.getAttribute('aria-expanded')).toBe('false');
+      expect(opened).toBe(1);
+    } finally {
+      stop();
+      await act(async () => { root.unmount(); });
       dom.restore();
     }
   });

@@ -2,7 +2,8 @@ import React from 'react';
 import { z } from 'zod';
 import { Textarea } from '@/components/ui/textarea';
 import { useI18n, type I18nKey } from '@/lib/i18n';
-import { loadDesktopSettings, updateDesktopSettings } from '@/lib/persistence';
+import { updateDesktopSettings } from '@/lib/persistence';
+import { Button } from '@/components/ui/button';
 import {
   Select,
   SelectContent,
@@ -12,11 +13,16 @@ import {
 } from '@/components/ui/select';
 import {
   getResponseStylePresetInstructions,
+  loadResponseStyleSettings,
   isResponseStylePreset,
   RESPONSE_STYLE_PRESETS,
   type ResponseStylePreset,
 } from '@/lib/responseStyle';
 import { runtimeFetch } from '@/lib/runtime-fetch';
+import { useSettingsTarget } from '@/lib/settings/machine-target';
+import { remoteDirectoryHeaders } from '@/lib/locations/location';
+import { isVSCodeRuntime } from '@/lib/desktop';
+import { captureRuntimeInstance } from '@/lib/runtime-switch';
 import { SettingsPageLayout } from '@/components/sections/shared/SettingsPageLayout';
 import {
   useAutosave,
@@ -85,33 +91,39 @@ const RESPONSE_STYLE_OPTION_LABEL_KEYS: Record<ResponseStylePreset, I18nKey> = {
 
 export const BehaviorPage: React.FC = () => {
   const { t } = useI18n();
+  const target = useSettingsTarget('opencode', 'machine');
+  const directory = isVSCodeRuntime() ? null : target.routeDirectory;
+  const remoteHeaders = React.useMemo(() => remoteDirectoryHeaders(directory), [directory]);
+  const currentRuntime = React.useMemo(captureRuntimeInstance, [remoteHeaders]);
   const [prompt, setPrompt] = React.useState('');
   const [agentsMdPath, setAgentsMdPath] = React.useState('AGENTS.md');
   const [responseStyleEnabled, setResponseStyleEnabled] = React.useState(DEFAULT_BEHAVIOR_SETTINGS.responseStyleEnabled);
   const [responseStylePreset, setResponseStylePreset] = React.useState<ResponseStyleValue>(DEFAULT_BEHAVIOR_SETTINGS.responseStylePreset);
   const [responseStyleCustomInstructions, setResponseStyleCustomInstructions] = React.useState(DEFAULT_BEHAVIOR_SETTINGS.responseStyleCustomInstructions);
   const [isLoading, setIsLoading] = React.useState(true);
-  // What is currently on disk. Every field is compared against this, so a save
-  // writes only what actually changed and a refreshed value is never clobbered.
+  const [failed, setFailed] = React.useState(false);
+  const [revision, retry] = React.useReducer((value: number) => value + 1, 0);
   const savedRef = React.useRef<BehaviorSettingsState | null>(null);
-  // AGENTS.md exactly as last read or written (null: no file). A save sends it
-  // so the server refuses to overwrite a file edited elsewhere in the meantime.
   const agentsMdOnDiskRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
     const abort = new AbortController();
+    setFailed(false);
+    setIsLoading(true);
 
     const load = async () => {
       try {
         const [data, agentsMdRes] = await Promise.all([
-          loadDesktopSettings(),
+          loadResponseStyleSettings(directory, abort.signal),
           runtimeFetch('/api/behavior/agents-md', {
             method: 'GET',
-            headers: { Accept: 'application/json' },
+            headers: { ...remoteHeaders, Accept: 'application/json' },
             signal: abort.signal,
           }),
         ]);
 
+        if (!agentsMdRes.ok || !data) throw new Error('Could not read behavior settings.');
+        if (abort.signal.aborted || !currentRuntime()) return;
         let nextSettings: BehaviorSettingsState = DEFAULT_BEHAVIOR_SETTINGS;
         let settingsGlobalBehaviorPrompt: string | undefined;
         if (data) {
@@ -126,10 +138,6 @@ export const BehaviorPage: React.FC = () => {
           }
         }
 
-        // AGENTS.md is the source of truth OpenCode reads at runtime, so an
-        // existing file is authoritative even when it is empty. The persisted
-        // copy (globalBehaviorPrompt) is only a fallback for a missing file or
-        // a failed read.
         let promptSource: BehaviorPromptSource = { kind: 'missing' };
         if (agentsMdRes.ok) {
           const agentsData = agentsMdResponseSchema.parse(await agentsMdRes.json());
@@ -151,21 +159,19 @@ export const BehaviorPage: React.FC = () => {
         setResponseStyleCustomInstructions(nextSettings.responseStyleCustomInstructions);
         savedRef.current = nextSettings;
       } catch (error) {
-        if ((error as Error).name !== 'AbortError') {
+        if (!abort.signal.aborted) {
+          setFailed(true);
           console.warn('Failed to load behavior settings:', error);
         }
       } finally {
-        setIsLoading(false);
+        if (!abort.signal.aborted) setIsLoading(false);
       }
     };
 
     void load();
     return () => abort.abort();
-  }, []);
+  }, [directory, remoteHeaders, currentRuntime, revision]);
 
-  // AGENTS.md is often edited in another editor while this page stays open.
-  // Coming back to the window re-reads it; the editor follows only when it
-  // holds no edit of its own, and a pending edit is guarded by the save.
   const promptRef = React.useRef(prompt);
   promptRef.current = prompt;
   React.useEffect(() => {
@@ -178,7 +184,7 @@ export const BehaviorPage: React.FC = () => {
       try {
         const response = await runtimeFetch('/api/behavior/agents-md', {
           method: 'GET',
-          headers: { Accept: 'application/json' },
+          headers: { ...remoteHeaders, Accept: 'application/json' },
           signal: controller.signal,
         });
         if (!response.ok) return;
@@ -201,11 +207,11 @@ export const BehaviorPage: React.FC = () => {
       window.removeEventListener('focus', onRefresh);
       document.removeEventListener('visibilitychange', onRefresh);
     };
-  }, []);
+  }, [remoteHeaders]);
 
   const save = React.useCallback(async (): Promise<AutosaveResult> => {
     const saved = savedRef.current;
-    if (!saved || isLoading) return AUTOSAVE_UNCHANGED;
+    if (!saved || isLoading || !currentRuntime()) return AUTOSAVE_UNCHANGED;
 
     const promptChanged = prompt !== saved.prompt;
     const settingsChanged =
@@ -215,12 +221,11 @@ export const BehaviorPage: React.FC = () => {
 
     if (!promptChanged && !settingsChanged) return AUTOSAVE_UNCHANGED;
 
-    // The prompt lives in AGENTS.md; the rest lives in OpenChamber settings.
     const content = promptChanged ? normalizeAgentsMdContent(prompt) : saved.prompt;
     if (promptChanged) {
       const response = await runtimeFetch('/api/behavior/agents-md', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        headers: { ...remoteHeaders, 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ content, expectedContent: agentsMdOnDiskRef.current }),
       });
       if (response.status === 409) {
@@ -230,17 +235,19 @@ export const BehaviorPage: React.FC = () => {
         return autosaveFailed(await readApiError(response, t('settings.behavior.page.toast.saveFailed')));
       }
       agentsMdOnDiskRef.current = content;
-      // Normalize only the submitted draft. A newer edit must survive this
-      // response so the autosave follow-up can still write it.
       setPrompt((current) => current === prompt ? content : current);
     }
 
-    const result = await updateDesktopSettings({
+    const changes = {
       ...(promptChanged ? { globalBehaviorPrompt: content } : {}),
       responseStyleEnabled,
       responseStylePreset,
       responseStyleCustomInstructions,
-    });
+    };
+    if (!currentRuntime()) return autosaveFailed(t('settings.behavior.page.toast.saveFailed'));
+    const result = remoteHeaders
+      ? await runtimeFetch('/api/behavior/settings', { method: 'PUT', headers: { ...remoteHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(changes) })
+      : await updateDesktopSettings(changes);
     if (!result.ok) {
       return autosaveFailed(t('settings.behavior.page.toast.saveFailed'));
     }
@@ -253,6 +260,7 @@ export const BehaviorPage: React.FC = () => {
     };
     return AUTOSAVE_SAVED;
   }, [
+    currentRuntime, remoteHeaders,
     isLoading,
     prompt,
     responseStyleCustomInstructions,
@@ -265,16 +273,18 @@ export const BehaviorPage: React.FC = () => {
   const { requestSave } = autosave;
 
   const responseStylePreview = getResponseStylePreview(responseStylePreset, responseStyleCustomInstructions);
+  if (failed) return <SettingsPageLayout title={t('settings.behavior.page.title')} namedBySidebar>
+    <p role="status">{t('common.unavailable')}</p><Button onClick={retry}>{t('settings.webSearch.actions.retry')}</Button>
+  </SettingsPageLayout>;
 
   return (
     <SettingsPageLayout
       title={t('settings.behavior.page.title')}
-      description={t('settings.page.behavior.description')}
+      namedBySidebar
       onBlurCapture={autosave.onBlurCapture}
     >
       <SettingsSection
         title={t('settings.behavior.page.section.systemPrompt')}
-        divider={false}
         info={(
           <div className="space-y-1">
             <p className="font-medium text-foreground">

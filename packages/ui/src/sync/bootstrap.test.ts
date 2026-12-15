@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { createStore } from "zustand/vanilla"
-import { opencodeClient } from "@/lib/opencode/client"
+import { OpencodeApiError, opencodeClient } from "@/lib/opencode/client"
 import type { FormRequest, Session } from "@/lib/opencode/model"
 import { bootstrapDirectory } from "./bootstrap"
+import { flushPendingSessionWrites, persistSessions, readDirCache } from "./persist-cache"
+import { setSessionLineageLoaders } from "./session-lineage-loader"
 import { INITIAL_STATE, type State } from "./types"
 import { getBackgroundNetworkState, runBackgroundNetworkTask } from "../lib/background-network"
+import { resetRecoverableQuestions, useRecoverableQuestionsStore } from "./recoverable-questions"
 
 const deferred = <T>() => {
   let resolve!: (value: T) => void
@@ -27,6 +30,7 @@ const shells = spyOn(opencodeClient, "listRunningShells")
 const spies = [location, config, statuses, vcs, forms, permissions]
 
 beforeEach(() => {
+  resetRecoverableQuestions()
   for (const spy of [...spies, commands, mcp, shells]) spy.mockReset()
   shells.mockImplementation(async (directory) => ({ directory, shells: [] }))
   location.mockImplementation(async (directory) => ({
@@ -60,7 +64,31 @@ const form = (id: string, title = "Pick"): FormRequest => ({
   id, sessionID: "session", title, fields: [{ key: "answer", type: "boolean" }],
 })
 
+const sessionRecord = (id: string): Session => ({
+  id, projectID: "project-a", directory: "/repo", title: id,
+  time: { created: 1, updated: 1 }, cost: 0,
+  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+})
+
 describe("bootstrapDirectory", () => {
+  test("an older paired machine opens its sessions without importing the hub config", async () => {
+    const input = { ...inputFor(), directory: "/nodes/f0f00f5875a1/repo" }
+    input.global.config = { default_agent: "hub-only" }
+    config.mockRejectedValue(new OpencodeApiError("config.get", "Not found", { status: 404 }))
+    expect(await bootstrapDirectory(input).environment).toBe("complete")
+    expect(input.store.getState().config).toEqual({})
+  })
+  test("a folder of another machine keeps its key; the machine's own paths in its answer become keys of that machine", async () => {
+    const key = "/nodes/f0f00f5875a1/home/me/app/src"
+    location.mockImplementation(async () => ({
+      directory: "/home/me/app/src",
+      project: { id: "project-a", directory: "/home/me/app", canonical: "/home/me/app" },
+    }))
+    const input = { ...inputFor(), directory: key }
+    expect(await bootstrapDirectory(input).environment).toBe("complete")
+    expect(input.store.getState().path).toMatchObject({ directory: key, worktree: "/nodes/f0f00f5875a1/home/me/app" })
+  })
+
   test("finishes session loading while the config read is unresolved", async () => {
     const blocked = deferred<void>()
     config.mockImplementation(async () => { await blocked.promise; return {} })
@@ -80,16 +108,13 @@ describe("bootstrapDirectory", () => {
   })
 
   test("keeps session-list failure separate from successful environment initialization", async () => {
-    const cached: Session[] = [{
-      id: "cached", projectID: "project-a", directory: "/repo", title: "Cached",
-      time: { created: 1, updated: 1 }, cost: 0,
-      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-    }]
+    const cached = [sessionRecord("cached")]
     const input = inputFor({ session: cached })
     const bootstrap = bootstrapDirectory({ ...input, loadSessions: async () => { throw new Error("unavailable") } })
     expect(await bootstrap.sessions).toBe("failed")
     expect(await bootstrap.environment).toBe("complete")
     expect(input.store.getState().session).toBe(cached)
+    expect(input.store.getState().requestCoverage).toEqual(new Set(["cached"]))
   })
 
   test("a config failure cannot suppress status or pending-form recovery", async () => {
@@ -111,6 +136,60 @@ describe("bootstrapDirectory", () => {
     const bootstrap = bootstrapDirectory(input)
     expect(await bootstrap.sessions).toBe("complete")
     expect(await bootstrap.environment).toBe("failed")
+    expect(input.store.getState().session_status).toBe(previous)
+    expect(input.store.getState().sessionStatusReady).toBeUndefined()
+  })
+
+  test("keeps only the host's active sessions that this directory lists, however late the list lands", async () => {
+    const own = { ...sessionRecord("own"), directory: "/repo" }
+    const list = deferred<void>()
+    statuses.mockResolvedValue({ own: { type: "busy" }, foreign: { type: "busy" } })
+    const input = inputFor()
+    const bootstrap = bootstrapDirectory({ ...input, loadSessions: () => list.promise })
+    await Promise.resolve()
+    expect(statuses.mock.calls).toHaveLength(0)
+    input.store.setState({ session: [own] })
+    list.resolve()
+    expect(await bootstrap.environment).toBe("complete")
+    expect(input.store.getState().session_status).toEqual({ own: { type: "busy" } })
+  })
+
+  test("a child restored from the saved list without its usage takes the record the child window loaded", async () => {
+    const values = new Map<string, string>()
+    const previousStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage")
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+      get length() { return values.size },
+      clear: () => values.clear(),
+      getItem: (key: string) => values.get(key) ?? null,
+      key: (index: number) => [...values.keys()][index] ?? null,
+      removeItem: (key: string) => { values.delete(key) },
+      setItem: (key: string, value: string) => { values.set(key, value) },
+    } satisfies Storage })
+    const loaded: Session = { ...sessionRecord("child"), parentID: "parent", cost: 40, tokens: { input: 7, output: 9, reasoning: 0, cache: { read: 0, write: 0 } } }
+    setSessionLineageLoaders({ children: async () => true, lineage: async () => true, directoryChildren: async () => [loaded] })
+    try {
+      persistSessions("/repo", [sessionRecord("parent"), loaded])
+      flushPendingSessionWrites()
+      const restored = readDirCache("/repo").sessions ?? []
+      expect(restored.map((session) => [session.id, session.tokens])).toEqual([["parent", undefined], ["child", undefined]])
+      const input = inputFor({ session: restored })
+
+      expect(await bootstrapDirectory(input).environment).toBe("complete")
+      expect(input.store.getState().session.find((session) => session.id === "child")).toBe(loaded)
+    } finally {
+      setSessionLineageLoaders({ children: async () => true, lineage: async () => true, directoryChildren: async () => [] })
+      if (previousStorage) Object.defineProperty(globalThis, "localStorage", previousStorage)
+      else Reflect.deleteProperty(globalThis, "localStorage")
+    }
+  })
+
+  test("a failed session list leaves statuses unknown, since it cannot say which sessions are here", async () => {
+    const previous: State["session_status"] = { running: { type: "busy" } }
+    statuses.mockResolvedValue({ running: { type: "busy" } })
+    const input = inputFor({ session_status: previous })
+    const bootstrap = bootstrapDirectory({ ...input, loadSessions: async () => { throw new Error("unavailable") } })
+    expect(await bootstrap.environment).toBe("complete")
+    expect(statuses.mock.calls).toHaveLength(0)
     expect(input.store.getState().session_status).toBe(previous)
     expect(input.store.getState().sessionStatusReady).toBeUndefined()
   })
@@ -181,6 +260,22 @@ describe("bootstrapDirectory", () => {
     response.resolve({ instructions: ["old configuration"] })
     expect(await bootstrap.environment).toBe("stale")
     expect(input.store.getState()).toBe(state)
+  })
+
+  test("a superseded form read cannot capture questions into the next runtime", async () => {
+    const response = deferred<FormRequest[]>()
+    const started = deferred<void>()
+    forms.mockImplementation(() => { started.resolve(); return response.promise })
+    let stale = false
+    const bootstrap = bootstrapDirectory({ ...inputFor(), isStale: () => stale })
+    await started.promise
+    stale = true
+    response.resolve([{
+      id: "frm_old", sessionID: "ses_old", title: "Question", fields: [{ key: "q", type: "string" }],
+      metadata: { kind: "question", tool: { messageID: "msg_old", id: "tool_old" } },
+    }])
+    expect(await bootstrap.environment).toBe("stale")
+    expect(useRecoverableQuestionsStore.getState().seen.size).toBe(0)
   })
 
   test("addresses directory reads explicitly and names the directory to the v2 active-status read", async () => {

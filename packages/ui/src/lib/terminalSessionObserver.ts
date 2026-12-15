@@ -1,17 +1,18 @@
+import { isServerOffline } from '@/lib/server-offline';
 import type { TerminalAPI } from './api/types';
+import { traitsOf } from './locations/traits';
 import { normalizeTerminalDirectory } from './pathNormalization';
 import { groupTerminalSessionsByDirectory, reconcileTerminalSessionAuthority } from './projectActionTerminal';
 import { getRuntimeKey, subscribeRuntimeEndpointChanged } from './runtime-switch';
+import { subscribeOpenchamberEvents } from './openchamberEvents';
 
-const REFRESH_INTERVAL_MS = 5_000;
 type AuthorityResult = NonNullable<Awaited<ReturnType<typeof reconcileTerminalSessionAuthority>>>;
 type RevisionCapture = (directory: string) => ReadonlyMap<string, number>;
 type Listener = (result: AuthorityResult) => void;
 type Scope = { listeners: Set<Listener>; capture: RevisionCapture };
 type Observation = { scopes: Map<string, Scope>; refresh: () => void; close: () => void };
-const observations = new WeakMap<TerminalAPI, Observation>();
+const observations = new WeakMap<TerminalAPI, Map<string, Observation>>();
 
-/** One visible-demand loop per adapter. An empty directory observes all sessions. */
 export const observeTerminalSessions = (
   terminal: TerminalAPI,
   directory: string,
@@ -20,22 +21,27 @@ export const observeTerminalSessions = (
 ): (() => void) => {
   if (!terminal.listSessions) return () => {};
   const key = normalizeTerminalDirectory(directory);
-  let observation = observations.get(terminal);
+  const listing = traitsOf(key).ownServer ? key : '';
+  let listings = observations.get(terminal);
+  if (!listings) {
+    listings = new Map();
+    observations.set(terminal, listings);
+  }
+  let observation = listings.get(listing);
   if (!observation) {
     const scopes = new Map<string, Scope>();
     let closed = false;
     let inFlight = false;
     let refreshAgain = false;
     let queued = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
     let generation = 0;
-    const active = () => document.visibilityState !== 'hidden' && navigator.onLine !== false;
-    const clearTimer = () => { if (timer !== null) clearTimeout(timer); timer = null; };
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryDelay = 2000;
+    const active = () => document.visibilityState !== 'hidden' && !isServerOffline();
     const refresh = () => {
-      clearTimer();
       if (closed || !active()) return;
+      if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null; }
       if (inFlight) { refreshAgain = true; return; }
-      // Mounting many directory consumers still starts one request.
       if (queued) return;
       queued = true;
       queueMicrotask(() => {
@@ -46,7 +52,8 @@ export const observeTerminalSessions = (
         const startedGeneration = generation;
         const runtimeKey = getRuntimeKey();
         const startedScopes = new Map(scopes);
-        void reconcileTerminalSessionAuthority(terminal, '', {
+        let succeeded = false;
+        void reconcileTerminalSessionAuthority(terminal, listing, {
           captureStartedActionMutationRevisions: () => {
             const revisions = new Map<string, number>();
             for (const [directory, scope] of startedScopes) {
@@ -56,54 +63,62 @@ export const observeTerminalSessions = (
           },
         }).then(result => {
           if (closed || generation !== startedGeneration || runtimeKey !== getRuntimeKey() || !result) return;
+          succeeded = true;
+          retryDelay = 2000;
           const byDirectory = groupTerminalSessionsByDirectory(result.sessions);
           for (const [directory, scope] of startedScopes) {
             if (scopes.get(directory) !== scope) continue;
             const sessions = directory ? byDirectory.get(directory) ?? [] : result.sessions;
             for (const notify of scope.listeners) notify({ ...result, sessions });
           }
-        }).finally(() => {
+        }).catch(() => { /* Keep failed invalidations pending until authority answers. */ }).finally(() => {
           inFlight = false;
           if (closed || !active()) return;
           if (refreshAgain) refresh();
-          else timer = setTimeout(refresh, REFRESH_INTERVAL_MS);
+          else if (!succeeded) {
+            retryTimer = setTimeout(() => { retryTimer = null; refresh(); }, retryDelay);
+            retryDelay = Math.min(retryDelay * 2, 60_000);
+          }
         });
       });
     };
     const runtimeChanged = () => { generation += 1; refresh(); };
     window.addEventListener('focus', refresh);
     window.addEventListener('online', refresh);
-    window.addEventListener('offline', clearTimer);
     document.addEventListener('visibilitychange', refresh);
     const stopRuntimeListener = subscribeRuntimeEndpointChanged(runtimeChanged);
+    const stopEvents = subscribeOpenchamberEvents(event => {
+      if (event.type === 'terminal-sessions-changed' || event.type === 'event-stream-ready') refresh();
+    });
     observation = {
       scopes,
       refresh,
       close: () => {
         closed = true;
-        clearTimer();
+        if (retryTimer !== null) clearTimeout(retryTimer);
         window.removeEventListener('focus', refresh);
         window.removeEventListener('online', refresh);
-        window.removeEventListener('offline', clearTimer);
         document.removeEventListener('visibilitychange', refresh);
         stopRuntimeListener();
+        stopEvents();
       },
     };
-    observations.set(terminal, observation);
+    listings.set(listing, observation);
   }
   let scope = observation.scopes.get(key);
   if (!scope) {
     scope = { listeners: new Set(), capture: captureStartedActionMutationRevisions };
     observation.scopes.set(key, scope);
-    observation.refresh();
   }
   scope.listeners.add(listener);
+  observation.refresh();
   return () => {
     scope.listeners.delete(listener);
     if (scope.listeners.size > 0) return;
     observation.scopes.delete(key);
     if (observation.scopes.size > 0) return;
     observation.close();
-    observations.delete(terminal);
+    listings.delete(listing);
+    if (listings.size === 0) observations.delete(terminal);
   };
 };

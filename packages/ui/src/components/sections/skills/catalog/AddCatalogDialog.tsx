@@ -21,13 +21,18 @@ import { Icon } from "@/components/icon/Icon";
 import { SettingsInfoHint } from '@/components/sections/shared/SettingsInfoHint';
 
 import { isVSCodeRuntime } from '@/lib/desktop';
-import { loadDesktopSettings, updateDesktopSettings } from '@/lib/persistence';
+import { readCatalogSettings, readRemoteCatalogIdentities, writeCatalogSettings } from './catalogSettings';
+import { SettingsDirectoryContext } from '@/hooks/useSettingsDirectory';
+import { nodeIdOfLocation } from '@/lib/locations/location';
 import type { SkillCatalogConfig } from '@/lib/desktop';
-import { useSkillsCatalogStore } from '@/stores/useSkillsCatalogStore';
+import { useCatalogStore as useSkillsCatalogStore } from './settingsCatalogStore';
 import { useGitIdentitiesStore } from '@/stores/useGitIdentitiesStore';
+import { useUIStore } from '@/stores/useUIStore';
 import { useI18n } from '@/lib/i18n';
 import { identityTransport, type GitIdentityProfile } from '@/lib/api/git-identity';
 import { GLOBAL_IDENTITY_ID } from '@/lib/source-control/identity';
+import { useSourceControlDescriptorOf } from '@/lib/source-control/providers/registry';
+import { ProviderIcon } from '@/components/sourceControl/ProviderIcon';
 
 const generateCatalogId = () => `custom:${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
@@ -52,8 +57,6 @@ const guessLabelFromSource = (value: string) => {
   return trimmed;
 };
 
-// Only identities that bring their own credential change how a catalog is
-// cloned; every other one clones exactly like the default Git setup.
 const signsInOnItsOwn = (profile: GitIdentityProfile): boolean => (
   (profile.transport === 'account' && Boolean(profile.account))
   || (profile.transport === 'ssh' && Boolean(profile.sshCredentialId))
@@ -67,20 +70,22 @@ interface AddCatalogDialogProps {
 
 export const AddCatalogDialog: React.FC<AddCatalogDialogProps> = ({ open, onOpenChange, catalogId = null }) => {
   const { t } = useI18n();
+  const descriptorOf = useSourceControlDescriptorOf();
+  const directory = React.useContext(SettingsDirectoryContext);
+  const remote = nodeIdOfLocation(directory);
   const scanRepo = useSkillsCatalogStore((s) => s.scanRepo);
   const loadCatalog = useSkillsCatalogStore((s) => s.loadCatalog);
   const loadSource = useSkillsCatalogStore((s) => s.loadSource);
   const setSelectedSource = useSkillsCatalogStore((s) => s.setSelectedSource);
   const isScanning = useSkillsCatalogStore((s) => s.isScanning);
   const gitIdentityProfiles = useGitIdentitiesStore((s) => s.profiles);
+  const [remoteIdentities, setRemoteIdentities] = React.useState<Awaited<ReturnType<typeof readRemoteCatalogIdentities>>>([]);
   const loadGitIdentityProfiles = useGitIdentitiesStore((s) => s.loadProfiles);
 
   const [label, setLabel] = React.useState('');
   const [source, setSource] = React.useState('');
   const [subpath, setSubpath] = React.useState('');
 
-  // `null` until the current list is known: a failed load must never be
-  // treated as "no catalogs", or adding one would overwrite the others.
   const [existingCatalogs, setExistingCatalogs] = React.useState<SkillCatalogConfig[] | null>(null);
 
   const [scanCount, setScanCount] = React.useState<number | null>(null);
@@ -107,11 +112,19 @@ export const AddCatalogDialog: React.FC<AddCatalogDialogProps> = ({ open, onOpen
     setScanCount(null);
     setScanOk(false);
     setGitIdentityId(null);
-    void loadGitIdentityProfiles();
+    if (!remote) void loadGitIdentityProfiles();
+    else if (directory) {
+      setRemoteIdentities([]);
+      void readRemoteCatalogIdentities(directory).then((identities) => {
+        if (identityLoadRequestIdRef.current === identityLoadRequestId) setRemoteIdentities(identities);
+      }).catch(() => {
+        if (identityLoadRequestIdRef.current === identityLoadRequestId) toast.error(t('common.unavailable'));
+      });
+    }
 
     setExistingCatalogs(null);
     void (async () => {
-      const settings = await loadDesktopSettings();
+      const settings = await readCatalogSettings(directory);
       if (identityLoadRequestIdRef.current !== identityLoadRequestId) return;
       const catalogs = settings ? settings.skillCatalogs ?? [] : null;
       setExistingCatalogs(catalogs);
@@ -129,20 +142,19 @@ export const AddCatalogDialog: React.FC<AddCatalogDialogProps> = ({ open, onOpen
       identityLoadRequestIdRef.current += 1;
       scanRequestIdRef.current += 1;
     };
-  }, [open, catalogId, loadGitIdentityProfiles]);
+  }, [open, catalogId, loadGitIdentityProfiles, directory, remote, t]);
 
   const availableIdentities = React.useMemo(
-    () => gitIdentityProfiles.filter(signsInOnItsOwn),
-    [gitIdentityProfiles],
+    () => remote ? remoteIdentities : gitIdentityProfiles.filter(signsInOnItsOwn),
+    [gitIdentityProfiles, remote, remoteIdentities],
   );
-  // A catalog saved with the System identity or a System-transport identity
-  // is cloned by the default Git setup, so the picker shows it as that.
   const selectedIdentityValue = !gitIdentityId
     || gitIdentityId === GLOBAL_IDENTITY_ID
-    || gitIdentityProfiles.some((profile) => profile.id === gitIdentityId && identityTransport(profile) === 'system')
+    || (!remote && gitIdentityProfiles.some((profile) => profile.id === gitIdentityId && identityTransport(profile) === 'system'))
     ? 'none'
     : gitIdentityId;
-  const selectedIdentity = gitIdentityProfiles.find((identity) => identity.id === selectedIdentityValue);
+  const selectedIdentity = (remote ? remoteIdentities : gitIdentityProfiles).find((identity) => identity.id === selectedIdentityValue);
+  const showIdentityPicker = (availableIdentities.length > 0 || selectedIdentityValue !== 'none') && !isVSCodeRuntime();
 
   const isDuplicate = React.useMemo(() => {
     const normalizedSource = source.trim();
@@ -189,6 +201,18 @@ export const AddCatalogDialog: React.FC<AddCatalogDialogProps> = ({ open, onOpen
           return;
         }
 
+        if (!showIdentityPicker) {
+          toast.error(t('settings.skills.catalog.add.toast.privateRepoNoIdentity'), {
+            action: remote ? undefined : {
+              label: t('settings.skills.catalog.add.toast.setUpIdentity'),
+              onClick: () => {
+                onOpenChange(false);
+                useUIStore.getState().openSettingsAt('git', 'git.identities');
+              },
+            },
+          });
+          return;
+        }
         toast.error(t('settings.skills.catalog.add.toast.authenticationRequiredScan'));
         return;
       }
@@ -258,7 +282,7 @@ export const AddCatalogDialog: React.FC<AddCatalogDialogProps> = ({ open, onOpen
       : [...existingCatalogs, next];
 
     try {
-      const saved = await updateDesktopSettings({ skillCatalogs: updated });
+      const saved = await writeCatalogSettings(updated, directory);
       if (!saved.ok) {
         throw new Error(t('settings.skills.catalog.add.toast.saveFailed'));
       }
@@ -317,11 +341,11 @@ export const AddCatalogDialog: React.FC<AddCatalogDialogProps> = ({ open, onOpen
             />
           </div>
 
-          {(availableIdentities.length > 0 || selectedIdentityValue !== 'none') && !isVSCodeRuntime() ? (
+          {showIdentityPicker ? (
             <div className="space-y-2">
               <div className="flex items-center gap-1">
                 <span className="typography-ui-label text-foreground">{t('settings.skills.catalog.shared.auth.description')}</span>
-                <SettingsInfoHint>{t('settings.skills.catalog.shared.auth.footerHint')}</SettingsInfoHint>
+                <SettingsInfoHint>{t('settings.skills.catalog.shared.auth.identitiesHint')}</SettingsInfoHint>
               </div>
               <Select
                 value={selectedIdentityValue}
@@ -350,7 +374,9 @@ export const AddCatalogDialog: React.FC<AddCatalogDialogProps> = ({ open, onOpen
                   )}
                   {availableIdentities.map((identity) => (
                     <SelectItem key={identity.id} value={identity.id}>
-                      <Icon name={identity.transport === 'ssh' ? 'key' : identity.account?.provider === 'gitlab' ? 'gitlab' : 'github'} className="size-4" />
+                      {identity.transport === 'ssh'
+                        ? <Icon name="key" className="size-4" />
+                        : <ProviderIcon descriptor={descriptorOf('account' in identity ? identity.account?.provider : undefined)} className="size-4" />}
                       <span className="flex min-w-0 flex-col">
                         <span className="typography-ui-label text-foreground">{identity.name}</span>
                         <span className="typography-meta text-muted-foreground">

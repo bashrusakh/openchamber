@@ -1,6 +1,7 @@
 import React from 'react';
 import type { ChildStoreManager } from '@/sync/child-store';
 import { useGlobalSessionsStore } from '@/stores/useGlobalSessionsStore';
+import { isOpenCodeTrustPaused, subscribeOpenCodeTrust } from '@/lib/opencodeTrust';
 import { normalizePath } from '../utils';
 import type { SessionGroup } from '../types';
 import type { ProjectSection } from '../projects/sessionProjectRender';
@@ -37,36 +38,45 @@ export const useSidebarGroupStatus = ({
     )).join('\u0001'), [childStores, directories]),
     React.useCallback(() => '', []),
   );
+  const pausedSnapshot = React.useSyncExternalStore(
+    subscribeOpenCodeTrust,
+    React.useCallback(() => directories.filter((directory) => isOpenCodeTrustPaused(directory)).join('\u0001'), [directories]),
+    React.useCallback(() => '', []),
+  );
   const groupStatusByKey = React.useMemo(() => {
-    // The snapshot invalidates these reads; the directory stores own their state.
     void bootstrapSnapshot;
+    const pausedDirectories = new Set(pausedSnapshot ? pausedSnapshot.split('\u0001') : []);
     const statuses = new Map<string, SessionSidebarGroupStatus>();
+    const failureOf = (directory: string): SessionSidebarGroupStatus | null => {
+      const listFailed = childStores.getBootstrapState(directory) === 'failed';
+      if (!listFailed && childStores.getInitializationState(directory) !== 'failed') return null;
+      const failure = listFailed ? childStores.getBootstrapFailure(directory) : childStores.getInitializationFailure(directory);
+      return {
+        state: failure === 'os-permission' ? 'permission-denied' : listFailed ? 'load-failed' : 'initialization-failed',
+        directory,
+        canGrantAccess: failure === 'os-permission' && canGrantAccess,
+      };
+    };
     for (const { key, archived, directories: groupDirectories } of groups) {
-      const failedDirectory = groupDirectories.find((directory) => (
-        childStores.getBootstrapState(directory) === 'failed' || childStores.getInitializationState(directory) === 'failed'
-      ));
-      if (failedDirectory) {
-        const listFailed = childStores.getBootstrapState(failedDirectory) === 'failed';
-        const failure = listFailed ? childStores.getBootstrapFailure(failedDirectory) : childStores.getInitializationFailure(failedDirectory);
-        statuses.set(key, {
-          state: failure === 'os-permission' ? 'permission-denied' : listFailed ? 'load-failed' : 'initialization-failed',
-          directory: failedDirectory,
-          canGrantAccess: failure === 'os-permission' && canGrantAccess,
-        });
+      const problems = [
+        ...groupDirectories.filter((directory) => pausedDirectories.has(directory))
+          .map((directory): SessionSidebarGroupStatus => ({ state: 'trust-paused', directory, canGrantAccess: false })),
+        ...groupDirectories.filter((directory) => !pausedDirectories.has(directory)).flatMap((directory) => failureOf(directory) ?? []),
+      ];
+      const [first, ...others] = problems;
+      if (first) {
+        statuses.set(key, others.length > 0 ? { ...first, others } : first);
       } else {
-        // Unopened directories rely on the global list. A previous complete
-        // list keeps empty groups ready during background refreshes.
         const complete = hasLoadedGlobalSessions || (!archived && groupDirectories.length > 0
           && groupDirectories.every((directory) => childStores.getBootstrapState(directory) === 'complete'));
         statuses.set(key, {
           state: complete ? 'ready' : globalStatus === 'error' ? 'load-failed' : 'loading',
-          // A null directory retries the global list, without initializing a location.
           directory: complete ? groupDirectories[0] ?? null : null,
           canGrantAccess: false,
         });
       }
     }
     return statuses;
-  }, [bootstrapSnapshot, canGrantAccess, childStores, groups, globalStatus, hasLoadedGlobalSessions]);
+  }, [bootstrapSnapshot, canGrantAccess, childStores, groups, globalStatus, hasLoadedGlobalSessions, pausedSnapshot]);
   return { groupStatusByKey, bootstrapSnapshot };
 };

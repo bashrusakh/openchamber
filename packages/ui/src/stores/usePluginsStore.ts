@@ -13,9 +13,12 @@ import {
 } from '@/lib/opencode/plugins';
 import { runtimeFetch } from '@/lib/runtime-fetch';
 import { getRuntimeKey } from '@/lib/runtime-switch';
+import { nodeIdOfLocation } from '@/lib/locations/location';
 
 export type PluginScope = 'user' | 'project';
-type PluginParsedKind = 'npm' | 'path';
+export type PluginParsedKind = 'control' | 'npm' | 'path' | 'git';
+
+export type PluginSwitchState = 'on' | 'off' | 'unavailable' | 'unreadable' | 'overridden';
 
 export interface PluginEntry {
   id: string;
@@ -24,17 +27,24 @@ export interface PluginEntry {
   scope: PluginScope;
   kind: 'config';
   parsedKind: PluginParsedKind;
-  /** The config file that declares the entry; relative path specs resolve against its directory. */
   sourcePath?: string;
+  policyResource?: string;
+  switchState?: PluginSwitchState;
+  resolvedPath?: string;
 }
+
+export const getPluginRegistryKey = (entry: Pick<PluginEntry, 'parsedKind' | 'spec' | 'resolvedPath'>): string =>
+  entry.parsedKind === 'path' && entry.resolvedPath ? entry.resolvedPath : entry.spec;
 
 export interface PluginFile {
   id: string;
   fileName: string;
   scope: PluginScope;
-  /** `file` is a `.ts`/`.js` OpenChamber can open; `package` is a plugin directory (or a v1 `plugin/` file) OpenCode loads but the page only lists. */
   kind: 'file' | 'package';
   absolutePath?: string;
+  policyResource?: string;
+  switchState?: PluginSwitchState;
+  resolvedPath?: string;
 }
 
 export interface PluginDraft {
@@ -46,12 +56,14 @@ export interface PluginDraft {
   content: string;
 }
 
-export type PluginMutationResult = {
+type PluginMutationResult = {
   ok: boolean;
   reloadFailed?: boolean;
   message?: string;
   warning?: string;
   requiresManualRestart?: boolean;
+  invalidSpec?: boolean;
+  switchOverridden?: boolean;
 };
 
 export type RegistryResult =
@@ -62,19 +74,14 @@ export type RegistryResult =
   | { kind: 'npm-network'; spec: string; error: string }
   | { kind: 'path-ok'; spec: string; absolutePath: string }
   | { kind: 'path-missing'; spec: string; absolutePath: string }
-  | { kind: 'path-unreadable'; spec: string; absolutePath: string };
+  | { kind: 'path-unreadable'; spec: string; absolutePath: string }
+  | { kind: 'git-ok'; spec: string };
 
-/**
- * What OpenCode reported for the plugins of one directory and runtime
- * (`scope`, see `getPluginsScopeKey`). `failed` means the read failed: every
- * plugin's status is unknown, never "all fine" and never "all failed".
- */
 type PluginRuntimeSnapshot =
   | { kind: 'idle' }
   | { kind: 'ready'; scope: string; plugins: PluginRuntimeInfo[] }
   | { kind: 'failed'; scope: string };
 
-/** An update this client started, keyed by `getPluginUpdateKey`. */
 export type PluginPackageUpdate =
   | { kind: 'running' }
   | { kind: 'failed'; error: string };
@@ -92,6 +99,7 @@ interface PluginsStore {
   runtime: PluginRuntimeSnapshot;
   isCheckingUpdates: boolean;
   packageUpdates: Record<string, PluginPackageUpdate>;
+  policyRevision: number;
 
   setSelected: (id: string | null) => void;
   setDraft: (draft: PluginDraft | null) => void;
@@ -103,6 +111,9 @@ interface PluginsStore {
   updatePackage: (target: string) => Promise<boolean>;
   createEntry: (input: { spec: string; options?: Record<string, unknown>; scope: PluginScope }) => Promise<PluginMutationResult>;
   updateEntry: (id: string, input: { spec?: string; options?: Record<string, unknown> }) => Promise<PluginMutationResult>;
+  setEntryEnabled: (id: string, enabled: boolean) => Promise<PluginMutationResult>;
+  setFileEnabled: (id: string, enabled: boolean) => Promise<PluginMutationResult>;
+  bumpPolicyRevision: () => void;
   deleteEntry: (id: string) => Promise<PluginMutationResult>;
   readFile: (id: string) => Promise<{ fileName: string; scope: PluginScope; content: string } | null>;
   createFile: (input: { fileName: string; content: string; scope: PluginScope }) => Promise<PluginMutationResult>;
@@ -129,6 +140,7 @@ type PluginMutationPayload = {
   reloadFailed?: boolean;
   warning?: string;
   error?: string;
+  code?: string;
 };
 
 type PluginFileContent = {
@@ -158,28 +170,23 @@ export const getPluginsConfigDirectory = (): string | null => {
 const CLIENT_RELOAD_DELAY_MS = 800;
 const PLUGINS_LOAD_CACHE_TTL_MS = 5000;
 const DEFAULT_PLUGINS_CACHE_KEY = '__default__';
-const pluginsLastLoadedAt = new Map<string, number>();
-const pluginsLoadInFlight = new Map<string, Promise<boolean>>();
 const REGISTRY_SPECS_CHUNK_LIMIT = 1500;
 
 const getPluginCacheKey = (directory: string | null): string => {
   return JSON.stringify([getRuntimeKey(), directory?.trim() || DEFAULT_PLUGINS_CACHE_KEY]);
 };
 
-/** Identifies the directory and runtime a runtime snapshot or update belongs to. */
 export const getPluginsScopeKey = getPluginCacheKey;
 
 export const getPluginUpdateKey = (scope: string, target: string): string => JSON.stringify([scope, target]);
 
-// Only the newest runtime read may commit: a slower earlier one (or one for a
-// directory the user already left) would put back an older inventory.
-let runtimeReadGeneration = 0;
-
-const invalidatePluginCache = (directory: string | null) => {
-  pluginsLastLoadedAt.delete(getPluginCacheKey(directory));
-};
-
-export const usePluginsStore = create<PluginsStore>()(
+export function createPluginsStore(getPluginsConfigDirectory: () => string | null, scoped = false) {
+  const pluginsLastLoadedAt = new Map<string, number>();
+  const pluginsLoadInFlight = new Map<string, Promise<boolean>>();
+  let runtimeReadGeneration = 0;
+  const runPluginMutation = (message: string, request: (directory: string | null) => Promise<Response>, get: () => PluginsStore) =>
+    applyPluginMutation(message, request, get, getPluginsConfigDirectory, pluginsLastLoadedAt);
+  return create<PluginsStore>()(
   devtools(
     persist(
       (set, get) => ({
@@ -195,6 +202,7 @@ export const usePluginsStore = create<PluginsStore>()(
         runtime: { kind: 'idle' },
         isCheckingUpdates: false,
         packageUpdates: {},
+        policyRevision: 0,
 
         setSelected: (id) => set({ selectedId: id }),
 
@@ -254,7 +262,7 @@ export const usePluginsStore = create<PluginsStore>()(
         },
 
         loadRegistryInfo: async (opts) => {
-          const specs = dedupeSpecs(opts?.specs ?? get().entries.map((entry) => entry.spec));
+          const specs = dedupeSpecs(opts?.specs ?? get().entries.map(getPluginRegistryKey));
           if (specs.length === 0) {
             set({ isLoadingRegistry: false });
             return true;
@@ -308,17 +316,12 @@ export const usePluginsStore = create<PluginsStore>()(
           set({ isCheckingUpdates: true });
           try {
             const plugins = await checkPluginUpdates(configDirectory);
-            // A check returns the whole inventory, so once it lands it
-            // supersedes list reads still in flight. Claiming the generation
-            // only on success keeps a failed check from discarding them.
             runtimeReadGeneration += 1;
             if (getPluginsScopeKey(getPluginsConfigDirectory()) === scope) {
               set({ runtime: { kind: 'ready', scope, plugins } });
             }
             return true;
           } catch (error) {
-            // The inventory already on screen is still what OpenCode loaded;
-            // only its update flags were not refreshed. The caller reports it.
             console.error('[PluginsStore] Failed to check plugin updates:', error);
             return false;
           } finally {
@@ -333,9 +336,6 @@ export const usePluginsStore = create<PluginsStore>()(
           set({ packageUpdates: { ...get().packageUpdates, [key]: { kind: 'running' } } });
           try {
             await updatePluginPackage(configDirectory, target);
-            // OpenCode announces the reload with `plugin.updated`; reading now
-            // clears the update flag even when that event is missed. The row
-            // stays running until then so the stale flag can't offer a rerun.
             await get().loadRuntime();
             const next = { ...get().packageUpdates };
             delete next[key];
@@ -351,7 +351,7 @@ export const usePluginsStore = create<PluginsStore>()(
         updateToLatest: async (id) => {
           const entry = get().entries.find((plugin) => plugin.id === id);
           if (!entry) return { ok: false };
-          const info = get().registryInfo[entry.spec];
+          const info = get().registryInfo[getPluginRegistryKey(entry)];
           if (!info || info.kind !== 'npm-ok' || !info.hasUpdate || !info.latestVersion) {
             return { ok: false };
           }
@@ -368,14 +368,15 @@ export const usePluginsStore = create<PluginsStore>()(
             return response;
           }, get);
           if (result.ok) {
-            void get().loadRegistryInfo({ specs: [input.spec], force: true });
+            const entry = get().entries.find((plugin) => plugin.spec === input.spec && plugin.scope === input.scope);
+            void get().loadRegistryInfo({ specs: [entry ? getPluginRegistryKey(entry) : input.spec], force: true });
           }
           return result;
         },
 
         updateEntry: async (id, input) => {
-          const existingSpec = get().entries.find((plugin) => plugin.id === id)?.spec;
-          const nextSpec = input.spec ?? existingSpec;
+          const existing = get().entries.find((plugin) => plugin.id === id);
+          const nextSpec = input.spec ?? existing?.spec;
           const result = await runPluginMutation('Updating plugin entry…', async (configDirectory) => {
             const response = await runtimeFetch(buildPluginsUrl(`/api/config/plugins/entry/${encodeURIComponent(id)}`, configDirectory), {
               method: 'PATCH',
@@ -385,10 +386,43 @@ export const usePluginsStore = create<PluginsStore>()(
             return response;
           }, get);
           if (result.ok && nextSpec) {
-            void get().loadRegistryInfo({ specs: [nextSpec], force: true });
+            const entry = get().entries.find((plugin) => plugin.spec === nextSpec && plugin.scope === existing?.scope);
+            void get().loadRegistryInfo({ specs: [entry ? getPluginRegistryKey(entry) : nextSpec], force: true });
           }
           return result;
         },
+
+        setEntryEnabled: async (id, enabled) => {
+          return runPluginMutation(
+            enabled ? 'Enabling plugin…' : 'Disabling plugin…',
+            async (configDirectory) => runtimeFetch(
+              buildPluginsUrl(`/api/config/plugins/entry/${encodeURIComponent(id)}/enabled`, configDirectory),
+              {
+                method: 'PUT',
+                headers: buildJsonHeaders(configDirectory),
+                body: JSON.stringify({ enabled }),
+              },
+            ),
+            get,
+          );
+        },
+
+        setFileEnabled: async (id, enabled) => {
+          return runPluginMutation(
+            enabled ? 'Enabling plugin…' : 'Disabling plugin…',
+            async (configDirectory) => runtimeFetch(
+              buildPluginsUrl(`/api/config/plugins/file/${encodeURIComponent(id)}/enabled`, configDirectory),
+              {
+                method: 'PUT',
+                headers: buildJsonHeaders(configDirectory),
+                body: JSON.stringify({ enabled }),
+              },
+            ),
+            get,
+          );
+        },
+
+        bumpPolicyRevision: () => set((state) => ({ policyRevision: state.policyRevision + 1 })),
 
         deleteEntry: async (id) => {
           const entryToDelete = get().entries.find((plugin) => plugin.id === id);
@@ -405,7 +439,12 @@ export const usePluginsStore = create<PluginsStore>()(
           }
           if (result.ok && entryToDelete) {
             const nextRegistryInfo = { ...get().registryInfo };
-            delete nextRegistryInfo[entryToDelete.spec];
+            const remainingEntries = get().entries;
+            for (const key of new Set([entryToDelete.spec, getPluginRegistryKey(entryToDelete)])) {
+              if (!remainingEntries.some((entry) => getPluginRegistryKey(entry) === key)) {
+                delete nextRegistryInfo[key];
+              }
+            }
             set({ registryInfo: nextRegistryInfo });
           }
           return result;
@@ -470,13 +509,16 @@ export const usePluginsStore = create<PluginsStore>()(
       }),
       {
         name: 'plugins-store',
-        storage: createDeferredSafeJSONStorage(),
+        storage: scoped ? { getItem: () => null, setItem: () => {}, removeItem: () => {} } : createDeferredSafeJSONStorage(),
         partialize: (state) => ({ selectedId: state.selectedId }),
       },
     ),
     { name: 'plugins-store' },
   ),
 );
+}
+
+export const usePluginsStore = createPluginsStore(getPluginsConfigDirectory);
 
 function buildPluginsUrl(path: string, directory: string | null): string {
   const queryParams = directory ? `?directory=${encodeURIComponent(directory)}` : '';
@@ -485,15 +527,14 @@ function buildPluginsUrl(path: string, directory: string | null): string {
 
 function buildRegistryUrl(specs: string[], force: boolean, directory: string | null): string {
   const params = new URLSearchParams();
+  for (const spec of specs) params.append('spec', spec);
   if (force) params.set('refresh', 'true');
   if (directory) params.set('directory', directory);
-  const suffix = params.toString();
-  const specsParam = `specs=${specs.map(encodeURIComponent).join(',')}`;
-  return `/api/config/plugins/registry?${specsParam}${suffix ? `&${suffix}` : ''}`;
+  return `/api/config/plugins/registry?${params.toString()}`;
 }
 
 function dedupeSpecs(specs: string[]): string[] {
-  return Array.from(new Set(specs.map((spec) => spec.trim()).filter(Boolean)));
+  return Array.from(new Set(specs.filter((spec) => spec.trim().length > 0)));
 }
 
 function chunkSpecs(specs: string[]): string[][] {
@@ -539,10 +580,12 @@ function buildEntryBody(input: { spec?: string; options?: Record<string, unknown
   return body;
 }
 
-async function runPluginMutation(
+async function applyPluginMutation(
   progressMessage: string,
   request: (configDirectory: string | null) => Promise<Response>,
   get: () => PluginsStore,
+  getPluginsConfigDirectory: () => string | null,
+  loadedAt: Map<string, number>,
 ): Promise<PluginMutationResult> {
   try {
     const configDirectory = getPluginsConfigDirectory();
@@ -550,10 +593,12 @@ async function runPluginMutation(
     const payload = await readJson<PluginMutationPayload | null>(response).catch(() => null);
 
     if (!response.ok) {
+      if (payload?.code === 'UNLOADABLE_SPEC') return { ok: false, invalidSpec: true };
+      if (payload?.code === 'SWITCH_OVERRIDDEN') return { ok: false, switchOverridden: true };
       throw new Error(payload?.error || 'Failed to update plugin configuration');
     }
 
-    invalidatePluginCache(configDirectory);
+    loadedAt.delete(getPluginCacheKey(configDirectory));
 
     if (payload?.requiresManualRestart) {
       await get().loadPlugins({ force: true });
@@ -566,7 +611,7 @@ async function runPluginMutation(
       };
     }
 
-    if (payload?.requiresReload) {
+    if (payload?.requiresReload && !nodeIdOfLocation(configDirectory)) {
       startConfigUpdate(progressMessage);
       await refreshAfterOpenCodeRestart({
         message: payload.message,

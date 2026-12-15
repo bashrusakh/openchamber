@@ -1,30 +1,10 @@
-/**
- * OpenChamber-owned session routes: archive, unarchive, metadata.
- *
- * Archiving the sessions linked to a worktree one request at a time is what
- * made removing a worktree with many sessions take tens of seconds: every
- * session cost its own round trip and its own store reconciliation. This asks
- * the OpenChamber server to archive the whole batch next to OpenCode, so the
- * browser spends one request and reconciles once.
- *
- * OpenCode 2.x has no HTTP route that sets `time.archived` or rewrites a
- * session's metadata after creation, so OpenChamber keeps both itself, next to
- * OpenCode, per data directory. These routes are an OpenChamber capability, not
- * an OpenCode one. Runtimes that do not serve them (the VS Code webview has no
- * server process) answer with a stable unsupported status, and callers fall
- * back to a per-session path or report failure.
- */
 
 import type { JsonValue, Metadata } from "@/lib/opencode/model"
 import { z } from 'zod';
 
+import { toStoredLinkedIssue, type LinkedGuestIssue, type LinkedIssue } from '@/lib/linkedIssues';
 import { runtimeFetch } from '@/lib/runtime-fetch';
 
-/**
- * The route answers with the archive stamps it stored, `{ id, archivedAt }`,
- * not session records: the caller applies each stamp to the session it
- * already holds.
- */
 const archiveResponseSchema = z.object({
   archived: z.array(z.object({ id: z.string().min(1), archivedAt: z.number() })),
   failedIds: z.array(z.string().min(1)),
@@ -66,9 +46,6 @@ export async function requestSessionArchiveBatch(
 
   const parsed = archiveResponseSchema.safeParse(body);
   if (!parsed.success) {
-    // A body this layer cannot read is reported as unavailable rather than as
-    // an empty success, so a caller never mistakes "the response made no
-    // sense" for "nothing needed archiving" and drops the sessions.
     return { outcome: 'unavailable', reason: `malformed archive response: ${parsed.error.issues[0]?.message ?? 'unknown shape'}` };
   }
 
@@ -77,6 +54,24 @@ export async function requestSessionArchiveBatch(
     archived: parsed.data.archived,
     failedIds: parsed.data.failedIds,
   };
+}
+
+const archivedDeleteResponseSchema = z.object({ outcome: z.enum(['deleted', 'kept', 'missing']) });
+
+export async function requestArchivedSessionDelete(
+  sessionId: string,
+  archivedBefore: number,
+  directory: string | undefined,
+): Promise<'deleted' | 'kept' | 'missing' | 'unsupported'> {
+  const response = await runtimeFetch(`/api/openchamber/sessions/${encodeURIComponent(sessionId)}/delete-if-archived`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ archivedBefore, directory }),
+    directory,
+  });
+  if (response.status === 404) return 'unsupported';
+  if (!response.ok) throw new Error(`archived session delete failed with ${response.status}`);
+  return archivedDeleteResponseSchema.parse(await response.json()).outcome;
 }
 
 const unarchiveResponseSchema = z.object({
@@ -88,7 +83,6 @@ export type SessionUnarchiveBatchResult =
   | { outcome: 'restored'; restored: string[]; failedIds: string[] }
   | { outcome: 'unavailable'; reason: string };
 
-/** Clears `time.archived` for a batch of sessions. Mirrors the archive route. */
 export async function requestSessionUnarchiveBatch(ids: string[], directory?: string | null): Promise<SessionUnarchiveBatchResult> {
   let response: Response;
   try {
@@ -131,30 +125,35 @@ const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
 
 const metadataResponseSchema = z.object({
   metadata: z.record(z.string(), jsonValueSchema),
+  viewMetadata: z.record(z.string(), jsonValueSchema).optional(),
+  conflict: z.boolean().optional(),
 });
+
+export async function requestRawSessionMetadata(sessionID: string, directory: string): Promise<Metadata> {
+  const response = await runtimeFetch(`/api/openchamber/sessions/${encodeURIComponent(sessionID)}/metadata`, { directory });
+  if (!response.ok) throw new Error(`metadata request failed with ${response.status}`);
+  return metadataResponseSchema.parse(await response.json()).metadata;
+}
 
 export type SessionMetadataUpdateResult =
   | { outcome: 'updated'; metadata: Metadata }
-  | { outcome: 'unavailable'; reason: string };
+  | { outcome: 'conflict'; metadata: Metadata; reason: string }
+  | { outcome: 'unavailable'; reason: string; status?: number };
 
-/**
- * Applies a JSON Merge Patch (RFC 7386) to a session's metadata: nested
- * objects merge key by key and `null` deletes. OpenCode only accepts metadata
- * at creation time, so the merged record lives with the OpenChamber server,
- * which folds it into every session record it serves. Resolves with the
- * session's full metadata after the patch.
- */
+// external: https://www.rfc-editor.org/rfc/rfc7386 The host merges metadata objects recursively and deletes keys assigned null.
 export async function requestSessionMetadataUpdate(
   sessionID: string,
   patch: Metadata,
   directory?: string | null,
+  expected?: Metadata,
 ): Promise<SessionMetadataUpdateResult> {
   let response: Response;
   try {
-    response = await runtimeFetch(`/api/openchamber/sessions/${encodeURIComponent(sessionID)}/metadata`, {
+    const suffix = expected === undefined ? 'metadata' : 'metadata/compare-and-set';
+    response = await runtimeFetch(`/api/openchamber/sessions/${encodeURIComponent(sessionID)}/${suffix}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ patch }),
+      body: JSON.stringify({ patch, expected }),
       directory,
     });
   } catch (error) {
@@ -162,7 +161,7 @@ export async function requestSessionMetadataUpdate(
   }
 
   if (!response.ok) {
-    return { outcome: 'unavailable', reason: `metadata request failed with ${response.status}` };
+    return { outcome: 'unavailable', reason: `metadata request failed with ${response.status}`, status: response.status };
   }
 
   let body: unknown;
@@ -177,5 +176,75 @@ export async function requestSessionMetadataUpdate(
     return { outcome: 'unavailable', reason: `malformed metadata response: ${parsed.error.issues[0]?.message ?? 'unknown shape'}` };
   }
 
-  return { outcome: 'updated', metadata: parsed.data.metadata };
+  if (expected !== undefined && parsed.data.conflict === undefined) {
+    return { outcome: 'unavailable', reason: 'server did not confirm conditional metadata update' };
+  }
+  if (parsed.data.conflict) return { outcome: 'conflict', metadata: parsed.data.metadata, reason: 'metadata changed' };
+  return { outcome: 'updated', metadata: parsed.data.viewMetadata ?? parsed.data.metadata };
+}
+
+export type SessionLinksUpdateResult =
+  | { outcome: 'updated'; metadata: Metadata }
+  | { outcome: 'unavailable'; reason: string; status?: number };
+
+type ManualLinksOperation = { entries: ReturnType<typeof toStoredLinkedIssue>[]; linked: boolean };
+export type ExtensionLinksOperation = {
+  extension: { id: string; storageId: string; frameDirectory?: string };
+  directory?: string;
+} & ({ operation: 'link'; entry: LinkedGuestIssue } | { operation: 'unlink'; url: string });
+
+export function requestSessionLinksUpdate(
+  sessionID: string,
+  entries: readonly LinkedIssue[],
+  linked: boolean,
+  directory?: string | null,
+): Promise<SessionLinksUpdateResult> {
+  return sendSessionLinksUpdate(sessionID, { entries: entries.map(toStoredLinkedIssue), linked }, directory);
+}
+
+export function requestExtensionSessionLinksUpdate(
+  sessionID: string,
+  body: ExtensionLinksOperation,
+  directory: string,
+): Promise<SessionLinksUpdateResult> {
+  const fieldsForServersWithoutExtensionLinks: Partial<ManualLinksOperation> = body.operation === 'link' && body.extension.frameDirectory === undefined
+    ? { entries: [toStoredLinkedIssue(body.entry)], linked: true }
+    : {};
+  return sendSessionLinksUpdate(sessionID, { ...body, ...fieldsForServersWithoutExtensionLinks }, directory);
+}
+
+async function sendSessionLinksUpdate(
+  sessionID: string,
+  body: ManualLinksOperation | ExtensionLinksOperation,
+  directory?: string | null,
+): Promise<SessionLinksUpdateResult> {
+  let response: Response;
+  try {
+    response = await runtimeFetch(`/api/openchamber/sessions/${encodeURIComponent(sessionID)}/links`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      directory,
+    });
+  } catch (error) {
+    return { outcome: 'unavailable', reason: error instanceof Error ? error.message : 'links request failed' };
+  }
+
+  if (!response.ok) {
+    return { outcome: 'unavailable', reason: `links request failed with ${response.status}`, status: response.status };
+  }
+
+  let received: unknown;
+  try {
+    received = await response.json();
+  } catch (error) {
+    return { outcome: 'unavailable', reason: error instanceof Error ? error.message : 'links response was not JSON' };
+  }
+
+  const parsed = metadataResponseSchema.safeParse(received);
+  if (!parsed.success) {
+    return { outcome: 'unavailable', reason: `malformed links response: ${parsed.error.issues[0]?.message ?? 'unknown shape'}` };
+  }
+
+  return { outcome: 'updated', metadata: parsed.data.viewMetadata ?? parsed.data.metadata };
 }

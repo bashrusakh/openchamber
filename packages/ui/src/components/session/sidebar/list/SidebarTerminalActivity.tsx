@@ -1,5 +1,7 @@
 import React from 'react';
+import { useOwnServerActionDiscovery } from '@/hooks/useOwnServerActionDiscovery';
 import { useRuntimeAPIs } from '@/hooks/useRuntimeAPIs';
+import { traitsOf } from '@/lib/locations/traits';
 import { groupTerminalSessionsByDirectory } from '@/lib/projectActionTerminal';
 import { observeTerminalSessions } from '@/lib/terminalSessionObserver';
 import { isActiveProjectActionTab, useTerminalStore } from '@/stores/useTerminalStore';
@@ -11,15 +13,6 @@ const selectHasActiveProjectAction = (state: ReturnType<typeof useTerminalStore.
   return false;
 };
 
-/**
- * Mounted with the visible sidebar, independently of row count and grouping.
- *
- * The listing loop runs only while a project action is known to be running,
- * because that is the only time the indicator can change on its own. With
- * nothing running the sidebar lists once on mount, to pick up runs another
- * client started, and then stays quiet; the terminal panel and the project
- * action views keep their own loops while open.
- */
 export const SidebarTerminalActivity = () => {
   const { terminal } = useRuntimeAPIs();
   const hasActiveProjectAction = useTerminalStore(selectHasActiveProjectAction);
@@ -29,6 +22,7 @@ export const SidebarTerminalActivity = () => {
       const byDirectory = groupTerminalSessionsByDirectory(result.sessions);
       const directories = new Set([...store.sessions.keys(), ...byDirectory.keys()]);
       for (const directory of directories) {
+        if (traitsOf(directory).ownServer) continue;
         store.reconcileServerSessions(directory, byDirectory.get(directory) ?? [], {
           startedActionMutationRevisions: result.startedActionMutationRevisions,
         });
@@ -43,5 +37,6 @@ export const SidebarTerminalActivity = () => {
     });
     return () => stop();
   }, [terminal, hasActiveProjectAction]);
+  useOwnServerActionDiscovery();
   return null;
 };

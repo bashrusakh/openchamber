@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from 'bun:test';
 import React, { act } from 'react';
 import { Window } from 'happy-dom';
 import { z } from 'zod';
@@ -20,7 +20,7 @@ const browser = new Window({ url: 'http://runtime.test' });
 const descriptors = new Map<string, PropertyDescriptor | undefined>();
 for (const [name, value] of Object.entries({
   window: browser,
-  document: browser.document,
+  document: browser.document, Event: browser.Event, CustomEvent: browser.CustomEvent,
   navigator: browser.navigator,
   localStorage: browser.localStorage,
   HTMLElement: browser.HTMLElement,
@@ -54,7 +54,7 @@ for (const [name, value] of Object.entries({
 }
 
 type Context = Awaited<ReturnType<typeof fetchProjectContext>>;
-const emptyContext = (): Context => ({ notes: [], todos: [], plans: [], sharedPlansDir: null });
+const emptyContext = (): Context => ({ notes: [], todos: [], plans: [], sharedPlansDir: null, sharedPlansError: null, notesTodosStore: 'local' });
 const peerNote: ProjectNote = {
   id: 'peer-note', body: 'Peer note', source: 'manual', pinned: false, createdAt: 1, updatedAt: 1,
 };
@@ -63,6 +63,11 @@ let readFailed = false;
 let readContext = async (): Promise<Response> => Response.json(serverContext);
 let reads = 0;
 const noteWrites: string[] = [];
+/** How many of the next note saves fail. */
+let noteSaveFailures = 0;
+let noteSaveGate: Promise<void> = Promise.resolve();
+let noteCreateGate: Promise<void> = Promise.resolve();
+let noteCreateFails = false;
 const todoWrites: string[] = [];
 const originalFetch = globalThis.fetch;
 globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -75,9 +80,23 @@ globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: Request
       serverContext = { ...serverContext, todos: serverContext.todos.map(todo => todo.id === todoId ? { ...todo, completed } : todo) };
       return Response.json(serverContext);
     }
+    if (url.pathname.endsWith('/notes') && init?.method === 'POST') {
+      await noteCreateGate;
+      if (noteCreateFails) return Response.json({ error: 'offline' }, { status: 503 });
+      const { body } = z.object({ body: z.string() }).parse(JSON.parse(String(init.body)));
+      const created = { ...peerNote, id: `note-${serverContext.notes.length + 1}`, body };
+      serverContext = { ...serverContext, notes: [...serverContext.notes, created] };
+      return Response.json({ note: created, context: serverContext });
+    }
     if (init?.method === 'PATCH') {
       noteWrites.push(String(init.body));
-      const saved = { ...peerNote, body: 'Local autosave draft', updatedAt: 2 };
+      await noteSaveGate;
+      if (noteSaveFailures > 0) {
+        noteSaveFailures -= 1;
+        return Response.json({ error: 'offline' }, { status: 503 });
+      }
+      const { body } = z.object({ body: z.string() }).parse(JSON.parse(String(init.body)));
+      const saved = { ...peerNote, body: body.trim(), updatedAt: 2 };
       serverContext = { ...serverContext, notes: [saved] };
       return Response.json({ note: saved });
     }
@@ -88,11 +107,6 @@ globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: Request
   return Response.json({ error: 'Unavailable in this fixture' }, { status: 503 });
 }, originalFetch);
 
-// An open note renders Markdown, whose highlighter is a Vite worker URL.
-const { plugin } = await import('bun');
-plugin({ name: 'knowledge-note-worker-url', setup(build) {
-  build.onLoad({ filter: /markdown-shiki\.worker\.ts\?worker&url$/ }, () => ({ contents: 'export default "http://localhost/worker.js";', loader: 'js' }));
-} });
 const { createRoot } = await import('react-dom/client');
 const { I18nProvider } = await import('@/lib/i18n');
 const { RuntimeAPIContext } = await import('@/contexts/runtimeAPIContext');
@@ -137,11 +151,11 @@ const sdk = OpenCode.make({
   baseUrl: 'http://runtime.test',
   fetch: async () => new Response('[]', { headers: { 'Content-Type': 'application/json' } }),
 });
-const render = async (visible = true) => {
+const render = async (visible = true, projectRef = project) => {
   await act(async () => root?.render(
     <RuntimeAPIContext.Provider value={runtimeApis}>
       <SyncProvider sdk={sdk} directory="">
-        <I18nProvider><ProjectNotesTodoPanel projectRef={project} visible={visible} /></I18nProvider>
+        <I18nProvider><ProjectNotesTodoPanel projectRef={projectRef} visible={visible} /></I18nProvider>
       </SyncProvider>
     </RuntimeAPIContext.Provider>,
   ));
@@ -163,6 +177,30 @@ const openNoteEditor = async () => {
       view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
     }),
     text: () => view.state.doc.toString(),
+    blur: () => act(async () => {
+      view.contentDOM.dispatchEvent(new Event('blur'));
+    }),
+  };
+};
+/** Holds the note autosave timer, so a test runs it instead of waiting for it. */
+const holdAutosave = () => {
+  const originalTimeout = browser.setTimeout.bind(browser);
+  const scheduled: Array<() => void> = [];
+  const timeout = spyOn(browser, 'setTimeout').mockImplementation((callback, delay, ...args) => {
+    if (delay !== 400) return originalTimeout(callback, delay, ...args);
+    scheduled.push(() => callback(...args));
+    const handle = originalTimeout(() => undefined, 0);
+    browser.clearTimeout(handle);
+    return handle;
+  });
+  return {
+    scheduled,
+    run: () => act(async () => {
+      const save = scheduled.at(-1);
+      if (!save) throw new Error('Autosave was not scheduled');
+      save();
+    }),
+    restore: () => timeout.mockRestore(),
   };
 };
 const mount = async () => {
@@ -177,7 +215,11 @@ beforeEach(() => {
   readContext = async () => Response.json(serverContext);
   reads = 0;
   noteWrites.length = 0;
+  noteSaveFailures = 0;
+  noteSaveGate = Promise.resolve();
   todoWrites.length = 0;
+  noteCreateGate = Promise.resolve();
+  noteCreateFails = false;
   Object.defineProperty(browser.document, 'visibilityState', { value: 'visible', configurable: true });
   Object.defineProperty(browser.navigator, 'onLine', { value: true, configurable: true });
   useProjectContextStore.getState().reset();
@@ -287,6 +329,86 @@ test('peer refreshes do not postpone the local note autosave', async () => {
     await announce();
   }
   expect(noteWrites).toEqual([JSON.stringify({ body: 'Local autosave draft' })]);
+});
+
+test('note autosave keeps whitespace in the editor and accepts later peer changes', async () => {
+  serverContext = { ...serverContext, notes: [peerNote] };
+  await mount();
+  const editor = await openNoteEditor();
+  const autosave = holdAutosave();
+  try {
+    await editor.type('  Local draft \n');
+    expect(noteWrites).toEqual([]);
+    await autosave.run();
+  } finally {
+    autosave.restore();
+  }
+  expect(noteWrites).toEqual([JSON.stringify({ body: 'Local draft' })]);
+  expect(editor.text()).toBe('  Local draft \n');
+
+  serverContext = { ...serverContext, notes: [{ ...peerNote, body: 'Peer replacement', updatedAt: 3 }] };
+  await announce();
+  expect(editor.text()).toBe('Peer replacement');
+});
+
+test('a failed note autosave keeps the typed text and saves it when the editor loses focus', async () => {
+  serverContext = { ...serverContext, notes: [peerNote] };
+  await mount();
+  const editor = await openNoteEditor();
+  noteSaveFailures = 1;
+  let release = () => {};
+  noteSaveGate = new Promise((resolve) => { release = resolve; });
+  const autosave = holdAutosave();
+  try {
+    await editor.type('Peer note and more');
+    await autosave.run();
+    await act(async () => release());
+    await settle();
+    expect(useProjectContextStore.getState().getEntry(project).notes[0].body).toBe('Peer note');
+    expect(editor.text()).toBe('Peer note and more');
+    expect(autosave.scheduled).toHaveLength(1);
+    expect(noteWrites).toHaveLength(1);
+  } finally {
+    autosave.restore();
+  }
+
+  await editor.blur();
+  await settle();
+  expect(serverContext.notes[0].body).toBe('Peer note and more');
+  expect(editor.text()).toBe('Peer note and more');
+});
+
+test('a failed early save does not mark a later save of the same text as unsaved', async () => {
+  serverContext = { ...serverContext, notes: [peerNote] };
+  await mount();
+  const editor = await openNoteEditor();
+  noteSaveFailures = 1;
+  let release = () => {};
+  noteSaveGate = new Promise((resolve) => { release = resolve; });
+  const autosave = holdAutosave();
+  try {
+    await editor.type('Peer note A');
+    await autosave.run();
+    await editor.type('Peer note B');
+    await autosave.run();
+    await editor.type('Peer note A');
+    await autosave.run();
+    await act(async () => release());
+    await settle();
+  } finally {
+    autosave.restore();
+  }
+  expect(noteWrites).toHaveLength(3);
+  expect(serverContext.notes[0].body).toBe('Peer note A');
+  expect(editor.text()).toBe('Peer note A');
+
+  await editor.blur();
+  await settle();
+  expect(noteWrites).toHaveLength(3);
+
+  serverContext = { ...serverContext, notes: [{ ...peerNote, body: 'Peer replacement', updatedAt: 3 }] };
+  await announce();
+  expect(editor.text()).toBe('Peer replacement');
 });
 
 test('hidden panels stop refreshing and re-read when they become visible again', async () => {
@@ -413,4 +535,81 @@ test('going back from an open note returns to where the list was', async () => {
 
   expect(scroller.scrollTop).toBe(120);
   expect(browser.document.activeElement?.getAttribute('data-knowledge-entry-id')).toBe('second-note');
+});
+
+/** The add field of the open section. */
+const field = () => {
+  const element = host.querySelector<HTMLTextAreaElement>('textarea');
+  if (!element) throw new Error('Add field missing');
+  return element;
+};
+const type = (text: string) => act(async () => {
+  const element = browser.document.querySelector('textarea');
+  const setter = Object.getOwnPropertyDescriptor(browser.HTMLTextAreaElement.prototype, 'value')?.set;
+  if (!element || !setter) throw new Error('Add field missing');
+  setter.call(element, text);
+  element.dispatchEvent(new browser.Event('input', { bubbles: true }));
+});
+const openTab = async (label: string) => {
+  const tab = Array.from(host.querySelectorAll<HTMLButtonElement>('nav button'))
+    .find(button => button.textContent?.startsWith(label));
+  if (!tab) throw new Error(`${label} tab missing`);
+  await act(async () => tab.click());
+};
+
+test('a new note keeps its unsaved text per project through a tab switch and a remount, until it is added', async () => {
+  await mount();
+  await type('Half-written note');
+  await openTab('Todo');
+  await type('Half-written todo');
+  await openTab('Notes');
+  expect(field().value).toBe('Half-written note');
+
+  // Another project has its own, empty field; the first keeps its text.
+  const other = { id: 'other', path: '/fixture/other' };
+  await render(true, other);
+  expect(field().value).toBe('');
+  await render();
+  expect(field().value).toBe('Half-written note');
+
+  // A remount stands for a reload: the text comes back from storage.
+  await act(async () => root?.unmount());
+  root = createRoot(host);
+  await render();
+  expect(field().value).toBe('Half-written note');
+  await openTab('Todo');
+  expect(field().value).toBe('Half-written todo');
+  await openTab('Notes');
+
+  const send = host.querySelector<HTMLButtonElement>('button[aria-label="Add note"]');
+  if (!send) throw new Error('Send button missing');
+  await act(async () => send.click());
+  await settle();
+  expect(serverContext.notes.map(note => note.body)).toEqual(['Half-written note']);
+  expect(field().value).toBe('');
+
+  await act(async () => root?.unmount());
+  root = createRoot(host);
+  await render();
+  expect(field().value).toBe('');
+});
+
+test('a failed add puts the text back into its own project, not the one open meanwhile', async () => {
+  await mount();
+  await type('Note for this project');
+  let release = () => {};
+  noteCreateGate = new Promise((resolve) => { release = resolve; });
+  noteCreateFails = true;
+  const send = host.querySelector<HTMLButtonElement>('button[aria-label="Add note"]');
+  if (!send) throw new Error('Send button missing');
+  await act(async () => send.click());
+  expect(field().value).toBe('');
+
+  await render(true, { id: 'other', path: '/fixture/other' });
+  await act(async () => { release(); await new Promise(resolve => setTimeout(resolve, 0)); });
+  await settle();
+  expect(field().value).toBe('');
+
+  await render();
+  expect(field().value).toBe('Note for this project');
 });

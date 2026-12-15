@@ -1,27 +1,79 @@
 import { describe, expect, test } from 'bun:test';
 import type { SessionSidebarActivityKey, SessionSidebarRow } from './sessionSidebarRowModel';
-import { boundaryClipKeyframes, findSessionSidebarDisclosure } from './sessionSidebarDisclosure';
+import { findSessionSidebarDisclosure } from './sessionSidebarDisclosure';
 
-const header = (activityKey: SessionSidebarActivityKey, collapsed: boolean, forceExpanded = false): SessionSidebarRow => ({
+const header = (activityKey: SessionSidebarActivityKey, collapsed: boolean): SessionSidebarRow => ({
   kind: 'activity-header',
   key: `activity:${activityKey}`,
   estimateSize: 28,
   activityKey,
   collapsed,
-  forceExpanded,
 });
 
 const child = (key: string): SessionSidebarRow => ({
   kind: 'show-control',
   key,
   estimateSize: 20,
-  control: 'more',
+  more: true,
+  fewer: false,
+  hiddenNodes: [],
   containerKey: key,
   currentCount: 7,
+  requestedCount: 7,
   increment: 7,
 });
 
+// SAFETY: the disclosure reads only a row's kind, key and expansion fields.
+const sessionRow = (key: string, expanded?: boolean): SessionSidebarRow => ({
+  kind: 'session',
+  key,
+  estimateSize: 34,
+  expanded,
+} as SessionSidebarRow);
+
+const day = (key: string): SessionSidebarRow => ({ kind: 'date-header', key, estimateSize: 24, day: null, detailed: false });
+
 describe('findSessionSidebarDisclosure', () => {
+  test('a session opened under a day heading animates only its subsessions, up to the next day', () => {
+    const previous = [header('timeline', false), day('today'), sessionRow('s1', false), day('yesterday'), sessionRow('s2')];
+    const next = [header('timeline', false), day('today'), sessionRow('s1', true), child('s1-a'), day('yesterday'), sessionRow('s2')];
+
+    expect(findSessionSidebarDisclosure(previous, next)).toEqual({
+      opened: true,
+      previousHeaderIndex: 2,
+      nextHeaderIndex: 2,
+      blockStart: 3,
+      blockEnd: 4,
+    });
+  });
+
+  test('closing the list by time folds its day headings with its rows', () => {
+    const previous = [header('timeline', false), day('today'), sessionRow('s1'), day('yesterday'), sessionRow('s2')];
+    const next = [header('timeline', true)];
+
+    expect(findSessionSidebarDisclosure(previous, next)).toEqual({
+      opened: false,
+      previousHeaderIndex: 0,
+      nextHeaderIndex: 0,
+      blockStart: 1,
+      blockEnd: 5,
+    });
+    expect(findSessionSidebarDisclosure(next, previous)).toMatchObject({ opened: true, blockStart: 1, blockEnd: 5 });
+  });
+
+  test('finds the subsessions a session row opened, so they animate as a header\'s rows do', () => {
+    const previous = [sessionRow('s1', false), sessionRow('s2')];
+    const next = [sessionRow('s1', true), child('s1-a'), child('s1-b'), sessionRow('s2')];
+
+    expect(findSessionSidebarDisclosure(previous, next)).toEqual({
+      opened: true,
+      previousHeaderIndex: 0,
+      nextHeaderIndex: 0,
+      blockStart: 1,
+      blockEnd: 3,
+    });
+  });
+
   test('finds the rows a header opened', () => {
     const previous = [header('chats', true), header('work', false), child('w1')];
     const next = [header('chats', false), child('c1'), child('c2'), header('work', false), child('w1')];
@@ -55,9 +107,9 @@ describe('findSessionSidebarDisclosure', () => {
     expect(findSessionSidebarDisclosure(previous, next)).toBeNull();
   });
 
-  test('ignores headers search holds open', () => {
-    const previous = [header('chats', true), header('work', false)];
-    const next = [header('chats', false, true), child('c1'), header('work', false, true)];
+  test('ignores a search replacing the headers with its results', () => {
+    const previous = [header('chats', true), header('work', false), child('w1')];
+    const next: SessionSidebarRow[] = [{ kind: 'search-archived-caption', key: 'search:archived', estimateSize: 34 }, { kind: 'search-more', key: 'search:archived:page', estimateSize: 36, section: 'archived' }];
 
     expect(findSessionSidebarDisclosure(previous, next)).toBeNull();
   });
@@ -81,26 +133,5 @@ describe('findSessionSidebarDisclosure', () => {
     const next = [header('chats', false), child('c1'), child('c2')];
 
     expect(findSessionSidebarDisclosure(previous, next)).toBeNull();
-  });
-});
-
-describe('boundaryClipKeyframes', () => {
-  test('reveals a row as the boundary passes over it', () => {
-    // A 20px row at 40, under a boundary moving 20 → 100.
-    expect(boundaryClipKeyframes(40, 20, 20, 100)).toEqual([
-      { offset: 0, clipPath: 'inset(0 0 20px 0)' },
-      { offset: 0.25, clipPath: 'inset(0 0 20px 0)' },
-      { offset: 0.5, clipPath: 'inset(0 0 0px 0)' },
-      { offset: 1, clipPath: 'inset(0 0 0px 0)' },
-    ]);
-  });
-
-  test('hides a row as the boundary rises over it', () => {
-    expect(boundaryClipKeyframes(40, 20, 100, 20)).toEqual([
-      { offset: 0, clipPath: 'inset(0 0 0px 0)' },
-      { offset: 0.5, clipPath: 'inset(0 0 0px 0)' },
-      { offset: 0.75, clipPath: 'inset(0 0 20px 0)' },
-      { offset: 1, clipPath: 'inset(0 0 20px 0)' },
-    ]);
   });
 });

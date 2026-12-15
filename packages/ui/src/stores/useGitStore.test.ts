@@ -1,20 +1,24 @@
 import { beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import type { GitStatus } from '@/lib/api/types';
 import { useGitStore } from './useGitStore';
+import { selectNestedRepos, selectNestedReposCompleteness } from './nestedRepoDiscovery';
+import type { GitDirectoriesListing } from '@/lib/gitDirectories';
 import { getRuntimeKey } from '@/lib/runtime-switch';
+import { getDeferredSafeStorage, getSafeStorage } from '@/stores/utils/safeStorage';
 import { notifyGitStatusInvalidated } from '@/lib/gitStatusInvalidation';
+import { GitRepositoryUnreadableError } from '@/lib/gitRepositoryUnreadable';
 import { clearWorktreeBootstrapState, markWorktreeBootstrapPending } from '@/lib/worktrees/worktreeBootstrap';
 
 // The real transport has no server in tests and fails as a generic error.
 // Tests that exercise other failure modes swap this implementation; the
 // default keeps every pre-existing expectation (generic failure → null).
-const listGitDirectoriesControl: { impl: (root: string) => Promise<string[]> } = {
+const listGitDirectoriesControl: { impl: (root: string) => Promise<GitDirectoriesListing> } = {
   impl: async () => {
     throw new Error('network unavailable');
   },
 };
 class TestGitDirectoriesUnsupportedError extends Error {}
-mock.module('@/lib/gitApiHttp', () => ({
+mock.module('@/lib/gitDirectories', () => ({
   GitDirectoriesUnsupportedError: TestGitDirectoriesUnsupportedError,
   listGitDirectories: (root: string) => listGitDirectoriesControl.impl(root),
 }));
@@ -50,7 +54,9 @@ const createStatus = (diffStats?: GitStatus['diffStats'], files: GitStatus['file
 
 const createDirectoryState = (status: GitStatus): DirectoryGitState => ({
   isGitRepo: true,
+  repoUnreadable: null,
   status,
+  linesOwed: false,
   branches: null,
   log: null,
   identity: null,
@@ -63,6 +69,7 @@ const createDirectoryState = (status: GitStatus): DirectoryGitState => ({
   lastBranchesFetch: 0,
   lastIdentityFetch: 0,
   logMaxCount: 25,
+  askedRemoteOnlyBranches: [],
   isLoadingStatus: false,
   isLoadingLog: false,
   isLoadingBranches: false,
@@ -91,6 +98,81 @@ describe('useGitStore', () => {
     useGitStore.getState().resetForRuntimeSwitch(getRuntimeKey());
   });
 
+  test('a light read keeps what only a full read knows about a branch without upstream', async () => {
+    const full: GitStatus = { ...createStatus({ staged: {}, working: {} }), current: 'feature', ahead: 4, aheadBase: 'origin/main' };
+    const light = (current: string): GitStatus => ({ ...createStatus(), current, ahead: 0, aheadBase: null });
+    let answer = full;
+    const git = createGitApi(async () => answer);
+    const read = async (options?: { mode: 'light' }) => {
+      await useGitStore.getState().fetchStatus('/repo', git, { force: true, ...options });
+      return useGitStore.getState().getDirectoryState('/repo')?.status;
+    };
+
+    const fromFull = await read();
+    expect(fromFull).toMatchObject({ ahead: 4, aheadBase: 'origin/main' });
+
+    // The same branch, read light: the server reports no commits ahead because
+    // it did not count them.
+    answer = light('feature');
+    expect(await read({ mode: 'light' })).toBe(fromFull);
+
+    // Another branch: the count belonged to `feature`.
+    answer = light('other');
+    expect(await read({ mode: 'light' })).toMatchObject({ current: 'other', ahead: 0, aheadBase: null });
+
+    // A branch with an upstream is counted in a light read too.
+    answer = full;
+    await read();
+    answer = { ...light('feature'), tracking: 'origin/feature', ahead: 1 };
+    expect(await read({ mode: 'light' })).toMatchObject({ tracking: 'origin/feature', ahead: 1, aheadBase: null });
+
+    // A detached HEAD is called `HEAD` at every commit, so its count is never kept.
+    answer = { ...full, current: 'HEAD', ahead: 2 };
+    await read();
+    answer = light('HEAD');
+    expect(await read({ mode: 'light' })).toMatchObject({ current: 'HEAD', ahead: 0, aheadBase: null });
+  });
+
+  test('a full read that carries no line counts still updates a branch without upstream', async () => {
+    const uncounted = (ahead: number): GitStatus => ({ ...createStatus(), current: 'feature', ahead, aheadBase: 'origin/main' });
+    let answer = uncounted(4);
+    const git = createGitApi(async () => answer);
+    const read = async () => {
+      await useGitStore.getState().fetchStatus('/repo', git, { force: true });
+      return useGitStore.getState().getDirectoryState('/repo');
+    };
+
+    expect((await read())?.status).toMatchObject({ ahead: 4 });
+    answer = uncounted(5);
+    expect(await read()).toMatchObject({ status: { ahead: 5 }, linesOwed: false });
+  });
+
+  test('the first line counts of a repository read light before are no change to its files, and later counts are', async () => {
+    const files: GitStatus['files'] = [{ path: 'src/a.ts', index: ' ', working_dir: 'M' }];
+    const counted = (insertions: number): GitStatus => createStatus({ staged: {}, working: { 'src/a.ts': { insertions, deletions: 0 } } }, files);
+    let answer = createStatus(undefined, files);
+    const git = createGitApi(async () => answer);
+    const read = async (options?: { mode: 'light' }) => {
+      await useGitStore.getState().fetchStatus('/repo', git, { force: true, ...options });
+      return useGitStore.getState().getDirectoryState('/repo');
+    };
+    const cached = () => useGitStore.getState().getDiff('/repo', 'src/a.ts') !== null;
+
+    expect(await read({ mode: 'light' })).toMatchObject({ linesOwed: true });
+    useGitStore.getState().setDiff('/repo', 'src/a.ts', { original: 'a\n', modified: 'b\n', submodule: null });
+    const before = useGitStore.getState().getDirectoryState('/repo')?.lastStatusChange;
+
+    answer = counted(1);
+    const first = await read();
+    expect(first).toMatchObject({ linesOwed: false, status: { diffStats: { working: { 'src/a.ts': { insertions: 1 } } } } });
+    expect(first?.lastStatusChange).toBe(before);
+    expect(cached()).toBe(true);
+
+    answer = counted(2);
+    await read();
+    expect(cached()).toBe(false);
+  });
+
   test('recheckRepository re-probes a directory whose non-repository answer is still fresh', async () => {
     let isRepository = false;
     const git: GitAPI = {
@@ -115,13 +197,58 @@ describe('useGitStore', () => {
     expect(useGitStore.getState().getDirectoryState('/repo')?.isGitRepo).toBe(false);
   });
 
+  test("keeps Git's message for a directory Git could not read, and clears it once Git answers", async () => {
+    const message = "fatal: detected dubious ownership in repository at '/repo'";
+    let unreadable = true;
+    const git: GitAPI = {
+      ...createGitApi(async () => createStatus()),
+      checkIsGitRepository: async () => {
+        if (unreadable) throw new GitRepositoryUnreadableError(message);
+        return true;
+      },
+    };
+    await useGitStore.getState().fetchStatus('/repo', git);
+    expect(useGitStore.getState().getDirectoryState('/repo')).toMatchObject({ isGitRepo: null, repoUnreadable: message, isLoadingStatus: false });
+
+    unreadable = false;
+    expect(await useGitStore.getState().recheckRepository('/repo', git)).toBe(true);
+    expect(useGitStore.getState().getDirectoryState('/repo')).toMatchObject({ isGitRepo: true, repoUnreadable: null });
+  });
+
+  test('says Git could not read a repository known from a cache that has no status yet', async () => {
+    useGitStore.setState({
+      directories: new Map([['/repo', { ...createDirectoryState(createStatus()), status: null }]]),
+      activeDirectory: '/repo',
+    });
+    const git = createGitApi(async () => {
+      throw new GitRepositoryUnreadableError('fatal: detected dubious ownership');
+    });
+    await useGitStore.getState().fetchStatus('/repo', git, { force: true });
+    expect(useGitStore.getState().getDirectoryState('/repo')).toMatchObject({ isGitRepo: null, repoUnreadable: 'fatal: detected dubious ownership' });
+  });
+
+  test('keeps a repository on screen through one read Git could not answer', async () => {
+    setDirectoryStatus(createStatus());
+    const git = createGitApi(async () => {
+      throw new GitRepositoryUnreadableError('Git did not answer within 30 seconds.');
+    });
+    await useGitStore.getState().fetchStatus('/repo', git, { force: true });
+    expect(useGitStore.getState().getDirectoryState('/repo')).toMatchObject({ isGitRepo: true, repoUnreadable: null, status: { current: 'main' } });
+
+    // The next read in a row says what Git said instead of showing stale files.
+    await useGitStore.getState().fetchStatus('/repo', git, { force: true });
+    expect(useGitStore.getState().getDirectoryState('/repo')).toMatchObject({
+      isGitRepo: null, repoUnreadable: 'Git did not answer within 30 seconds.', status: null,
+    });
+  });
+
   test('keeps timed-out diff requests inside the concurrency limit until they settle', async () => {
     const paths = ['one.ts', 'two.ts', 'three.ts', 'four.ts'];
     setDirectoryStatus(createStatus({ staged: {}, working: {} }, paths.map((path) => ({ path, index: ' ', working_dir: 'M' }))));
-    const pending: Array<{ path: string; request: Deferred<Awaited<ReturnType<GitAPI['getGitFileDiff']>>> }> = [];
+    const pending: Array<{ path: string; request: Deferred<Awaited<ReturnType<NonNullable<GitAPI['getGitFileDiff']>>>> }> = [];
     const git = createGitApi(async () => createStatus());
     git.getGitFileDiff = (_directory, { path }) => {
-      const request = createDeferred<Awaited<ReturnType<GitAPI['getGitFileDiff']>>>();
+      const request = createDeferred<Awaited<ReturnType<NonNullable<GitAPI['getGitFileDiff']>>>>();
       pending.push({ path, request });
       return request.promise;
     };
@@ -155,7 +282,7 @@ describe('useGitStore', () => {
       directories: new Map(directories.map((directory) => [directory, createDirectoryState(status)])),
     });
     populate();
-    const request = createDeferred<Awaited<ReturnType<GitAPI['getGitFileDiff']>>>();
+    const request = createDeferred<Awaited<ReturnType<NonNullable<GitAPI['getGitFileDiff']>>>>();
     const calls: string[] = [];
     const git = createGitApi(async () => status);
     git.getGitFileDiff = (directory) => {
@@ -203,7 +330,7 @@ describe('useGitStore', () => {
   test('a duplicate diff demand does not discard the first batch or leave failure slots occupied', async () => {
     const paths = ['one.ts', 'two.ts', 'three.ts'];
     setDirectoryStatus(createStatus({ staged: {}, working: {} }, paths.map((path) => ({ path, index: ' ', working_dir: 'M' }))));
-    const request = createDeferred<Awaited<ReturnType<GitAPI['getGitFileDiff']>>>();
+    const request = createDeferred<Awaited<ReturnType<NonNullable<GitAPI['getGitFileDiff']>>>>();
     const git = createGitApi(async () => createStatus());
     let calls = 0;
     git.getGitFileDiff = async (_directory, { path }) => {
@@ -520,6 +647,116 @@ describe('useGitStore', () => {
     expect(useGitStore.getState().getDirectoryState('/repo')?.branches?.current).toBe('new');
   });
 
+  test('persists local branches per directory and seeds them back after a reload', async () => {
+    const runtime = getRuntimeKey();
+    const storage = getDeferredSafeStorage();
+    storage.setItem('oc.gitBranchCache.v2', JSON.stringify({ version: 2, legacyClaimed: true, runtimes: {} }));
+    const detail = { current: false, name: '', commit: '', label: '' };
+    const answers = new Map([
+      ['/repo', ['main', 'feature', 'remotes/origin/main', 'remotes/origin/feature']],
+      ['/other', ['trunk', 'remotes/origin/trunk']],
+    ]);
+    const git = {
+      ...createGitApi(async () => createStatus()),
+      getGitBranches: async (directory: string) => {
+        const all = answers.get(directory) ?? [];
+        return {
+          all,
+          current: all[0] ?? '',
+          branches: Object.fromEntries(all.map((name) => [name, detail])),
+          defaultBranches: { origin: 'main' },
+        };
+      },
+    };
+
+    await useGitStore.getState().fetchBranches('/repo', git);
+    // The store keeps the live answer, remotes included.
+    expect(useGitStore.getState().getDirectoryState('/repo')?.branches?.all).toContain('remotes/origin/main');
+    const repoEntryKey = `oc.gitBranchCache.v3:${JSON.stringify([runtime, '/repo'])}`;
+    const repoEntry = storage.getItem(repoEntryKey);
+
+    // A write for another directory leaves the first directory's entry untouched.
+    await useGitStore.getState().fetchBranches('/other', git);
+    expect(storage.getItem(repoEntryKey)).toBe(repoEntry);
+    expect(storage.getItem('oc.gitBranchCache.v2')).toBeNull();
+
+    useGitStore.getState().resetForRuntimeSwitch(runtime);
+    const seeded = useGitStore.getState().getDirectoryState('/repo');
+    expect(seeded?.isGitRepo).toBe(true);
+    expect(seeded?.lastBranchesFetch).toBe(0);
+    expect(seeded?.branches?.all).toEqual(['main', 'feature']);
+    expect(Object.keys(seeded?.branches?.branches ?? {})).toEqual(['main', 'feature']);
+    expect(seeded?.branches?.current).toBe('main');
+    expect(seeded?.branches?.defaultBranches).toEqual({ origin: 'main' });
+    expect(useGitStore.getState().getDirectoryState('/other')?.branches?.all).toEqual(['trunk']);
+
+    // An entry whose index write never persisted is removed on the next seed.
+    const orphanKey = `oc.gitBranchCache.v3:${JSON.stringify([runtime, '/orphan'])}`;
+    // Written durably, past the deferred layer, as a flushed entry would be.
+    getSafeStorage().setItem(orphanKey, JSON.stringify({ all: ['main'], current: 'main', branches: {} }));
+    useGitStore.getState().resetForRuntimeSwitch(runtime);
+    expect(storage.getItem(orphanKey)).toBeNull();
+    expect(useGitStore.getState().getDirectoryState('/orphan')).toBeNull();
+    expect(storage.getItem(repoEntryKey)).toBe(repoEntry);
+  });
+
+  test('asks the remotes only for an explicit live request, and a later local refresh keeps what they reported', async () => {
+    const asked: Array<string | undefined> = [];
+    const git = {
+      ...createGitApi(async () => createStatus()),
+      getGitBranches: async (_directory: string, options?: { remote?: 'local' | 'live' }) => {
+        asked.push(options?.remote);
+        const detail = { current: false, name: '', commit: '', label: '' };
+        const local = ['main', 'remotes/origin/main'];
+        return {
+          all: options?.remote === 'live' ? [...local, 'remotes/origin/teammate'] : local,
+          current: 'main',
+          branches: { main: detail, 'remotes/origin/main': detail },
+        };
+      },
+    };
+
+    await useGitStore.getState().fetchBranches('/repo', git);
+    expect(useGitStore.getState().getDirectoryState('/repo')?.branches?.all).not.toContain('remotes/origin/teammate');
+
+    await useGitStore.getState().fetchBranches('/repo', git, { remote: 'live' });
+    await useGitStore.getState().fetchBranches('/repo', git);
+
+    expect(asked).toEqual(['local', 'live', 'local']);
+    expect(useGitStore.getState().getDirectoryState('/repo')?.branches?.all).toContain('remotes/origin/teammate');
+  });
+
+  test('a live answer outrun by a local refresh still adds what the remotes reported', async () => {
+    const live = createDeferred<Awaited<ReturnType<GitAPI['getGitBranches']>>>();
+    const git = {
+      ...createGitApi(async () => createStatus()),
+      getGitBranches: async (_directory: string, options?: { remote?: 'local' | 'live' }) => (
+        options?.remote === 'live' ? live.promise : { all: ['main', 'created-meanwhile'], current: 'main', branches: {} }
+      ),
+    };
+
+    const request = useGitStore.getState().fetchBranches('/repo', git, { remote: 'live' });
+    await useGitStore.getState().fetchBranches('/repo', git);
+    live.resolve({ all: ['main', 'remotes/origin/teammate'], current: 'main', branches: {} });
+    await request;
+
+    expect(useGitStore.getState().getDirectoryState('/repo')?.branches?.all).toEqual(['main', 'created-meanwhile', 'remotes/origin/teammate']);
+    await useGitStore.getState().fetchBranches('/repo', git);
+    expect(useGitStore.getState().getDirectoryState('/repo')?.branches?.all).toContain('remotes/origin/teammate');
+  });
+
+  test('reports a live request only while it runs', async () => {
+    const live = createDeferred<Awaited<ReturnType<GitAPI['getGitBranches']>>>();
+    const git = { ...createGitApi(async () => createStatus()), getGitBranches: () => live.promise };
+
+    const request = useGitStore.getState().fetchBranches('/repo', git, { remote: 'live' });
+    expect(useGitStore.getState().isAskingRemotes('/repo')).toBe(true);
+    live.resolve({ all: ['main'], current: 'main', branches: {} });
+    await request;
+
+    expect(useGitStore.getState().isAskingRemotes('/repo')).toBe(false);
+  });
+
   test('optimistically stages modified files and preserves untouched file references', () => {
     const target = { path: 'src/index.ts', index: ' ', working_dir: 'M' };
     const untouched = { path: 'README.md', index: ' ', working_dir: 'M' };
@@ -736,12 +973,46 @@ describe('useGitStore nested repository discovery', () => {
     expect(useGitStore.getState().nestedRepoSelection.get('/root-a')).toBe('/root-a/repo-one');
   });
 
+  test('legacy selections cannot become explicit picks after upgrade', () => {
+    const runtime = getRuntimeKey();
+    const storage = getDeferredSafeStorage();
+    storage.setItem('oc.gitNestedRepoSelection.v1', JSON.stringify({
+      version: 1,
+      runtimes: { [runtime]: { updatedAt: Date.now(), roots: { '/legacy': '/legacy/child' } } },
+    }));
+    useGitStore.getState().resetForRuntimeSwitch(runtime);
+    expect(useGitStore.getState().nestedRepoSelection.has('/legacy')).toBe(false);
+    useGitStore.getState().selectNestedRepo('/explicit-new', '/explicit-new/child');
+    useGitStore.getState().resetForRuntimeSwitch(runtime);
+    expect(useGitStore.getState().nestedRepoSelection.get('/explicit-new')).toBe('/explicit-new/child');
+    expect(useGitStore.getState().nestedRepoSelection.has('/legacy')).toBe(false);
+  });
+
   test('keeps selections isolated per root', () => {
     useGitStore.getState().selectNestedRepo('/root-a', '/root-a/one');
     useGitStore.getState().selectNestedRepo('/root-b', '/root-b/two');
 
     expect(useGitStore.getState().nestedRepoSelection.get('/root-a')).toBe('/root-a/one');
     expect(useGitStore.getState().nestedRepoSelection.get('/root-b')).toBe('/root-b/two');
+  });
+
+  test('persisting another root never saves automatic selections', () => {
+    const store = useGitStore.getState();
+    store.selectNestedRepo('/automatic', '/automatic/child', { persist: false });
+    store.selectNestedRepo('/explicit', '/explicit/child');
+    store.resetForRuntimeSwitch(getRuntimeKey());
+    expect(useGitStore.getState().nestedRepoSelection.has('/automatic')).toBe(false);
+    expect(useGitStore.getState().nestedRepoSelection.get('/explicit')).toBe('/explicit/child');
+  });
+
+  test('clearing another root never saves automatic selections', () => {
+    const store = useGitStore.getState();
+    store.selectNestedRepo('/cleared', '/cleared/child');
+    store.selectNestedRepo('/automatic-clear', '/automatic-clear/child', { persist: false });
+    store.clearNestedRepoSelection('/cleared');
+    store.resetForRuntimeSwitch(getRuntimeKey());
+    expect(useGitStore.getState().nestedRepoSelection.has('/automatic-clear')).toBe(false);
+    expect(useGitStore.getState().nestedRepoSelection.has('/cleared')).toBe(false);
   });
 
   test('clears only the given root selection', () => {
@@ -780,7 +1051,7 @@ describe('useGitStore nested repository discovery', () => {
 
   test('runtime switch does not leak selections or discovery across runtimes', () => {
     useGitStore.getState().selectNestedRepo('/root-a', '/root-a/one');
-    useGitStore.setState({ nestedReposByRoot: new Map([['/root-a', ['/root-a/one']]]) });
+    useGitStore.setState({ nestedReposByRoot: new Map([['/root-a', { repositories: ['/root-a/one'], completeness: 'complete' as const }]]) });
 
     useGitStore.getState().resetForRuntimeSwitch('runtime-b');
 
@@ -789,12 +1060,20 @@ describe('useGitStore nested repository discovery', () => {
   });
 
   test('discards an in-flight discovery result when the runtime switches', async () => {
+    // The old runtime answers with a list after the switch: neither the list
+    // nor its completeness may land in the new runtime's state.
+    const answer = createDeferred<GitDirectoriesListing>();
+    listGitDirectoriesControl.impl = () => answer.promise;
     const stale = useGitStore.getState().ensureNestedRepos('/root-a');
     useGitStore.getState().resetForRuntimeSwitch('runtime-b');
+    answer.resolve({ repositories: ['/root-a/one'], completeness: 'incomplete' });
     await stale;
 
     // The old runtime's late completion must not repopulate the cleared map.
     expect(useGitStore.getState().nestedReposByRoot.has('/root-a')).toBe(false);
+    listGitDirectoriesControl.impl = async () => {
+      throw new Error('network unavailable');
+    };
 
     // Discovery started under the new runtime still commits normally.
     await useGitStore.getState().ensureNestedRepos('/root-a');
@@ -817,16 +1096,47 @@ describe('useGitStore nested repository discovery', () => {
     expect(useGitStore.getState().nestedReposByRoot.get('/root-a')).toBe('unsupported');
   });
 
-  test('unsupported does not clobber a previous successful discovery', async () => {
-    listGitDirectoriesControl.impl = async () => ['/root-a/one'];
-    await useGitStore.getState().ensureNestedRepos('/root-a');
+  test('stores the list together with whether the walk was complete', async () => {
+    for (const completeness of ['complete', 'incomplete', 'unknown'] as const) {
+      listGitDirectoriesControl.impl = async () => ({ repositories: ['/root-a/one'], completeness });
+      await useGitStore.getState().ensureNestedRepos('/root-a', { force: true });
 
+      const state = useGitStore.getState();
+      expect(selectNestedRepos(state, '/root-a')).toEqual(['/root-a/one']);
+      expect(selectNestedReposCompleteness(state, '/root-a')).toBe(completeness);
+    }
+  });
+
+  test('a failed or unsupported discovery has no completeness', async () => {
+    await useGitStore.getState().ensureNestedRepos('/root-a');
     listGitDirectoriesControl.impl = async () => {
       throw new TestGitDirectoriesUnsupportedError();
     };
-    await useGitStore.getState().ensureNestedRepos('/root-a', { force: true });
+    await useGitStore.getState().ensureNestedRepos('/root-b');
 
-    expect(useGitStore.getState().nestedReposByRoot.get('/root-a')).toEqual(['/root-a/one']);
+    const state = useGitStore.getState();
+    expect(selectNestedRepos(state, '/root-a')).toBeNull();
+    expect(selectNestedRepos(state, '/root-b')).toBe('unsupported');
+    for (const root of ['/root-a', '/root-b', '/never-asked']) {
+      expect(selectNestedReposCompleteness(state, root)).toBeNull();
+    }
+  });
+
+  test('a forced refresh that fails keeps the previous list and its completeness', async () => {
+    const previous = { repositories: ['/root-a/one'], completeness: 'incomplete' as const };
+    listGitDirectoriesControl.impl = async () => previous;
+    await useGitStore.getState().ensureNestedRepos('/root-a');
+
+    for (const failure of [new Error('network unavailable'), new TestGitDirectoriesUnsupportedError()]) {
+      listGitDirectoriesControl.impl = async () => {
+        throw failure;
+      };
+      await useGitStore.getState().ensureNestedRepos('/root-a', { force: true });
+
+      const state = useGitStore.getState();
+      expect(selectNestedRepos(state, '/root-a')).toEqual(previous.repositories);
+      expect(selectNestedReposCompleteness(state, '/root-a')).toBe('incomplete');
+    }
   });
 
   test('dedupes concurrent discovery runs for the same root', async () => {

@@ -1,14 +1,8 @@
-// Host work the desktop shell hands to the main window: redeeming a pairing
-// link the user confirmed in the shell's prompt, and activating a host that
-// has a relay leg. Both need the E2EE relay client, which lives here. Pairing
-// goes through the same importDesktopHostPairing as Import Link in Settings, so
-// a link whose only reachable leg is the relay pairs over the tunnel and the
-// saved host keeps both its direct and relay legs. Activation probes the direct
-// address first and falls back to the tunnel, like the host switcher.
 
 import { takePendingDesktopHostActions } from '@/lib/desktop';
 import { runtimeKeyForDesktopHost } from '@/lib/desktopCurrentHost';
-import { desktopHostsGet, desktopHostsSet, getDesktopHostApiUrl, importDesktopHostPairing, normalizeHostUrl } from '@/lib/desktopHosts';
+import { machineRefusalCodeSchema, type AccountMachine, type MachineConnectOutcome, type MachineGrant } from '@/lib/account/machines';
+import { desktopHostsGet, desktopHostsSet, getDesktopHostApiUrl, importDesktopHostFromAccount, importDesktopHostPairing, normalizeHostUrl, type DesktopHost, type DesktopHostImport } from '@/lib/desktopHosts';
 import { restoreDesktopRelayRuntime } from '@/lib/desktopRelayRestore';
 import { switchRuntimeEndpoint } from '@/lib/runtime-switch';
 
@@ -20,7 +14,7 @@ const failureOf = (message: string): HostActionFailure => {
   return 'failed';
 };
 
-const activateHost = async (hostId: string, options?: { reconnectActive?: boolean }): Promise<void> => {
+export const activateDesktopHost = async (hostId: string, options?: { reconnectActive?: boolean }): Promise<void> => {
   const host = (await desktopHostsGet()).hosts.find((entry) => entry.id === hostId);
   if (!host) throw new Error('host-not-found');
   if (host.relay) {
@@ -38,19 +32,33 @@ const activateHost = async (hostId: string, options?: { reconnectActive?: boolea
   });
 };
 
-const pairAndActivate = async (link: string): Promise<void> => {
+const importAndActivate = async (importHost: (hosts: DesktopHost[]) => Promise<DesktopHostImport>): Promise<void> => {
   const config = await desktopHostsGet();
-  const imported = await importDesktopHostPairing(link, config.hosts);
+  const imported = await importHost(config.hosts);
   await desktopHostsSet({
     hosts: imported.hosts,
-    // Pairing adds an instance; it becomes the default only when none is set.
     defaultHostId: config.defaultHostId || imported.hostId,
     initialHostChoiceCompleted: true,
   });
-  await activateHost(imported.hostId, { reconnectActive: true });
+  await activateDesktopHost(imported.hostId, { reconnectActive: true });
 };
 
-/** Runs every pending action in order; one failure does not stop the rest. */
+const pairAndActivate = (link: string): Promise<void> =>
+  importAndActivate((hosts) => importDesktopHostPairing(link, hosts));
+
+export const connectDesktopAccountMachine = async (machine: AccountMachine, granted: MachineGrant): Promise<MachineConnectOutcome> => {
+  try {
+    await importAndActivate((hosts) => importDesktopHostFromAccount(machine, granted, hosts));
+    return 'connected';
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn('[desktop] account machine connect failed', message);
+    const refusal = machineRefusalCodeSchema.safeParse(message);
+    if (refusal.success) return refusal.data;
+    return message === 'account-grant-rejected' ? 'rejected' : 'unreachable';
+  }
+};
+
 export const runPendingDesktopHostActions = async (
   onFailure: (failure: HostActionFailure) => void,
 ): Promise<void> => {
@@ -58,7 +66,7 @@ export const runPendingDesktopHostActions = async (
   for (const action of actions) {
     try {
       if (action.type === 'pairing') await pairAndActivate(action.link);
-      else await activateHost(action.hostId);
+      else await activateDesktopHost(action.hostId);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn('[desktop] host action failed', action.type, message);

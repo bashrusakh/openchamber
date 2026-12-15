@@ -14,12 +14,20 @@ import {
   identityDisplayName,
   identityAccountConnected,
   buildManagedAccountOptions,
+  accountUsableByIdentity,
+  unavailableAccountReason,
   activeIdentityFor,
   remoteTraits,
+  accountReachesRemote,
   instanceHost,
+  defaultSourceControlIdentities,
+  gitRemoteOf,
+  withRepositorySshHostNames,
 } from './identity';
+import { acmeDescriptor, githubLikeDescriptor, gitlabLikeDescriptor } from './providers/descriptor.fixture';
 
 const remote = (url: string): GitRemote => ({ name: 'origin', fetchUrl: url, pushUrl: url });
+const defaults = defaultSourceControlIdentities([githubLikeDescriptor(), gitlabLikeDescriptor(), acmeDescriptor()]);
 
 const repository = {
   repositoryId: 'repo-one',
@@ -49,10 +57,16 @@ const bindingRead = (status: 'bound' | 'needs-attention' | 'missing'): SourceCon
 };
 
 describe('source-control identity resolution', () => {
+  test('recognizes each provider\'s default instance and skips providers without one', () => {
+    expect(defaults).toEqual([{ provider: 'github', instance: 'github.com' }, { provider: 'gitlab', instance: 'https://gitlab.com' }]);
+  });
+
   test('recognizes GitLab.com HTTPS and SSH remotes', () => {
     const expected = { provider: 'gitlab', instance: 'https://gitlab.com' };
-    expect(resolveSourceControlIdentity(remote('https://gitlab.com/team/repo.git'), [])).toEqual(expected);
-    expect(resolveSourceControlIdentity(remote('git@gitlab.com:team/repo.git'), [])).toEqual(expected);
+    expect(resolveSourceControlIdentity(remote('https://gitlab.com/team/repo.git'), defaults)).toEqual(expected);
+    expect(resolveSourceControlIdentity(remote('git@gitlab.com:team/repo.git'), defaults)).toEqual(expected);
+    // Without the provider's default instance nothing names gitlab.com.
+    expect(resolveSourceControlIdentity(remote('git@gitlab.com:team/repo.git'), [])).toBeNull();
   });
 
   test('matches a known self-managed instance by remote host', () => {
@@ -60,10 +74,35 @@ describe('source-control identity resolution', () => {
     expect(resolveSourceControlIdentity(remote('ssh://git@gitlab.example.com/team/repo.git'), [identity])).toBe(identity);
   });
 
+  test('matches a self-managed instance from an SSH remote on another port', () => {
+    const identity = { provider: 'gitlab', instance: 'https://gitlab.example.com' } satisfies SourceControlIdentity;
+    for (const url of ['ssh://git@gitlab.example.com:2222/team/repo.git', 'ssh://git@gitlab.example.com:22/team/repo.git']) {
+      expect(resolveSourceControlIdentity(remote(url), [identity, { ...identity }])).toBe(identity);
+    }
+    // The web port and the SSH port are unrelated.
+    const onWebPort = { provider: 'gitlab', instance: 'https://gitlab.example.com:8443' } satisfies SourceControlIdentity;
+    expect(resolveSourceControlIdentity(remote('git@gitlab.example.com:team/repo.git'), [onWebPort])).toBe(onWebPort);
+  });
+
+  test('keeps the port of HTTPS remotes, other hosts and separate SSH addresses', () => {
+    const identity = { provider: 'gitlab', instance: 'https://gitlab.example.com' } satisfies SourceControlIdentity;
+    expect(resolveSourceControlIdentity(remote('https://gitlab.example.com:8443/team/repo.git'), [identity])).toBeNull();
+    expect(resolveSourceControlIdentity(remote('ssh://git@other.example.com:2222/team/repo.git'), [identity])).toBeNull();
+    expect(resolveSourceControlIdentity(remote('ssh://git@gitlab.example.com.:2222/team/repo.git'), [identity])).toBeNull();
+    const gitea = { provider: 'gitea', instance: 'https://gitea.example.com', instanceSshUrl: 'ssh://gitea.example.com:2222' } satisfies SourceControlIdentity;
+    expect(resolveSourceControlIdentity(remote('ssh://git@gitea.example.com:2200/team/repo.git'), [gitea])).toBeNull();
+  });
+
+  test('an SSH remote on a host two instances share names neither', () => {
+    const first = { provider: 'gitlab', instance: 'https://gitlab.example.com:8443' } satisfies SourceControlIdentity;
+    const second = { provider: 'gitlab', instance: 'https://gitlab.example.com:9443' } satisfies SourceControlIdentity;
+    expect(resolveSourceControlIdentity(remote('ssh://git@gitlab.example.com:2222/team/repo.git'), [first, second])).toBeNull();
+  });
+
   test('recognizes GitHub and rejects unknown hosts', () => {
     const expected = { provider: 'github', instance: 'github.com' };
-    expect(resolveSourceControlIdentity(remote('git@github.com:team/repo.git'), [])).toEqual(expected);
-    expect(resolveSourceControlIdentity(remote('git@example.com:team/repo.git'), [])).toBeNull();
+    expect(resolveSourceControlIdentity(remote('git@github.com:team/repo.git'), defaults)).toEqual(expected);
+    expect(resolveSourceControlIdentity(remote('git@example.com:team/repo.git'), defaults)).toBeNull();
   });
 
   test('strict target resolution rejects unknown and ambiguous remotes', () => {
@@ -71,7 +110,48 @@ describe('source-control identity resolution', () => {
 
     const upstream = { ...remote('https://github.com/team/repo.git'), name: 'upstream' };
     const origin = { ...remote('https://gitlab.com/team/repo.git'), name: 'origin' };
-    expect(resolveSourceControlTarget([upstream, origin], [])).toBeNull();
+    expect(resolveSourceControlTarget([upstream, origin], defaults)).toBeNull();
+  });
+
+  test('matches a remote on an instance\'s separate SSH address', () => {
+    const identity = { provider: 'gitea', instance: 'https://gitea.example.com', instanceSshUrl: 'ssh://giteassh.example.com:2222' } satisfies SourceControlIdentity;
+    expect(resolveSourceControlIdentity(remote('ssh://git@giteassh.example.com:2222/team/repo.git'), [identity])).toBe(identity);
+    expect(resolveSourceControlIdentity(remote('https://gitea.example.com/team/repo.git'), [identity])).toBe(identity);
+    expect(resolveSourceControlIdentity(remote('git@giteassh.example.com:team/repo.git'), [identity])).toBeNull();
+    expect(resolveSourceControlIdentity(remote('ssh://git@giteassh.example.com:2200/team/repo.git'), [identity])).toBeNull();
+  });
+
+  test('matches a remote on an SSH alias by the host the server resolved it to', () => {
+    const expected = { provider: 'github', instance: 'github.com' };
+    const aliased = { ...remote('git@gh-work:team/repo.git'), sshHostName: 'github.com' };
+    expect(resolveSourceControlIdentity(aliased, defaults)).toEqual(expected);
+    expect(resolveSourceControlIdentity({ ...aliased, sshHostName: 'example.invalid' }, defaults)).toBeNull();
+    expect(resolveSourceControlIdentity(remote('git@gh-work:team/repo.git'), defaults)).toBeNull();
+    expect(resolveSourceControlIdentity({ ...remote('gh-work:team/repo.git'), sshHostName: 'github.com' }, defaults)).toEqual(expected);
+  });
+
+  test('carries a resolved alias host only onto the same remote addresses', () => {
+    const read = { remotes: [{ name: 'origin', sshHostName: 'github.com',
+      fetch: { displayUrl: 'git@gh-work:team/repo.git', fingerprint: 'f' }, push: { displayUrl: 'git@gh-work:team/repo.git', fingerprint: 'p' } }] };
+    const origin = { name: 'origin', fetchUrl: 'git@gh-work:team/repo.git', pushUrl: 'git@gh-work:team/repo.git' };
+    expect(withRepositorySshHostNames([origin], read)).toEqual([{ ...origin, sshHostName: 'github.com' }]);
+    const moved = { ...origin, fetchUrl: 'git@gh-other:team/repo.git', pushUrl: 'git@gh-other:team/repo.git' };
+    expect(withRepositorySshHostNames([moved], read)).toEqual([moved]);
+    expect(gitRemoteOf(read.remotes[0])).toEqual({ ...origin, sshHostName: 'github.com' });
+  });
+
+  test('normalizes the default SSH port on a separate SSH address', () => {
+    const identity = { provider: 'gitea', instance: 'https://gitea.example.com', instanceSshUrl: 'ssh://giteassh.example.com' } satisfies SourceControlIdentity;
+    for (const url of ['git@giteassh.example.com:team/repo.git', 'ssh://git@giteassh.example.com/team/repo.git', 'ssh://git@GITEASSH.example.com:22/team/repo.git']) {
+      expect(resolveSourceControlIdentity(remote(url), [identity])).toBe(identity);
+    }
+  });
+
+  test('does not recognize HTTPS on an instance\'s SSH-only host', () => {
+    for (const port of ['', ':443', ':2222']) {
+      const identity = { provider: 'gitea', instance: 'https://gitea.example.com', instanceSshUrl: `ssh://giteassh.example.com${port}` } satisfies SourceControlIdentity;
+      expect(resolveSourceControlIdentity(remote(`https://giteassh.example.com${port}/team/repo.git`), [identity])).toBeNull();
+    }
   });
 
   test('matches self-managed instances by host and port', () => {
@@ -84,8 +164,8 @@ describe('source-control identity resolution', () => {
   });
 
   test('normalizes provider instances for browser links', () => {
-    expect(getSourceControlBaseUrl({ provider: 'github', instance: 'github.com' })).toBe('https://github.com');
-    expect(getSourceControlBaseUrl({ provider: 'gitlab', instance: 'https://gitlab.example.com' })).toBe('https://gitlab.example.com');
+    expect(getSourceControlBaseUrl({ instance: 'github.com' })).toBe('https://github.com');
+    expect(getSourceControlBaseUrl({ instance: 'https://gitlab.example.com' })).toBe('https://gitlab.example.com');
   });
 });
 
@@ -105,16 +185,46 @@ describe('source-control binding read contexts', () => {
 
   test('an unbound repository is read with the current account of the host its remote points at', () => {
     const active = (identity: SourceControlIdentity) => (identity.provider === 'github' ? 'github.com#current' : null);
-    expect(getBoundSourceControlReadContexts(bindingRead('missing'), '/repo', active)).toEqual([{
+    expect(getBoundSourceControlReadContexts(bindingRead('missing'), '/repo', active, defaults)).toEqual([{
       provider: 'github', instance: 'github.com', accountId: 'github.com#current', primaryRemote: 'origin',
       directory: '/repo', repositoryId: 'repo-one', bindingRevision: 0,
     }]);
     // A bound account that is gone (signed out, or signed in again as a new
     // credential) gives the host back to the account signed in there now.
-    expect(getBoundSourceControlReadContexts(bindingRead('needs-attention'), '/repo', active).map((context) => context.accountId))
+    expect(getBoundSourceControlReadContexts(bindingRead('needs-attention'), '/repo', active, defaults).map((context) => context.accountId))
       .toEqual(['github.com#current']);
     // A host the binding answers for keeps its bound account.
-    expect(getBoundSourceControlReadContexts(bindingRead('bound'), '/repo', active).map((context) => context.accountId)).toEqual(['github.com#7']);
+    expect(getBoundSourceControlReadContexts(bindingRead('bound'), '/repo', active, defaults).map((context) => context.accountId)).toEqual(['github.com#7']);
+  });
+
+  test('reads an unbound repository on a loopback instance with a port through its connected account', () => {
+    const url = 'http://127.0.0.1:3390/alice/app.git';
+    const read: SourceControlBindingRead = {
+      status: 'missing',
+      repository: { ...repository, remotes: [{ name: 'origin', fetch: { displayUrl: url, fingerprint: 'fetch' }, push: { displayUrl: url, fingerprint: 'push' } }] },
+      revision: 0,
+      binding: null,
+    };
+    const gitea: SourceControlIdentity = { provider: 'gitea', instance: 'http://127.0.0.1:3390' };
+    const active = (identity: SourceControlIdentity) => identity.provider === 'gitea' ? 'gitea#1' : null;
+    expect(getBoundSourceControlReadContexts(read, '/repo', active, [...defaults, gitea])).toEqual([{
+      directory: '/repo', repositoryId: 'repo-one', provider: 'gitea', instance: 'http://127.0.0.1:3390', accountId: 'gitea#1', bindingRevision: 0, primaryRemote: 'origin',
+    }]);
+  });
+
+  test('reads an unbound repository on a self-managed GitLab SSH port through its connected account', () => {
+    const url = 'ssh://git@gitlab.example.com:2222/team/repo.git';
+    const read: SourceControlBindingRead = {
+      status: 'missing',
+      repository: { ...repository, remotes: [{ name: 'origin', fetch: { displayUrl: url, fingerprint: 'fetch' }, push: { displayUrl: url, fingerprint: 'push' } }] },
+      revision: 0,
+      binding: null,
+    };
+    const gitlab: SourceControlIdentity = { provider: 'gitlab', instance: 'https://gitlab.example.com' };
+    const active = (identity: SourceControlIdentity) => identity.instance === gitlab.instance ? 'gitlab#1' : null;
+    expect(getBoundSourceControlReadContexts(read, '/repo', active, [...defaults, gitlab])).toEqual([{
+      directory: '/repo', repositoryId: 'repo-one', provider: 'gitlab', instance: 'https://gitlab.example.com', accountId: 'gitlab#1', bindingRevision: 0, primaryRemote: 'origin',
+    }]);
   });
 });
 
@@ -244,14 +354,33 @@ describe('proposeIdentityForHost', () => {
     // A host match wins over the default: it answers a question the default cannot.
     expect(proposeIdentityForHost([plain, github], 'github.com', 'plain')?.id).toBe('gh');
   });
+
+  test('offers an identity whose instance has a separate SSH address', () => {
+    const gitea = { id: 'gitea', account: { instance: 'https://gitea.example.com' } };
+    expect(proposeIdentityForHost([plain, gitea], 'giteassh.example.com', undefined, {
+      'https://gitea.example.com': 'ssh://giteassh.example.com',
+    })?.id).toBe('gitea');
+  });
 });
 
 describe('remoteTraits and instanceHost', () => {
   test('reads what a remote allows', () => {
     expect(remoteTraits('https://gitlab.com/team/repo.git')).toEqual({ host: 'gitlab.com', https: true, ssh: false });
-    expect(remoteTraits('git@github.com:team/repo.git')).toEqual({ host: 'github.com', https: false, ssh: true });
-    expect(remoteTraits('ssh://git@private.gitlab.example/team/repo.git')).toEqual({ host: 'private.gitlab.example', https: false, ssh: true });
+    expect(remoteTraits('git@github.com:team/repo.git')).toEqual({ host: 'github.com', https: false, ssh: true, sshPort: 22 });
+    expect(remoteTraits('ssh://git@private.gitlab.example/team/repo.git')).toEqual({ host: 'private.gitlab.example', https: false, ssh: true, sshPort: 22 });
+    expect(remoteTraits('ssh://git@private.gitlab.example:2222/team/repo.git')).toEqual({ host: 'private.gitlab.example', https: false, ssh: true, sshPort: 2222 });
     expect(remoteTraits('  ')).toEqual({ host: null, https: false, ssh: false });
+    expect(remoteTraits('http://192.168.1.20:3000/team/repo.git')).toEqual({ host: '192.168.1.20', https: false, ssh: false, httpOrigin: 'http://192.168.1.20:3000' });
+  });
+
+  test('offers an account for clone over HTTPS, or over plain HTTP only on its exact private origin', () => {
+    const lan = 'http://192.168.1.20:3000';
+    expect(accountReachesRemote(lan, 'http://192.168.1.20:3000/team/repo.git')).toBe(true);
+    expect(accountReachesRemote(lan, 'http://192.168.1.20:3001/team/repo.git')).toBe(false);
+    expect(accountReachesRemote(lan, 'http://192.168.1.21:3000/team/repo.git')).toBe(false);
+    expect(accountReachesRemote('https://gitea.example.com', 'http://gitea.example.com/team/repo.git')).toBe(false);
+    expect(accountReachesRemote('http://93.184.216.34', 'http://93.184.216.34/team/repo.git')).toBe(false);
+    expect(accountReachesRemote('https://gitea.example.com', 'https://gitea.example.com/team/repo.git')).toBe(true);
   });
 
   test('reads a provider instance whether stored bare or as a URL', () => {
@@ -303,6 +432,11 @@ describe('identityAccountConnected', () => {
   });
 });
 
+const github = githubLikeDescriptor();
+const gitlab = gitlabLikeDescriptor();
+github.auth = { ...github.auth, cliTransport: true };
+gitlab.auth = { ...gitlab.auth, cliTransport: false };
+
 describe('buildManagedAccountOptions', () => {
   const identity = { provider: 'gitlab', instance: 'https://gitlab.com' } as const;
   const account = (id: string, providerUserId: string, current: boolean) => ({
@@ -312,7 +446,7 @@ describe('buildManagedAccountOptions', () => {
   } as const);
 
   test('offers one option per person, preferring the current credential', () => {
-    const options = buildManagedAccountOptions(identity, [
+    const options = buildManagedAccountOptions(identity, gitlab, [
       account('occred:v1:gitlab:old:r1', 'gitlab#7', false),
       account('occred:v1:gitlab:new:r1', 'gitlab#7', true),
       account('occred:v1:gitlab:other:r1', 'gitlab#9', false),
@@ -323,9 +457,94 @@ describe('buildManagedAccountOptions', () => {
   });
 
   test('names the person and never the credential reference', () => {
-    const [option] = buildManagedAccountOptions(identity, [account('occred:v1:gitlab:new:r1', 'gitlab#7', true)], () => 'Personal access token');
+    const [option] = buildManagedAccountOptions(identity, gitlab, [account('occred:v1:gitlab:new:r1', 'gitlab#7', true)], () => 'Personal access token');
     expect(option.label).toBe('GitLab @ada · https://gitlab.com · Personal access token');
     expect(option.label).not.toContain('occred');
+  });
+
+  test('never offers the glab login, which Git transport cannot use', () => {
+    const glab = { ...account('https://gitlab.com#cli:7', 'gitlab#7', true), source: 'cli' } as const;
+    expect(buildManagedAccountOptions(identity, gitlab, [glab], () => 'CLI')).toEqual([]);
+  });
+});
+
+describe('buildManagedAccountOptions for GitHub', () => {
+  const identity = { provider: 'github', instance: 'github.com' } as const;
+  const user = { id: 'github-9', username: 'ada', provider: 'github', instance: 'github.com' } as const;
+  const oauth = {
+    id: 'occred:v1:github:oauth:r1', credentialId: 'occred:v1:github:oauth:r1', credentialRevision: 1,
+    providerUserId: 'github.com#9', providerUserStatus: 'available', user, current: false, source: 'oauth', status: 'valid',
+  } as const;
+  const gh = (current: boolean) => ({
+    ...oauth, id: 'github.com#cli:9', credentialId: 'github.com#cli:9', current, source: 'cli',
+  } as const);
+  const sourceLabel = (entry: { source: string }) => (entry.source === 'cli' ? 'CLI' : 'OAuth');
+
+  test('offers the gh account beside the OAuth account of the same person while gh is in use', () => {
+    const options = buildManagedAccountOptions(identity, github, [oauth, gh(true)], sourceLabel);
+    expect(options.map((option) => option.label)).toEqual([
+      'GitHub @ada · github.com · OAuth',
+      'GitHub @ada · github.com · CLI',
+    ]);
+    expect(options[1].reference).toEqual({ ...identity, accountId: 'github.com#cli:9' });
+  });
+
+  test('leaves the gh account out while another GitHub account is in use', () => {
+    const options = buildManagedAccountOptions(identity, github, [{ ...oauth, current: true }, gh(false)], sourceLabel);
+    expect(options.map((option) => option.reference.accountId)).toEqual([oauth.id]);
+  });
+
+  test('offers every gh login the host lists as usable, not only the one in use', () => {
+    // A host gh is signed in to twice: the switch is on, and both logins are
+    // usable, while `current` names the one an unbound use falls back to.
+    const work = { ...gh(false), id: 'github.com#cli:10', credentialId: 'github.com#cli:10', providerUserId: 'github.com#10', usable: true };
+    const options = buildManagedAccountOptions(identity, github, [{ ...oauth, current: true }, { ...gh(true), usable: true }, work], sourceLabel);
+    expect(options.map((option) => option.reference.accountId)).toEqual([
+      oauth.id,
+      'github.com#cli:9',
+      'github.com#cli:10',
+    ]);
+  });
+});
+
+describe('accountUsableByIdentity', () => {
+  test('a CLI account counts only while it is the active account of a provider that uses it for transport', () => {
+    expect(accountUsableByIdentity({ source: 'cli', current: true }, true)).toBe(true);
+    expect(accountUsableByIdentity({ source: 'cli', current: false }, true)).toBe(false);
+    expect(accountUsableByIdentity({ source: 'oauth', current: false }, true)).toBe(true);
+    expect(accountUsableByIdentity({ source: 'cli', current: true }, false)).toBe(false);
+  });
+
+  test('a server that says which accounts are usable is believed over `current`', () => {
+    // A gh host with several logins: each usable one can answer, though only
+    // one of them is `current`. A server that says nothing keeps the old rule,
+    // which the case above covers.
+    expect(accountUsableByIdentity({ source: 'cli', current: false, usable: true }, true)).toBe(true);
+    expect(accountUsableByIdentity({ source: 'cli', current: true, usable: false }, true)).toBe(false);
+    // A provider that does not use its CLI for transport never does.
+    expect(accountUsableByIdentity({ source: 'cli', current: false, usable: true }, false)).toBe(false);
+  });
+
+});
+
+describe('unavailableAccountReason', () => {
+  const ghBound = { provider: 'github', instance: 'github.com', accountId: 'github.com#cli:9' } as const;
+
+  test('a gh-bound identity points to switching only while no gh account is in use', () => {
+    expect(unavailableAccountReason(ghBound, [{ source: 'oauth', current: true }, { source: 'cli', current: false }], true)).toBe('cli-not-in-use');
+    // Disabled or signed out: gh is not listed at all.
+    expect(unavailableAccountReason(ghBound, [{ source: 'oauth', current: true }], true)).toBe('cli-not-in-use');
+    // gh is in use, as another person: switching in Integrations cannot help.
+    expect(unavailableAccountReason(ghBound, [{ source: 'cli', current: true }], true)).toBe('gone');
+    // A host with several usable logins where the bound one is not among them:
+    // the switch is on, so switching in Integrations still cannot help.
+    expect(unavailableAccountReason(ghBound, [{ source: 'cli', current: false, usable: true }], true)).toBe('gone');
+  });
+
+  test('any other account is gone', () => {
+    expect(unavailableAccountReason({ ...ghBound, accountId: 'occred:v1:github:oauth:r1' }, [], true)).toBe('gone');
+    // A CLI login of a provider that does not use it for transport cannot be switched to.
+    expect(unavailableAccountReason({ ...ghBound, provider: 'gitlab' }, [], false)).toBe('gone');
   });
 });
 

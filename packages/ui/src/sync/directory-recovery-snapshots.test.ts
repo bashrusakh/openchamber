@@ -1,6 +1,9 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
+import { Window } from "happy-dom"
 import { createStore } from "zustand/vanilla"
 import type { PermissionRequest, FormRequest, Session } from "@/lib/opencode/model"
+import { opencodeClient } from "@/lib/opencode/client"
+import { configureRuntimeUrlResolver, getRuntimeUrlResolver, setRuntimeUrlResolver } from "@/lib/runtime-url"
 import { INITIAL_STATE, type State } from "./types"
 import {
   readDirectoryPermissionSnapshot,
@@ -12,6 +15,8 @@ import { ChildStoreManager } from "./child-store"
 import { createEventRoutingIndex, handleEvent } from "./sync-context"
 import { getRuntimeKey } from "../lib/runtime-switch"
 import { replaceGlobalSessionStatusById } from "./global-session-status"
+import { trackPromptInFlight, withPromptsInFlight } from "./prompts-in-flight"
+import { resyncBlockingRequestsForDirectory } from "./blocking-request-recovery"
 
 const deferred = <T>() => {
   let resolve!: (value: T) => void
@@ -100,6 +105,59 @@ describe("directory recovery snapshots", () => {
     expect(await snapshot).toEqual({})
   })
 
+  test("a pending-list refresh keeps an answered permission closed and leaves other requests available", async () => {
+    const manager = new ChildStoreManager()
+    const store = manager.ensureChild("/repo", { bootstrap: false })
+    const other = { ...permission, id: "other", sessionID: "second" }
+    store.setState({ session: [session, { ...session, id: "second" }], permission: { session: [permission] } })
+    const previous = getRuntimeUrlResolver()
+    const dom = new Window()
+    const animationFrame = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame")
+    Object.defineProperty(globalThis, "requestAnimationFrame", {
+      configurable: true, value: dom.requestAnimationFrame.bind(dom),
+    })
+    configureRuntimeUrlResolver({ apiBaseUrl: "https://recovery.test" })
+    opencodeClient.reconnectToRuntimeBaseUrl()
+    const started = deferred<void>()
+    const response = deferred<Response>()
+    let pendingPermissions = response.promise
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(input instanceof Request ? input.url : input.toString()).pathname
+      if (path === "/api/permission/request") {
+        started.resolve()
+        return pendingPermissions
+      }
+      return Response.json({ data: [] })
+    })
+    try {
+      const recovery = resyncBlockingRequestsForDirectory("/repo", store)
+      await started.promise
+      const routing = createEventRoutingIndex()
+      for (const [sessionID, requestID] of [[session.id, permission.id], [session.id, other.id]]) {
+        handleEvent("/repo", { type: "permission.replied", properties: { sessionID, requestID } },
+          manager, routing, getRuntimeKey(), true)
+      }
+      expect(store.getState().permission[session.id]).toEqual([])
+      response.resolve(Response.json({ data: [permission, other] }))
+      expect(await recovery).toBe(true)
+      expect(store.getState().permission[session.id] ?? []).toEqual([])
+      expect(store.getState().permission.second).toEqual([other])
+
+      pendingPermissions = Promise.resolve(Response.json({ data: [permission, other] }))
+      expect(await resyncBlockingRequestsForDirectory("/repo", store)).toBe(true)
+      expect(store.getState().permission[session.id]).toEqual([permission])
+    } finally {
+      response.resolve(Response.json({ data: [] }))
+      fetch.mockRestore()
+      setRuntimeUrlResolver(previous)
+      opencodeClient.reconnectToRuntimeBaseUrl()
+      manager.disposeAll()
+      if (animationFrame) Object.defineProperty(globalThis, "requestAnimationFrame", animationFrame)
+      else Reflect.deleteProperty(globalThis, "requestAnimationFrame")
+      await dom.happyDOM.close()
+    }
+  })
+
   test("a settled form cannot be reopened by an old HTTP response", async () => {
     const store = source()
     const response = deferred<FormRequest[]>()
@@ -147,6 +205,48 @@ describe("directory recovery snapshots", () => {
     expect(await statuses).toEqual({})
     expect(await permissions).toEqual({})
     expect(await forms).toEqual({})
+  })
+
+  test("a session whose prompt is still being sent stays busy until OpenCode lists it", async () => {
+    const store = source({ session_status: { session: { type: "busy" }, other: { type: "busy" } } })
+    const release = trackPromptInFlight("session")
+    try {
+      expect(await readDirectoryStatusSnapshot(store, async () => ({}))).toEqual({ session: { type: "busy" } })
+    } finally {
+      release()
+    }
+    expect(await readDirectoryStatusSnapshot(store, async () => ({}))).toEqual({})
+  })
+
+  test("a snapshot keeps the active status only of sessions whose prompt is being sent", () => {
+    const snapshot = { listed: { type: "busy" } } satisfies State["session_status"]
+    const current = {
+      sending: { type: "busy" }, sendingIdle: { type: "idle" }, notSending: { type: "busy" },
+    } satisfies State["session_status"]
+    expect(withPromptsInFlight(snapshot, current)).toBe(snapshot)
+    const releaseBusy = trackPromptInFlight("sending")
+    const releaseIdle = trackPromptInFlight("sendingIdle")
+    try {
+      expect(withPromptsInFlight(snapshot, current)).toEqual({ listed: { type: "busy" }, sending: { type: "busy" } })
+      expect(snapshot).toEqual({ listed: { type: "busy" } })
+    } finally {
+      releaseBusy()
+      releaseIdle()
+    }
+  })
+
+  test("an idle event during the read still settles a session whose prompt is being sent", async () => {
+    const store = source({ session_status: { session: { type: "busy" } } })
+    const release = trackPromptInFlight("session")
+    try {
+      const response = deferred<State["session_status"]>()
+      const snapshot = readDirectoryStatusSnapshot(store, () => response.promise)
+      recordDirectoryRecoveryEvent(store, { type: "session.idle", properties: { sessionID: "session" } })
+      response.resolve({})
+      expect(await snapshot).toEqual({ session: { type: "idle" } })
+    } finally {
+      release()
+    }
   })
 
   test("failed reads leave no event history for a later successful snapshot", async () => {

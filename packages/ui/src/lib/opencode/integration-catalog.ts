@@ -1,51 +1,57 @@
-/**
- * OpenCode's integration list (`GET /api/integration`), kept for the app
- * session so Settings → Providers opens on it instead of waiting for the read.
- *
- * The list is what a user can connect and how each provider is connected
- * right now. The cached snapshot is a starting point only: Settings reads the
- * list again every time it opens and after every credential write, and each
- * read replaces the snapshot. Nothing refreshes it in the background.
- *
- * The snapshot belongs to the runtime it was read from; after a runtime
- * switch it is ignored until a read from the new runtime lands.
- */
 
 import type { IntegrationInfo } from "@opencode/client"
 import { getRuntimeKey } from "../runtime-switch"
-import { normalizeOpencodeError, opencodeClient } from "./client"
+import { normalizeOpencodeError, opencodeClient, type OpenCodeClient } from "./client"
+import { requireLocationPlugins } from "./location-plugins"
 import { listWebSearchProviders } from "./websearch"
 
 export interface IntegrationCatalog {
   integrations: IntegrationInfo[]
-  /**
-   * Web search providers are integrations too, but their keys live in
-   * Settings → Web search. `null` when that list could not be read, so the
-   * caller keeps them rather than hiding real providers.
-   */
   webSearchIds: ReadonlySet<string> | null
 }
 
-let snapshot: { runtimeKey: string; catalog: IntegrationCatalog } | null = null
+let snapshot: { runtimeKey: string; directory: string | null; catalog: IntegrationCatalog } | null = null
 let latestRead = 0
 let prefetching = false
+const credentialChangeListeners = new Map<() => void, string | null>()
 
-/** The last list read from the current runtime, or `null` when there is none. */
-export function peekIntegrationCatalog(): IntegrationCatalog | null {
-  return snapshot?.runtimeKey === getRuntimeKey() ? snapshot.catalog : null
+export function notifyCredentialChanged(alreadyNotified?: ReadonlySet<() => void>): void {
+  for (const listener of credentialChangeListeners.keys()) {
+    if (!alreadyNotified?.has(listener)) listener()
+  }
 }
 
-/**
- * Reads the list again and keeps it. A read started earlier never replaces
- * one started later, so a read that began before a credential write cannot
- * bring back the state from before it. Throws when the integration list
- * cannot be read; a failed read is never an empty list.
- */
-async function readIntegrations(directory: string | null): Promise<IntegrationInfo[]> {
+export function subscribeCredentialChanges(listener: () => void, directory: string | null): () => void {
+  credentialChangeListeners.set(listener, directory)
+  return () => {
+    credentialChangeListeners.delete(listener)
+  }
+}
+
+export function credentialReaderDirectories(): string[] {
+  return [...credentialChangeListeners.values()].filter((directory) => directory !== null)
+}
+
+const resolveDirectory = (directory?: string | null): string | null =>
+  directory === undefined ? opencodeClient.getDirectory() || null : directory
+
+export function peekIntegrationCatalog(directory?: string | null): IntegrationCatalog | null {
+  return snapshot?.runtimeKey === getRuntimeKey() && snapshot.directory === resolveDirectory(directory)
+    ? snapshot.catalog
+    : null
+}
+
+const clientFor = (directory: string | null | undefined): OpenCodeClient =>
+  directory === undefined ? opencodeClient.getSdkClient() : opencodeClient.getScopedSdkClient(directory)
+
+// external: https://github.com/anomalyco/opencode/blob/v2.4.1/packages/cli/src/services/plugin-startup.ts A cold location lists no integrations until its plugins load; reads wait for that, and credential writes need the same warmed location.
+export function getIntegrationClient(directory?: string | null): OpenCodeClient {
+  return clientFor(directory === undefined ? opencodeClient.getDirectory() : directory)
+}
+
+async function readIntegrations(client: OpenCodeClient): Promise<IntegrationInfo[]> {
   try {
-    // Scoped like every location read: without a directory OpenCode answers
-    // for its own working directory, the home, and starts a location there.
-    const client = directory ? opencodeClient.getScopedSdkClient(directory) : opencodeClient.getSdkClient()
+    await requireLocationPlugins([client])
     const response = await client.integration.list()
     return response.data
   } catch (error) {
@@ -53,12 +59,12 @@ async function readIntegrations(directory: string | null): Promise<IntegrationIn
   }
 }
 
-export async function loadIntegrationCatalog(): Promise<IntegrationCatalog> {
+export async function loadIntegrationCatalog(forDirectory?: string | null): Promise<IntegrationCatalog> {
   const runtimeKey = getRuntimeKey()
   const read = ++latestRead
-  const directory = opencodeClient.getDirectory() || null
+  const directory = resolveDirectory(forDirectory)
   const [integrations, webSearchProviders] = await Promise.all([
-    readIntegrations(directory),
+    readIntegrations(getIntegrationClient(forDirectory)),
     listWebSearchProviders(directory).catch(() => null),
   ])
   const catalog: IntegrationCatalog = {
@@ -66,15 +72,11 @@ export async function loadIntegrationCatalog(): Promise<IntegrationCatalog> {
     webSearchIds: webSearchProviders ? new Set(webSearchProviders.map((provider) => provider.id)) : null,
   }
   if (read === latestRead && runtimeKey === getRuntimeKey()) {
-    snapshot = { runtimeKey, catalog }
+    snapshot = { runtimeKey, directory, catalog }
   }
   return catalog
 }
 
-/**
- * Reads the list once when the current runtime has none yet. A failure is
- * left for Settings to report when it opens and reads the list itself.
- */
 export function prefetchIntegrationCatalog(): void {
   if (prefetching || peekIntegrationCatalog()) return
   prefetching = true

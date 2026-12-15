@@ -1,0 +1,455 @@
+# Session lead
+
+## Ownership
+
+A lead is a session the user marked, or asked an agent to start, to own a direction of work
+(`metadata.openchamber.lead = { at, digest?, dismissed?, answered?, avatar? }`): it hands work to the
+sessions it creates with `ownWork`, checks what comes back against the
+outcome it agreed with the user, and keeps a brief and a digest. This module
+owns everything that only leads have on the server: the brief file and the
+copy of it the lead's context holds, the `lead.brief` and `lead.digest`
+actions of the `openchamber` tool, handing a session to a lead
+(`lead.handover`), recording the user's answers (`lead.answer`) and the face they pick (`lead.avatar`), the `openchamber.lead` and `openchamber.lead-brief`
+instruction texts, sleep compaction, the compaction callback route, and
+whether a lead's workflow runs start without approval. The UI owns the mark,
+the start points, the digest row with its answers and dismissals, and the
+Hand to a lead menu (`packages/ui/src/lib/sessionLead.ts`,
+`packages/ui/src/sync/session-lead.ts`). Session knowledge writes the
+entries (`../session-knowledge/`), the control service routes the actions
+(`../openchamber-control/`), `work.name` names a lead
+(`../openchamber-sessions/work-naming.js`).
+
+## Invariants
+
+- The user makes an existing session a lead (the session menu, or a draft
+  opened with New lead). An agent can start a new lead with `session.create`
+  and `lead: true` when the user asks for one; the control service refuses
+  `lead` on any other action and beside `ownWork` (`400`,
+  `../openchamber-control/dispatch-flags.ts`). The session is created with the
+  mark in the same OpenCode create call, so the knowledge sync before its first
+  prompt already writes the lead entries. An agent never marks itself, an
+  existing session or an `ownWork` child: the lead actions refuse any session
+  without the mark with `409`.
+- A lead has no parent. OpenCode copies a parent's metadata into every child
+  it creates (a subagent, for one), the lead mark and digest included, so the
+  runtime's `session.created` handler clears what a new child copied from its
+  parent (`inheritedFromParentPatch`, owned by `openchamber-sessions`) and the
+  `openchamber_report` allow rule it copied (`dropInheritedReportRule`), and the
+  UI never counts a session with a parent as a lead. A fork drops the
+  mark through `sourceOwnedLinksPatch`.
+- The brief is one markdown file per lead in `<data-dir>/leads/<id>.md`,
+  outside the repository and outside Project knowledge. It has a free part
+  (goal, outcomes, rules) and, below a marker comment, one `### id` section per
+  strand of work (`brief-document.ts`). `brief` replaces the free part whole and
+  `edits` (`{ find, replace }`, each `find` exactly once, in order) changes it;
+  `strands` sets a strand whole or closes it by id. A file without the marker is
+  all free part, so a brief written before strands reads and edits as it did.
+  A strand is at most 600 characters without headings, the file at most 12,000.
+  One call is one write: a failed edit, strand or limit is refused
+  with nothing written. A missing file reads as "no brief yet"; a failed read
+  is never an empty brief: the knowledge sync then leaves the entry the session
+  holds. `session.deleted` removes the file; archiving keeps it, so a restored
+  lead has its brief. Every `lead.brief` answer carries the file's path as
+  `file`, so the transcript card can open it in the Files viewer for the user.
+- A heading the user writes by hand into the strands part, with what is under
+  it, joins the free part, so replacing a strand cannot drop it.
+- Every `lead.brief` answer says how full the brief is and which strands are
+  largest, and from 9,000 characters a write asks the lead to condense.
+- The agent-tool callback refuses unknown field names in `lead.brief` and
+  `lead.digest`, including inside edits, strands, tracks and question cards,
+  before the lead action can write. The call's own scope (`sessionId`,
+  `directory`, `projectId`) and empty fillers for shared fields pass.
+  Top-level refusals retain the hints for old digest fields. The control
+  service checks those fields for calls outside the agent tool too.
+- A refused `lead.brief` or `lead.digest` throws inside a Code Mode script
+  (`agent-tool-plugin.ts`); a direct call gets the `ok: false` envelope. OpenCode
+  also marks as a script call the one it recovers when a model calls a Code
+  Mode tool directly; a refusal there is a failed call with the same message.
+- The `openchamber.lead-brief` entry holds the brief as it stood when the
+  lead's current stretch of conversation began, kept in `<id>.entry.md` (empty
+  when there was no brief yet). A `lead.brief` call does not touch it, and
+  `lead.brief` calls for one lead run one at a time; every compaction (the plugin hook calls
+  `/lead-compaction` on each one) brings it up to the current brief. A
+  compaction of a session that is no lead drops the copy, so marking it again
+  starts from the current brief.
+- The digest is `{ questions, tracks, news, suggestions, updatedAt }` in
+  session metadata, so every client gets it through the metadata broadcast. A
+  question is `{ id, title, about, question, options: [{ label, effect? }],
+  recommended?, sessionId?, at }`, a track `{ id, title, line, sessionId? }`,
+  a news line `{ text, at }`. The UI reads this shape
+  (`packages/ui/src/lib/sessionLead.ts`); the limits are `DIGEST_LIMITS`.
+- `lead.digest` changes parts of the digest and keeps what the call leaves
+  out: `questions` and `tracks` set or replace one by id or close it with
+  `{ id, close: true }`, `news` appends lines (a line equal to a stored one,
+  ignoring case and spacing, is skipped; the newest 30 stay), `suggestions`
+  replaces the list. `strands` is refused here; it belongs to `lead.brief`.
+  Without any of the four the call returns the open digest and
+  writes nothing. One call is one write: a question without `about` or with
+  one under 40 characters, fewer than 2 options, a recommendation that is no
+  option label, a field over its limit, an id named twice, a close of an
+  unknown id or more than 12 open questions or tracks refuses the whole call.
+  A lead without a brief file gets `409` and nothing is written, so the
+  context a lead wakes up with never rests on the digest alone.
+- The server sets a question's `at` when its id is first stored and keeps it
+  when the lead sets the same card again unchanged. A changed card, or one set
+  again after the user answered it, gets a new `at`: `id` and `at` together
+  name the revision the user saw. It also stamps each news line and
+  `updatedAt`.
+- `lead.answered` names the revisions the user answered as `<id>@<at>`. A
+  question is answered only when its own `<id>@<at>` is listed, so an answer
+  to an older revision never hides a card the lead asked again. Only the
+  server writes it, through `lead.answer` (`{ sessionId, add?, remove? }`):
+  the user's alone, like `lead.handover`, it refuses any call that comes from
+  a session. Under the same metadata update the digest writes use, it merges
+  into the stored list (removes, then adds only keys that name a stored
+  question's current revision, keeping the newest 50). The UI adds the keys
+  before it sends the answer that wakes the lead and removes them when that
+  send fails. Every digest write drops the answered questions, names them in its answer,
+  and prunes the entries that match no stored question. Closing an answered
+  question is accepted. Reads (`openDigest`: the no-argument call, the sleep
+  note) leave answered questions out. Suggestions the user declined
+  (`lead.dismissed`) are left out, and the answer tells the lead which.
+- A digest stored as lines (`needsYou`, `now`, `news` as strings) still
+  reads: each `needsYou` item is a question with `id` `q-` plus an FNV-1a
+  hash of its text in base 36, the text as `title`, empty `about` and
+  `question` and the options as labels; each `now` line is a track
+  `s-<n>` with an empty title; each news string takes `updatedAt` as `at`.
+  The UI derives the same ids. The next write stores the new shape and
+  removes the two old keys.
+- The server never asks the lead to update the digest.
+- `avatar` (`{ icon, color }`) is the face the user picked, written only by
+  `lead.avatar`, which is the user's alone (it refuses a call from a session,
+  `403`). It takes `sessionId`, `at` (the `lead.at` the user saw), `icon`
+  (one of `LEAD_BOT_KEYS`) and `color` (one of `LEAD_COLOR_KEYS`, a `#rrggbb`
+  hex, or null) and refuses anything else (`400`). Under the metadata lock it
+  refuses with `409` when the session is no lead or its `at` differs, and
+  otherwise writes the whole avatar, null as `none`. The key lists mirror
+  `packages/ui/src/lib/leadAvatar.ts`; a test pins them equal. Digest and
+  answer writes are merge patches of their own keys and leave it alone.
+  Without it the UI derives the face from `at`.
+- `lead.handover` is the user's alone: it refuses any call that comes from a
+  session. It refuses a lead, a session another session runs, a subagent
+  session, the lead itself and a lead with a staged undo (OpenCode would take
+  the note without waking it). Hand-overs of one session run one at a time. It
+  denies the session the question and secret tools, allows it the report tool, links it as the lead's
+  `ownWork` child and wakes the lead with a note naming the session; when the
+  link or the wake fails, the session gets its permissions and its place back.
+  A session running at that moment returns its answer to the lead through
+  dispatch results, counted from its last idle record.
+- A lead whose agent has the `openchamber` tool gets two instruction entries:
+  the fixed lead rules (`LEAD_GUIDANCE`) and its brief. A session that is no
+  lead, or whose agent has no tool, has both removed. Unknown metadata leaves
+  both as they are.
+- `work.name` on a lead renames the session itself, unless the user named it
+  (`workTitle.by === 'user'`). Every other session keeps the rule that
+  `work.name` never renames a session.
+- Sleep compaction runs only for an idle lead whose context is at least
+  200,000 tokens, or three quarters of a smaller window, once its provider cache
+  has run out (the model's cache lifetime plus 30 seconds; when the lifetime is
+  unknown, 5 minutes for a Claude model and an hour for any other). The global
+  `leadsAutoCompact` setting (Settings → General → OpenChamber Tools) turns off
+  only this sleep compaction. It is read from `settings.json` on every sleep,
+  before any other read or request, so turning it off stops a lead already
+  waiting. A missing file or key means on; a read that fails skips that sleep
+  instead of compacting, and the next readable read decides. The wait
+  follows the model of the last turn, the threshold the one selected when it ends. A turn that starts
+  cancels the timer; a session the user keeps warm, one that is running again,
+  one that is archived and one that is no lead any more are left alone. Overflow compaction during
+  a turn stays with the model. A sleep compaction is a quiet turn
+  (`../event-stream/quiet-compaction.ts`): the lead shows no activity, no
+  notification goes out, and a lead that was read stays read.
+- The timer lives in memory, so on every connect of the global event hub
+  (`resumeSleep`) every unarchived lead gets its timer set again, counted from
+  the later of the idle this runtime saw and the end of its last answer in the
+  context (with or without tokens), or from now when neither is known or the
+  context cannot be read. A timer is replaced only once its replacement is
+  ready, so a failed read keeps the one a lead has. A turn
+  that ran while the stream was down therefore moves the deadline, and a lead
+  asleep past its cache gets a timer of zero. It goes through the same timer
+  and the same checks as a lead that just went idle.
+- When the timer fires, the runtime reads the model and the history again and
+  counts from the newest message of any kind. When that and the lifetime it
+  reads now say the cache is still warm, it sets the timer for the rest and
+  compacts nothing. A second
+  server on the same data folder, such as `bun run dev` beside the desktop app,
+  sees none of the other server's turns as events and reads no busy state from
+  its OpenCode, so this read of the shared history is what keeps it from
+  compacting a lead the user is talking to. It also covers a lifetime read while
+  OpenCode's model list was still loading, which falls back to 5 minutes for
+  `claude-agent`.
+- Restore reads the [session index](../session-index/) and falls back to
+  OpenCode's paged root list if the index cannot answer. An incomplete
+  inventory leaves existing timers alone and retries with backoff while the
+  stream is connected. A disconnect drops the retry and invalidates any
+  restore still in flight; the next connect starts a fresh read.
+- The compaction hook in our OpenCode plugin asks
+  `POST /api/openchamber/agent-tool/lead-compaction` on every compaction. Only a
+  compaction this runtime started within the last 2 minutes, for a lead that
+  has a brief, gets a note, and only when the session's running compaction
+  carries the input id the runtime sent with its request; every other one, a
+  context that cannot be read, and any failure to ask fall back to the
+  model's summary.
+- Workflow runs start without approval when `agentWorkflowAutoApprove` is on
+  (every session), or when `agentWorkflowAutoApproveLeads` is on and the
+  proposing session is a lead.
+
+## Decisions
+
+### Why an agent may start a lead but not make one of an existing session
+
+Users ask their agent to start a lead for a direction. A new session carries
+no history that the mark would re-frame, and the user asked for it. Marking an existing session
+would hand an agent the choice of who directs work, so that stays in the
+session menu.
+
+### Why the digest is metadata and not part of the brief entry
+
+OpenCode resends an instruction entry's whole value whenever it changes. A
+digest inside the brief entry would resend up to 12,000 characters each time
+the lead updates a line of status. The digest is what the user reads, so it
+lives where the UI already gets live session state.
+
+### Why sleep compaction writes its own note and not a model summary
+
+A lead often sleeps for hours with hundreds of thousands of tokens of
+context. Waking it reads them all cold, which spends subscription quota as
+well as money, and a model summary costs one more full read. What a lead
+needs after sleeping is already written down: the brief (an entry, kept
+through compaction), the digest, and its children's states. The note says
+where the full history is (`session.messages`); OpenCode keeps the recent
+tail verbatim beside it. A lead with no brief still sleeps, with the model's
+summary: the digest is written for the user and cannot stand in for the
+conversation, and one summary read now saves the same cold read at waking.
+
+### Why an unknown cache counts as an hour and not as 5 minutes
+
+Most providers keep a prompt cache past 5 minutes and do not say how long:
+OpenAI still answered most requests from it after 30 to 60 idle minutes. A wait that is too
+long costs one cold read; one that is too short throws away a conversation that
+was still cheap to continue. Claude is the exception with a documented 5-minute
+default. Session warming keeps its own 4-minute guess, because there a ping
+that comes too late is the costly mistake.
+
+### Why the small-window threshold is three quarters and not a lower share
+
+A lead wakes from a compaction with 70,000 to 90,000 tokens when its rules,
+tools and kept messages are large. A lower share would compact a 128k model
+again after every turn; OpenCode's own automatic compaction starts at 85%.
+
+### Why the last checks and the request share the lead's archive queue
+
+An archived lead keeps its mark, and a prompt that does not come from the
+user, such as a queued send, runs a turn without restoring it, so its next
+idle arms a timer again. So the archive is decided when the timer fires, in
+the session's archive queue (`runForSession`,
+`../openchamber-sessions/session-archive.ts`): the quiet mark, the session
+record, the running sessions (once the mark is set, the quiet filter hides a
+turn that starts from the event stream), the legacy archive file laid over
+the record (`archivedWithOverlay`, as in the session index), then the
+compaction request. An archive, restore or legacy migration made by this
+server lands before these steps or after the request, never during the
+folder-trust wait inside the guarded fetch, and the mark, which the quiet
+filter keeps for 30 seconds, is set only once the queue lets the attempt in.
+A record or archive file that cannot be read skips the compaction.
+
+### Why dispatch, acknowledgement and completion are told apart
+
+The queue waits for OpenCode to acknowledge the request, which it does once
+it has admitted the compaction; the compaction completes later, as a quiet
+turn whose hook asks for the note. Each request gives up after 10 seconds.
+Before dispatch, the moment the guarded fetch hands the request on after
+folder trust (`noticeWhenSent`), a passed deadline means nothing was
+sent: the note and the mark are cleared, and the aborted signal stops the
+request if folder trust answers later. After dispatch, a passed deadline
+leaves admission unknown, so the note and the mark stay for a compaction
+OpenCode may still run and expire on their own, after 2 minutes and 30
+seconds. Either way the queue is released and Archive goes ahead. Because a
+kept note may outlive a request OpenCode never admitted, the runtime sends
+its own input id with the request and the hook's callback hands the note only
+to the running compaction with that id, so a user's `/compact` or an overflow
+compaction in that time gets the model's summary.
+
+### Why an archive stops only an attempt under way
+
+Cancelling the timer on `session.archived` would drop the sleep of a lead the
+user restores before its cache runs out, and so would moving the generation,
+which `arm()` checks too: a reconnect that sets a replacement timer meanwhile
+would lose it. So the event stops only attempts whose timer already fired,
+every one whose request has not gone out, also an older one a reconnect
+replaced: their last check before the request reads that, and a request
+still waiting on folder trust is aborted, so it never goes out. Once the request is
+dispatched, the archive is left to OpenCode. An archive made outside
+this server, straight against OpenCode or by another server on the same data
+folder, whose event arrives only after the request went out, can still race
+the compaction; closing that needs OpenCode to refuse to compact an archived
+session.
+
+### Why the lead rules draw the line by kind of work and not by size
+
+A lead decides; finding out how the project works and changing it is work at
+any size. Rules that let a lead do "small" work itself failed both ways: a
+model judged a whole task small and rewrote seven files, and a lead asked
+mid-direction to reread the code kept half of the investigation for itself
+next to a subagent doing the other half. A size is judged before the work
+starts, always toward "this looks small". The user can still say "do it
+yourself". Refusals are a rule in the text and never a ceiling on what a
+child's agent may do: users give their subagents permissions on purpose.
+
+### Why the user agrees the models and the lead does not pick them alone
+
+A lead left to pick "a strong one" and "a cheaper one" chose differently from
+one child to the next, a cheap model where the user wanted their strong one,
+and the user saw the mix only in the sidebar. Which model spends whose money
+is the user's call, so the lead settles it once per direction. It brings a
+proposal built from the user's favorites, recent models and limits, so the
+user answers "yes" or changes one line, and it keeps the agreement in the
+brief, so it survives compaction.
+
+### Why the rules are ordered by what woke the lead
+
+A lead's turns start from five things: a new goal, the user's question or
+request, a child's report, a wait it started, and a compaction. Rules written
+as one list of equal paragraphs left models to work out which applied;
+sections per wake say what to do in each, and limits and schemas stay in the
+tool descriptions, which enforce them.
+
+### Why questions and tracks are patched by id and not replaced whole
+
+A lead after a compaction does not remember its queue. While a call replaced
+the whole digest, such a lead wrote the one question it had in mind and the
+others, still unanswered, were gone. A patch touches only the ids it names,
+and the no-argument call gives the queue back to a lead that lost it.
+
+### Why an answer names a card revision and not its id
+
+A lead asks the same id again after reading the answer. An answer recorded by
+id hid that new card too. With the revision in the record, the old entry names
+a card that is gone and hides nothing. That needs a card set again to be a new
+revision when it changed or when its current revision is answered, so its
+`at` moves; an unchanged, unanswered card keeps its age.
+
+### Why the face is written by an action and not by a UI metadata patch
+
+A merge patch from the UI deletes a key it sets to null, is computed against
+what the UI shows, and lands on whatever `lead` is stored when it arrives, so
+no color was lost, a lone color could be stored, and a pick could land on a
+mark made again. The action writes the whole avatar under the metadata lock,
+only for the mark the user saw, as `lead.answer` does for answers.
+
+### Why the server records answers, before the lead is woken
+
+The UI used to send the answer first and then write the whole `answered` list
+into metadata. A lead that set the same card again in that gap found it
+unanswered, kept its revision, and the late write hid it; two clients
+answering different cards at once overwrote each other's list. `lead.answer`
+merges each change into what is stored under the digest's own update, and the
+UI calls it before the wake, so the lead always sets a card again against a
+list that already holds the answer. A failed send takes the keys back out, so
+the cards stay in the queue.
+
+### Why a question requires about
+
+Leads wrote one-line questions about a subject the user had never seen, in
+labels that meant something only inside the lead's conversation. The user
+reads a card hours later with none of that context, so a card that does not
+say which part of the product it is about is refused where it is written,
+with the reason, while the lead still knows the answer.
+
+### Why a track's state comes from the child and not from the lead's text
+
+A lead writes only during its own turns, so "running" in a track's line was
+stale as soon as the child stopped. The track carries the child's session
+id, and the UI reads that session's own status, which is live. The line holds
+what the lead alone knows: what is reached and what comes next.
+
+### Why the lead writes one line in turns the user did not start
+
+The chat folds every turn started by a child's report, a wait or a compaction
+to one line, and the user does not open them. Prose a lead wrote there was
+never read, and a later "see the cards above" pointed at nothing the user had
+seen. So in those turns the lead updates the digest and ends with the one
+line the chat shows, and everything that waits on the user is a question
+card.
+
+### Why the lead rules name wait.start and leave its children to the server
+
+A lead that ran overnight said it could only react when someone wrote to it,
+so the lead rules name `wait.start` and its sources themselves; a lead gets
+no general wake guidance. Children are the exception: each ends its turn with
+a status, the lead is woken for the ones that need it, and the server checks
+in with a child whose wait runs long or whose work ended without waking the
+lead (`../dispatch-results/`). A watchdog of the lead's own over its
+children, a script wait or a shell loop, would repeat that, so the rules keep
+`wait.start` for what no child reports on. The rules still
+say that a child that ended its turn has stopped, because a lead read
+"continuing unless you say otherwise" in a report as work under way.
+
+### Why a lead gets no general dispatch, wake and workflow guidance
+
+Those texts tell an ordinary session to do small work itself, to repeat what
+waits on the user in every reply after a wake, and never to start a workflow
+unasked. A lead's rules say the opposite on all three: work goes out, the
+digest holds what waits, and a lead starts a workflow its direction needs.
+Both in one context, models followed whichever they read last, so a lead
+gets its own rules only (`buildGuidance` in `../session-knowledge/`).
+
+### Why changes go to child sessions and not to subagents
+
+OpenCode's default depth limit lets a subagent start none of its own, so its
+work needs the lead to carry it to a reviewer and back. A child session has no
+OpenCode parent, so the limit counts from zero and it returns finished work.
+
+### Why a compaction during a turn gets no state from us
+
+The model that writes that summary reads the whole conversation, where the
+lead's `lead.digest` calls and its children's reports already are, and
+OpenCode's summary template asks for work state, including uncommitted
+changes. A state block added to the request would be summarized again with
+the rest. What the summary drops on purpose is environment such as the
+session id, which the lead gets again from the environment; the way back to
+the full history is one of the lead rules (`LEAD_GUIDANCE`), so it holds after
+any compaction. The history read starts from the last turns, because a lead
+lives for weeks and reading all of it into the context would refill it.
+
+### Why the brief entry changes only at compaction and not on every lead.brief
+
+OpenCode appends a changed entry to the conversation in full, so a lead that
+rewrites its brief each turn would carry a copy of up to 12,000 characters per
+turn until the next compaction. The lead's own `lead.brief` calls (the whole
+text or the edits) are already in its conversation, so the entry only has to
+be right where that history ends: at a compaction. The entry says it is the
+brief as the stretch began and that later calls changed it.
+
+### Why strands are units and not part of the free text
+
+Find/replace makes adding cheap and removing expensive: to drop a paragraph a
+lead has to quote it back, so briefs grew into logs up to the limit. A strand
+is replaced or closed by id, and its size bound leaves no room for a history.
+
+### Why only the lead actions throw inside a script
+
+A script that did not parse the returned string went on after a refused
+write. Throwing for every action would break scripts that read `ok: false`
+answers today, among them saved script waits, and partial failures whose
+`data` says which session was created. A lead write has no such reader.
+
+### Why handing over goes through the control route and not its own route
+
+The agent-tool routes are registered before the UI's authentication, so a UI
+route there would skip it, and the server's wiring files may not grow. The
+control route is already authenticated for the UI and the CLI; the action
+refuses calls that come from an agent's session.
+
+### Why a lead's name is its session title and not a separate field
+
+A separate direction name would show only where the code reads it, and the
+tabs, Cmd+P, search and notifications would keep the old title. The session
+title is shown everywhere already, and the user's own rename is already
+recorded as `workTitle.by === 'user'`.
+
+### Why auto-approval for leads is a second switch and not a third value
+
+`agentWorkflowAutoApprove` is a boolean that older clients read and write.
+A three-valued field would be dropped or overwritten by them; a second
+boolean keeps both working, and the Settings control shows the pair as one
+choice of three.

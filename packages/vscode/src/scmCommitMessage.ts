@@ -2,9 +2,11 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { generateBridgeCommitMessage } from './bridge-git-special-runtime';
 import { execGit } from './bridge-git-process-runtime';
-import { readMagicPromptOverrides, readSettings } from './bridge-settings-runtime';
-import { formatCommitMessageForScm, selectCommitFilePaths } from './git-commit-message';
+import { magicPrompts, readSettings } from './bridge-settings-runtime';
+import { commitRepositoryDirectory, formatCommitMessageForScm, selectCommitFilePaths } from './git-commit-message';
 import { getGitStatus } from './gitService';
+import { OPENCODE_TRUST_REQUIRED } from '../../web/server/lib/opencode-trust/index.js';
+import { assertOpenCodeDirectoryTrusted, offerOpenCodeTrustReview, OpenCodeTrustRefusedError } from './opencodeTrust';
 import type { API as GitAPI, GitExtension, Repository } from './git.d';
 import type { OpenCodeManager } from './opencode';
 
@@ -91,6 +93,7 @@ const waitForOpenCodeApiUrl = async (manager: OpenCodeManager): Promise<string> 
 export const registerGenerateCommitMessageCommand = (
   context: vscode.ExtensionContext,
   manager: OpenCodeManager,
+  reviewOpenCodeTrust: (directory: string) => Promise<void>,
 ): void => {
   context.subscriptions.push(
     vscode.commands.registerCommand(
@@ -115,13 +118,18 @@ export const registerGenerateCommitMessageCommand = (
           }
 
           await repo.status();
-          const directory = repo.rootUri.fsPath;
+          const directory = commitRepositoryDirectory(repo.rootUri.fsPath);
           const status = await getGitStatus(directory, { mode: 'light' });
           const files = selectCommitFilePaths(status.files);
           if (files.length === 0) {
             vscode.window.showInformationMessage(localize('OpenChamber: No changes to generate a commit message for'));
             return;
           }
+
+          await assertOpenCodeDirectoryTrusted(directory, {
+            method: 'POST',
+            path: '/api/experimental/generate/text',
+          });
 
           const inputBefore = repo.inputBox.value;
           const generated = await vscode.window.withProgress(
@@ -132,15 +140,13 @@ export const registerGenerateCommitMessageCommand = (
             },
             async () => {
               const apiUrl = await waitForOpenCodeApiUrl(manager);
-              const promptOverrides = readMagicPromptOverrides().overrides;
               return generateBridgeCommitMessage({
                 directory,
                 files,
                 apiUrl,
                 authHeaders: manager.getOpenCodeAuthHeaders(),
                 settings: readSettings(),
-                visiblePromptOverride: promptOverrides['git.commit.generate.visible'],
-                instructionsPromptOverride: promptOverrides['git.commit.generate.instructions'],
+                promptOverrides: await magicPrompts.overridesForDirectory(directory),
                 execGit,
               });
             },
@@ -152,6 +158,15 @@ export const registerGenerateCommitMessageCommand = (
           }
           repo.inputBox.value = formatCommitMessageForScm(generated);
         } catch (error) {
+          if (error instanceof OpenCodeTrustRefusedError && error.code === OPENCODE_TRUST_REQUIRED) {
+            offerOpenCodeTrustReview(error.directory, {
+              show: (message, ...actions) => vscode.window.showWarningMessage(message, ...actions),
+              review: reviewOpenCodeTrust,
+              message: localize('OpenChamber: OpenCode is paused for this folder until you trust the plugins and commands in its configuration'),
+              reviewLabel: localize('Review and Trust'),
+            });
+            return;
+          }
           const message = error instanceof Error ? error.message : String(error);
           vscode.window.showErrorMessage(localize('OpenChamber: Failed to generate commit message - {0}', message));
         } finally {

@@ -19,16 +19,11 @@ import { useUIStore } from '@/stores/useUIStore';
 import { useI18n } from '@/lib/i18n';
 import type { OpenChamberProjectAction } from '@/lib/openchamberConfig';
 import { useObserveProjectActionRuns, useProjectActions } from './projectActionsRunnerContext';
-import { ProjectActionRunIndicator } from './ProjectActionRunIndicator';
-import { resolveProjectActionIconName } from '@/lib/projectActions';
+import { ProjectActionAgentBadge, ProjectActionRunIndicator } from './ProjectActionRunIndicator';
+import { AUTO_DISCOVER_ACTION_ID, resolveProjectActionIconName } from '@/lib/projectActions';
 
 const CONFIGURE_ITEM_VALUE = '__configure_project_actions__';
 
-/**
- * The current project's actions, from the keyboard: Enter runs an idle action
- * and stops a running one. It opens on the action the Work Status row shows,
- * so the shortcut and Enter repeat the last run.
- */
 export const ProjectActionsDialog: React.FC = () => {
   const { t } = useI18n();
   const open = useUIStore((state) => state.isProjectActionsDialogOpen);
@@ -36,7 +31,6 @@ export const ProjectActionsDialog: React.FC = () => {
   const runner = useProjectActions();
   useObserveProjectActionRuns(open);
 
-  // Set on opening only: moving the highlight while the user navigates would fight them.
   const [highlighted, setHighlighted] = React.useState('');
   const [wasOpen, setWasOpen] = React.useState(false);
   if (open !== wasOpen) {
@@ -68,6 +62,7 @@ export const ProjectActionsDialog: React.FC = () => {
         showCloseButton={false}
       >
         <Command
+          loop
           value={highlighted}
           onValueChange={setHighlighted}
           className="[&_[cmdk-group]]:px-2 [&_[cmdk-item]]:px-2 [&_[cmdk-item]]:py-1.5 [&_[cmdk-item]]:typography-meta"
@@ -89,7 +84,7 @@ export const ProjectActionsDialog: React.FC = () => {
                         onSelect={() => actOn(entry)}
                         aria-label={run
                           ? t('projectActions.actions.stopNamedAria', { name: entry.name })
-                          : t('projectActions.actions.runNamedAria', { name: entry.name })}
+                          : entry.id === AUTO_DISCOVER_ACTION_ID ? entry.name : t('projectActions.actions.runNamedAria', { name: entry.name })}
                       >
                         <Icon name={resolveProjectActionIconName(entry)} className="size-4" />
                         <span className="min-w-0 truncate">{entry.name}</span>
@@ -98,6 +93,7 @@ export const ProjectActionsDialog: React.FC = () => {
                             {t('projectActions.menu.sharedBadge')}
                           </span>
                         ) : null}
+                        <ProjectActionAgentBadge run={run} />
                         <ProjectActionRunIndicator run={run} showIdle className="ms-auto" />
                       </CommandItem>
                     );

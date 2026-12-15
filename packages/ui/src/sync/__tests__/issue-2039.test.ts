@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test"
+import { beforeEach, describe, expect, mock, spyOn, test } from "bun:test"
 import { cyclePermissionMode } from "../../components/chat/permissionAutoAccept"
 
 const storage = new Map<string, string>()
@@ -10,13 +10,14 @@ const applyDefaultModelAgentSelectionCalls: Array<{
   projectDefaultAgent?: string | null
   projectDefaultModel?: string | null
   projectDefaultVariant?: string | null
-}> = []
+} | undefined> = []
 const activateDirectoryCalls: Array<string | null | undefined> = []
 const activationOptions: Array<{ preserveManualModel?: boolean } | undefined> = []
 let configVariantOverride: string | null | undefined
 let activationPending: Promise<void> | undefined
 let selectionSource: 'auto' | 'manual' = 'auto'
 const createdWorktreeProjects: Array<{ id: string; path: string }> = []
+let waitForCheckoutImplementation: (directory: string) => Promise<void> = async () => undefined
 // Sync's session→directory index. `createSession` writes it, and directory
 // resolution reads it as the authoritative source, so the mock has to keep one.
 const sessionDirectoryRegistry = new Map<string, string>()
@@ -44,8 +45,9 @@ const projectsState = {
 
 const getMockCalls = (fn: unknown): unknown[][] => ((fn as { mock?: { calls: unknown[][] } }).mock?.calls ?? [])
 
-mock.module("zustand", () => ({
-  create: () => (initializer: (
+mock.module("zustand", () => {
+  // Both forms: `create(initializer)` and the curried `create<State>()(initializer)`.
+  const build = (initializer: (
     set: (patch: unknown | ((state: unknown) => unknown)) => void,
     get: () => unknown,
     api?: unknown,
@@ -77,8 +79,9 @@ mock.module("zustand", () => ({
     store.subscribe = () => () => undefined
 
     return store
-  },
-}))
+  }
+  return { create: (initializer?: Parameters<typeof build>[0]) => (initializer ? build(initializer) : build) }
+})
 
 const deferredStorage: Storage = {
   getItem: (key: string) => storage.get(key) ?? null,
@@ -98,6 +101,9 @@ const deferredStorage: Storage = {
 }
 
 mock.module("@/stores/utils/safeStorage", () => ({
+  flushDeferredStorage: () => {},
+  getSafeStorage: () => deferredStorage,
+  listStorageKeys: () => [],
   getDeferredSafeStorage: () => deferredStorage,
   getSafeSessionStorage: () => deferredStorage,
   createDeferredSafeJSONStorage: () => ({
@@ -128,6 +134,9 @@ mock.module("@/stores/permissionStore", () => ({
 }))
 
 mock.module("@/stores/useConfigStore", () => ({
+  selectCatalogLoadedForDirectory: () => false,
+  selectConfigAgentsForDirectory: () => [],
+  selectProvidersForDirectory: () => [],
   useConfigStore: {
     getState: () => ({
       currentAgentName: "agent-default",
@@ -141,7 +150,7 @@ mock.module("@/stores/useConfigStore", () => ({
         activationOptions.push(options)
         await activationPending
       }),
-      applyDefaultModelAgentSelection: mock((selection: {
+      applyDefaultModelAgentSelection: mock((selection?: {
         projectDefaultAgent?: string | null
         projectDefaultModel?: string | null
         projectDefaultVariant?: string | null
@@ -211,6 +220,8 @@ mock.module("@/stores/useSkillsStore", () => ({
     }),
   },
   selectSkillsForDirectory: () => [],
+  selectAvailableSkillsForDirectory: () => [],
+  selectSkillsCatalogCompleteForDirectory: () => true,
 }))
 
 mock.module("@/components/ui", () => ({
@@ -218,6 +229,7 @@ mock.module("@/components/ui", () => ({
     error: () => undefined,
     info: () => undefined,
     success: () => undefined,
+    warning: () => undefined,
   },
 }))
 
@@ -309,6 +321,7 @@ mock.module("../sync-refs", () => ({
   getSyncMessages: () => [],
   getSyncParts: () => [],
   getAllSyncSessions: () => [],
+  getAllSyncSessionMap: () => new Map(),
   getSyncSessionDirectory: (sessionId: string) => sessionDirectoryRegistry.get(sessionId) ?? null,
   registerSessionDirectory: (sessionId: string, directory: string) => {
     sessionDirectoryRegistry.set(sessionId, directory)
@@ -333,11 +346,14 @@ mock.module("../session-actions", () => ({
       sessionDirectoryRegistry.set(session.id, sessionDirectory)
     }
     const { useSessionUIStore: store } = await import("../session-ui-store")
-    store.getState().setCurrentSession(session.id, sessionDirectory, selectionTransition)
+    store.getState().setCurrentSession(session.id, sessionDirectory, { transition: selectionTransition })
     store.getState().markSessionAsOpenChamberCreated(session.id)
     return session
   }),
   forkAfterMessage: mock(async () => undefined),
+  adoptSessionMove: () => undefined,
+  markSessionStatus: () => undefined,
+  openPendingSessionTranscript: () => undefined,
   deleteSession: mock(async () => true),
   deleteSessions: mock(async () => ({ deletedIds: [], failedIds: [] })),
   archiveSession: mock(async () => true),
@@ -348,6 +364,9 @@ mock.module("../session-actions", () => ({
   shareSession: mock(async () => undefined),
   unshareSession: mock(async () => undefined),
   optimisticSend: mock(async () => undefined),
+  commitStagedRevert: mock(async () => undefined),
+  commitSessionRevert: mock(async () => undefined),
+  waitForPendingRevert: mock(async () => undefined),
   refetchSessionMessages: mock(async () => undefined),
   revertToMessage: mock(async () => undefined),
   unrevertSession: mock(async () => undefined),
@@ -360,18 +379,28 @@ mock.module("../session-actions", () => ({
 
 mock.module("@/lib/git/branchNameGenerator", () => ({
   generateBranchName: () => "generated-branch",
+  generatedBranchPrefix: (name: string) => (name === "generated-branch" ? "" : null),
 }))
 
 mock.module("@/lib/openchamberConfig", () => ({
+  getWorktreeCreateCommand: async () => "",
   getWorktreeSetupCommands: async () => [],
   getWorktreeSetupWaitEnabled: async () => false,
+  substituteCommandVariables: (command: string) => command,
 }))
 mock.module("@/lib/sharedTrustConfirmation", () => ({
   resolveWorktreeSetupCommands: async () => [],
+  resolveWorktreeTeardownCommands: async () => [],
 }))
 
 mock.module("@/lib/worktrees/worktreeBootstrap", () => ({
   waitForWorktreeBootstrap: async () => undefined,
+  clearWorktreeBootstrapState: () => undefined,
+  getWorktreeBootstrapState: () => null,
+  markWorktreeBootstrapPending: () => undefined,
+  setWorktreeBootstrapState: () => undefined,
+  startWorktreeBootstrapWatcher: () => undefined,
+  waitForWorktreeGitReady: async (directory: string) => waitForCheckoutImplementation(directory),
 }))
 
 mock.module("@/lib/worktrees/worktreeCreate", () => ({
@@ -390,6 +419,7 @@ mock.module("@/lib/worktrees/worktreeCreate", () => ({
 
 const { materializeOpenDraftSession, useSessionUIStore } = await import("../session-ui-store")
 const { useSessionDisplayStore } = await import("@/stores/useSessionDisplayStore")
+const { useUIStore } = await import("@/stores/useUIStore")
 
 describe("issue 2039 draft auto-accept", () => {
   test("cycles the draft mode before a session exists", () => {
@@ -452,6 +482,7 @@ describe("issue 2039 draft auto-accept", () => {
     activationPending = undefined
     selectionSource = 'auto'
     createdSessionDirectory = undefined
+    useUIStore.setState({ permissionDefaultMode: "ask" })
     projectsState.projects = []
     projectsState.activeProjectId = null
     projectsState.setActiveProjectIdOnly = (projectId: string | null) => {
@@ -492,6 +523,43 @@ describe("issue 2039 draft auto-accept", () => {
     expect(createSessionCalls).toHaveLength(1)
     expect(permissionAutoAcceptCalls).toEqual([["ses_issue_2039", "safety"]])
     expect(useSessionUIStore.getState().currentSessionId).toBe("ses_issue_2039")
+  })
+
+  test("writes the Settings default onto a new space session, which no server does for it", async () => {
+    useUIStore.setState({ permissionDefaultMode: "auto" })
+    createdSessionDirectory = "/spaces/0123456789ab/project"
+    useSessionUIStore.getState().openNewSessionDraft({ target: "project", directoryOverride: "/spaces/0123456789ab/project" })
+
+    await materializeOpenDraftSession({ providerID: "provider", modelID: "model" })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(permissionAutoAcceptCalls).toEqual([["ses_issue_2039", "auto"]])
+  })
+
+  test("leaves the default to the host's server outside a space, and writes nothing for ask", async () => {
+    useUIStore.setState({ permissionDefaultMode: "auto" })
+    useSessionUIStore.getState().openNewSessionDraft({ target: "project", directoryOverride: "/repo" })
+    await materializeOpenDraftSession({ providerID: "provider", modelID: "model" })
+
+    useUIStore.setState({ permissionDefaultMode: "ask" })
+    createdSessionDirectory = "/spaces/0123456789ab/project"
+    useSessionUIStore.getState().openNewSessionDraft({ target: "project", directoryOverride: "/spaces/0123456789ab/project" })
+    await materializeOpenDraftSession({ providerID: "provider", modelID: "model" })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(permissionAutoAcceptCalls).toEqual([])
+  })
+
+  test("a choice made in a space draft wins over the Settings default", async () => {
+    useUIStore.setState({ permissionDefaultMode: "auto" })
+    createdSessionDirectory = "/spaces/0123456789ab/project"
+    useSessionUIStore.getState().openNewSessionDraft({ target: "project", directoryOverride: "/spaces/0123456789ab/project" })
+    useSessionUIStore.getState().setDraftPermissionMode("ask")
+
+    await materializeOpenDraftSession({ providerID: "provider", modelID: "model" })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(permissionAutoAcceptCalls).toEqual([["ses_issue_2039", "ask"]])
   })
 
   test("stores only an explicit draft variant as the session override", async () => {
@@ -572,7 +640,7 @@ describe("issue 2039 draft auto-accept", () => {
     expect(applyDefaultModelAgentSelectionCalls).toEqual([])
   })
 
-  test("loads the selected worktree's config when a project draft changes directories", async () => {
+  test("loads the selected worktree's config when a project draft changes directories", () => {
     const project = { id: "project-1", path: "/repo" }
     projectsState.projects = [project]
 
@@ -581,7 +649,6 @@ describe("issue 2039 draft auto-accept", () => {
       selectedProjectId: project.id,
       directoryOverride: project.path,
     })
-    await new Promise((resolve) => setTimeout(resolve, 0))
     activateDirectoryCalls.length = 0
     activationOptions.length = 0
 
@@ -589,7 +656,6 @@ describe("issue 2039 draft auto-accept", () => {
       projectId: project.id,
       directoryOverride: "/repo-worktree",
     })
-    await new Promise((resolve) => setTimeout(resolve, 0))
 
     expect(activateDirectoryCalls).toEqual(["/repo-worktree"])
     expect(activationOptions).toEqual([{ preserveManualModel: true }])
@@ -651,17 +717,15 @@ describe("issue 2039 draft auto-accept", () => {
     expect(applyDefaultModelAgentSelectionCalls).toHaveLength(appliedBeforeClose)
   })
 
-  test("reapplies global defaults when opening a fresh no-project draft", async () => {
+  test("reapplies the Chats scope defaults when opening a fresh no-project draft", async () => {
     useSessionUIStore.getState().openNewSessionDraft()
     await new Promise((resolve) => setTimeout(resolve, 0))
 
-    expect(activateDirectoryCalls).toEqual([null])
-    expect(applyDefaultModelAgentSelectionCalls.at(-1)).toEqual({
-      projectDefaultAgent: undefined,
-      projectDefaultModel: undefined,
-      projectDefaultVariant: undefined,
-    })
+    expect(activateDirectoryCalls).toEqual(["/home/test/.config/openchamber/chats"])
+    expect(applyDefaultModelAgentSelectionCalls.length).toBeGreaterThan(0)
+    expect(applyDefaultModelAgentSelectionCalls.at(-1)).toBeUndefined()
   })
+
 
   test("restores project defaults when the next draft restores the previous project target", async () => {
     const project = {
@@ -750,6 +814,7 @@ describe("issue 2039 draft auto-accept", () => {
   })
 
   test("uses the server-authoritative directory after worktree session creation", async () => {
+    projectsState.projects = [{ id: "canonical", path: "/canonical/worktree" }]
     createdSessionDirectory = "/canonical/worktree"
     useSessionUIStore.getState().openNewSessionDraft({
       directoryOverride: "/requested/worktree",
@@ -816,6 +881,55 @@ describe("assistant answer worktree routing", () => {
     } finally {
       useSessionUIStore.setState({ createSession: originalCreateSession })
     }
+  })
+
+  test("removes the new worktree and surfaces the error when its checkout never populates", async () => {
+    projectsState.projects = [{ id: "project", path: "/repo" }]
+    createdWorktreeProjects.length = 0
+    const sourceWorktree = { path: "/worktrees/source", projectDirectory: "/repo", branch: "source", label: "source" }
+    const state = useSessionUIStore.getState()
+    const originalCreateSession = state.createSession
+    const originalWorktreeMetadata = state.worktreeMetadata
+    const requests: Array<{ url: string; method: string }> = []
+    let sessionCreated = false
+
+    // The project sits on the folder `ai` of its repository, so the start folder needs the checkout.
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      requests.push({ url: String(input), method: init?.method ?? "GET" })
+      return new Response(JSON.stringify({ root: "/repo", prefix: "ai", success: true }), { status: 200 })
+    })
+    waitForCheckoutImplementation = async () => { throw new Error("checkout failed") }
+    useSessionUIStore.setState({
+      availableWorktreesByProject: new Map([["/repo", [sourceWorktree]]]),
+      worktreeMetadata: new Map([["source-session", sourceWorktree]]),
+      createSession: async () => {
+        sessionCreated = true
+        return null
+      },
+    })
+
+    try {
+      await expect(state.createSessionFromAssistantMessage({
+        sessionId: "source-session",
+        directory: "/worktrees/source",
+        text: "Implement the plan",
+      }, {
+        providerID: "provider",
+        modelID: "model",
+        variant: "",
+        agent: "build",
+        instructions: "Follow the answer",
+        createWorktree: true,
+      })).rejects.toThrow("checkout failed")
+    } finally {
+      fetchSpy.mockRestore()
+      waitForCheckoutImplementation = async () => undefined
+      useSessionUIStore.setState({ createSession: originalCreateSession, worktreeMetadata: originalWorktreeMetadata })
+      projectsState.projects = []
+    }
+
+    expect(sessionCreated).toBe(false)
+    expect(requests.some((request) => request.url.includes("worktree") && request.method !== "GET")).toBe(true)
   })
 
   test("creates a sibling worktree from the captured source worktree directory", async () => {

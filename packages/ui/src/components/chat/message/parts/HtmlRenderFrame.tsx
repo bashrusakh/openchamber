@@ -1,58 +1,65 @@
 import React from 'react';
 
-import { isCapacitorMobileApp } from '@/apps/mobileNativeChrome';
-import { Icon } from '@/components/icon/Icon';
 import { toast } from '@/components/ui';
-import { Button } from '@/components/ui/button';
+import { ToolbarTooltipButton } from '@/components/ui/action-toolbar';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
-import { useThemeSystem } from '@/contexts/useThemeSystem';
+import { Spinner } from '@/components/ui/spinner';
+import { useFrameAnnotation } from '@/components/browser/useFrameAnnotation';
+import { useEffectiveDirectory } from '@/hooks/useEffectiveDirectory';
+import type { BrowserAnnotationPayload } from '@/lib/browser/contract';
 import { isVSCodeRuntime } from '@/lib/desktop';
 import { useI18n } from '@/lib/i18n';
+import { cn } from '@/lib/utils';
 import { useUIStore } from '@/stores/useUIStore';
-import { shareFileFromNativeApp } from '@/lib/nativeFileShare';
 import type { ToolPart } from '@/lib/opencode/model';
 import { renderedPage, type RenderedPageAsk } from '@/lib/opencode/tools';
 import { answerRenderedPage } from '@/lib/renderPageAnswer';
 import { openExternalUrl } from '@/lib/url';
+import type { ChatQuoteAnchor } from '@/lib/chatQuoteAnchor';
+import { useConfigStore } from '@/stores/useConfigStore';
+import { dispatchFrameScroll, dispatchPageWaiting } from '@/components/chat/lib/scroll/timelineScrollIntent';
+import { useChatSurfaceMode } from '@/components/chat/useChatSurfaceMode';
+import { dispatchFrameSelection, frameRectInApp } from '../frameSelection';
+import {
+    clearOtherPageSelections,
+    emitPageMarkClick,
+    getPageMarks,
+    registerPageFrame,
+    subscribePageMarks,
+    type PageFrameHandle,
+} from '../pageQuoteBridge';
+import { TextSelectionMenu } from '../TextSelectionMenu';
 import {
     HTML_RENDER_MIN_HEIGHT,
     buildHtmlRenderDocument,
     clampHtmlRenderHeight,
     htmlRenderAnswerStateMessage,
+    htmlRenderClearSelectionMessage,
     htmlRenderFileName,
+    htmlRenderMarksMessage,
+    htmlRenderPointerMessage,
+    htmlRenderRevealMessage,
     htmlRenderSubmitReply,
-    htmlRenderTheme,
     htmlRenderThemeMessage,
     readHtmlRenderFrameMessage,
     type HtmlRenderAnswerState,
     type HtmlRenderKeyChord,
     type HtmlRenderSubmission,
-    type HtmlRenderTheme,
+    withPageNote,
 } from './htmlRender';
+import { pageAnswerSummary } from '../../uiBlocks/answer';
+import { NoteOnlyButton, NoteToggle, ShortTextarea } from '../../uiBlocks/NoteField';
+import { useRenderPageHtml } from './renderPageImages';
+import { saveFile } from './saveFile';
+import { useHtmlRenderTheme } from './useHtmlRenderTheme';
+import { DeclinePageButton } from './DeclinePageButton';
+import { usePageDecline } from './usePageDecline';
+import { isChatActionUnavailable, useChatActionUnavailable } from '@/components/connection/connectionRecovery';
+import { pageBlocksTurn, usePageAsk } from './usePageAsk';
+import { PageAskStatus } from './PageAskStatus';
+import { UiPageFrame } from './UiPageFrame';
+import { SharedPageCard } from '../../sharePages/SharedPageCard';
 
-const DEFAULT_SANS = '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif';
-const DEFAULT_MONO = 'ui-monospace, "SFMono-Regular", Menlo, monospace';
-
-/** The app theme as the page's variables, following theme and interface size switches live. */
-function useHtmlRenderTheme(): HtmlRenderTheme {
-    const { currentTheme } = useThemeSystem();
-    // The interface size setting scales the root font, and the app's
-    // controls with it; read again whenever it changes.
-    const interfaceSize = useUIStore((state) => state.fontSize);
-    return React.useMemo(() => {
-        // The user's font settings land on the root as these variables.
-        const style = getComputedStyle(document.documentElement);
-        return htmlRenderTheme(currentTheme, {
-            rem: Number.parseFloat(style.fontSize) || 16,
-            sans: style.getPropertyValue('--font-sans').trim() || DEFAULT_SANS,
-            mono: style.getPropertyValue('--font-mono').trim() || DEFAULT_MONO,
-        });
-    }, [currentTheme, interfaceSize]);
-}
-
-// A timeline row unmounts when it scrolls away and mounts again when it comes
-// back. The page's last height is kept per call, so it comes back at its size
-// instead of growing from the minimum under the reader's scroll.
 const MAX_REMEMBERED_HEIGHTS = 500;
 const rememberedHeights = new Map<string, number>();
 const rememberHeight = (id: string, height: number) => {
@@ -64,12 +71,6 @@ const rememberHeight = (id: string, height: number) => {
     }
 };
 
-/**
- * Replays a chord the page passed on as if it had been pressed on the frame
- * element, so the app's shortcut handling sees an ordinary key outside any
- * text field. The matching keyup follows at once: the real one fires inside
- * the page, and the app tracks held keys for its digit shortcuts.
- */
 function replayKeyChord(frame: HTMLIFrameElement, chord: HtmlRenderKeyChord) {
     for (const type of ['keydown', 'keyup'] as const) {
         frame.dispatchEvent(new KeyboardEvent(type, { ...chord, bubbles: true, cancelable: true, composed: true }));
@@ -77,106 +78,201 @@ function replayKeyChord(frame: HTMLIFrameElement, chord: HtmlRenderKeyChord) {
 }
 
 const NO_ANSWER: HtmlRenderAnswerState = { waiting: false, answer: null };
+const NO_RECT = { top: 0, left: 0, width: 0, height: 0 };
 
 interface HtmlRenderDocumentProps {
+    partId: string;
     html: string;
     title: string;
     className?: string;
     style?: React.CSSProperties;
-    /** Nothing around the frame scrolls: the page's scrolling stops at its edges without bouncing. */
     contained?: boolean;
     answerState?: HtmlRenderAnswerState;
-    /** Delivers what the page sent with `openchamber.submit`; rejects with the reason it was not delivered. */
     onSubmit?: (submission: HtmlRenderSubmission) => Promise<void>;
+    onDecline?: () => Promise<boolean>;
+    onDeclinePlaced?: (placed: boolean) => void;
+    onScriptError?: (errors: string[]) => void;
     onContentHeight?: (height: number) => void;
+    frameRef?: React.RefObject<HTMLIFrameElement | null>;
 }
 
-/**
- * The page in a sandboxed frame. No `allow-same-origin`: the page runs in an
- * opaque origin and cannot reach the app's storage, credentials or DOM. A
- * theme switch is posted to the page instead of rebuilding it, so whatever
- * state its script holds survives.
- */
-function HtmlRenderDocument({ html, title, className, style, contained = false, answerState = NO_ANSWER, onSubmit, onContentHeight }: HtmlRenderDocumentProps) {
+function HtmlRenderDocument({
+    partId, html, title, className, style, contained = false, answerState = NO_ANSWER, onSubmit, onDecline, onDeclinePlaced, onScriptError, onContentHeight, frameRef: outerFrameRef,
+}: HtmlRenderDocumentProps) {
+    const { t } = useI18n();
     const theme = useHtmlRenderTheme();
     const [initialTheme] = React.useState(theme);
     const [initialAnswerState] = React.useState(answerState);
+    const [declineLabel] = React.useState(() => t('chat.htmlRender.decline'));
     const srcDoc = React.useMemo(
-        () => buildHtmlRenderDocument(html, initialTheme, { contained, answerState: initialAnswerState }),
-        [contained, html, initialAnswerState, initialTheme],
+        () => buildHtmlRenderDocument(html, initialTheme, { contained, answerState: initialAnswerState, declineLabel }),
+        [contained, declineLabel, html, initialAnswerState, initialTheme],
     );
     const frameRef = React.useRef<HTMLIFrameElement>(null);
+    const setFrame = React.useCallback((node: HTMLIFrameElement | null) => {
+        frameRef.current = node;
+        if (outerFrameRef) outerFrameRef.current = node;
+    }, [outerFrameRef]);
+    const handleRef = React.useRef<PageFrameHandle | null>(null);
+    const loadedRef = React.useRef(false);
+    const pendingRevealRef = React.useRef<ChatQuoteAnchor | null>(null);
 
-    // Theme and answer changes are posted, so whatever the page's script holds
-    // (the user's half-made choice) survives them.
     const postState = React.useCallback(() => {
-        // An opaque-origin page accepts messages only addressed to any origin.
         frameRef.current?.contentWindow?.postMessage(htmlRenderThemeMessage(theme), '*');
         frameRef.current?.contentWindow?.postMessage(htmlRenderAnswerStateMessage(answerState), '*');
     }, [answerState, theme]);
     React.useEffect(postState, [postState]);
 
-    const submitRef = React.useRef({ answerState, onSubmit });
+    const submitRef = React.useRef({ answerState, onSubmit, onDecline, onDeclinePlaced, onScriptError });
     React.useLayoutEffect(() => {
-        submitRef.current = { answerState, onSubmit };
-    }, [answerState, onSubmit]);
+        submitRef.current = { answerState, onSubmit, onDecline, onDeclinePlaced, onScriptError };
+    }, [answerState, onSubmit, onDecline, onDeclinePlaced, onScriptError]);
+
+    const postMarks = React.useCallback(() => {
+        frameRef.current?.contentWindow?.postMessage(htmlRenderMarksMessage(getPageMarks(partId)), '*');
+    }, [partId]);
+    React.useEffect(() => {
+        postMarks();
+        return subscribePageMarks(partId, postMarks);
+    }, [partId, postMarks]);
+
+    const pointerOverRef = React.useRef(false);
+    const postPointer = React.useCallback((over: boolean) => {
+        pointerOverRef.current = over;
+        frameRef.current?.contentWindow?.postMessage(htmlRenderPointerMessage(over), '*');
+    }, []);
+
+    const [shown, setShown] = React.useState(false);
+    const handleLoad = React.useCallback(() => {
+        setShown(true);
+        loadedRef.current = true;
+        postState();
+        postMarks();
+        if (pointerOverRef.current) postPointer(true);
+        const pending = pendingRevealRef.current;
+        pendingRevealRef.current = null;
+        if (pending) frameRef.current?.contentWindow?.postMessage(htmlRenderRevealMessage(pending), '*');
+    }, [postMarks, postPointer, postState]);
+
+    React.useEffect(() => {
+        const frame = frameRef.current;
+        if (!frame) return;
+        const handle: PageFrameHandle = {
+            partId,
+            reveal: (anchor) => {
+                frame.scrollIntoView({ block: 'center', inline: 'nearest' });
+                if (loadedRef.current) {
+                    frame.contentWindow?.postMessage(htmlRenderRevealMessage(anchor), '*');
+                } else {
+                    pendingRevealRef.current = anchor;
+                }
+            },
+            clearSelection: (dismiss = true) => {
+                frame.contentWindow?.postMessage(htmlRenderClearSelectionMessage(), '*');
+                dispatchFrameSelection(frame, { text: '', rect: NO_RECT, dismiss });
+            },
+        };
+        handleRef.current = handle;
+        const unregister = registerPageFrame(handle);
+        return () => {
+            unregister();
+            handleRef.current = null;
+        };
+    }, [partId]);
 
     React.useEffect(() => {
         const handleMessage = (event: MessageEvent) => {
             const frame = frameRef.current;
             if (!frame || event.source !== frame.contentWindow) return;
             const message = readHtmlRenderFrameMessage(event);
-            if (message?.kind === 'size') onContentHeight?.(message.height);
+            if (message?.kind === 'size') {
+                setShown(true);
+                onContentHeight?.(message.height);
+            }
             if (message?.kind === 'open-link') void openExternalUrl(message.url);
             if (message?.kind === 'key') replayKeyChord(frame, message.chord);
+            if (message?.kind === 'scroll') dispatchFrameScroll(frame, message.direction);
             if (message?.kind === 'submit') {
                 const reply = (error?: string) => frame.contentWindow?.postMessage(htmlRenderSubmitReply(message.id, error), '*');
                 const { answerState: current, onSubmit: deliver } = submitRef.current;
                 if (!deliver || !current.waiting) return reply('This page is not waiting for an answer');
-                // The page's own check can be skipped by the page, so the
-                // gesture is checked here too: a click in the frame activates
-                // this window as well, and a page that sends on its own does not.
                 if (navigator.userActivation && !navigator.userActivation.isActive) return reply('openchamber.submit works only from a click');
                 if (!message.submission.summary) return reply('summary is required: the choice in a few words');
                 deliver(message.submission).then(() => reply(), (error) => reply(error instanceof Error ? error.message : String(error)));
             }
+            if (message?.kind === 'decline') {
+                const { answerState: current, onDecline: decline } = submitRef.current;
+                if (!decline || !current.waiting || (navigator.userActivation && !navigator.userActivation.isActive)) {
+                    frame.contentWindow?.postMessage(htmlRenderAnswerStateMessage(current), '*');
+                } else {
+                    void decline().then((declined) => {
+                        if (!declined) {
+                            frameRef.current?.contentWindow?.postMessage(htmlRenderAnswerStateMessage(submitRef.current.answerState), '*');
+                        }
+                    });
+                }
+            }
+            if (message?.kind === 'decline-placed') submitRef.current.onDeclinePlaced?.(message.placed);
+            if (message?.kind === 'script-error') submitRef.current.onScriptError?.(message.errors);
+            if (message?.kind === 'selection') {
+                const handle = handleRef.current;
+                if (message.text || message.dismiss) {
+                    window.getSelection()?.removeAllRanges();
+                    if (handle) clearOtherPageSelections(handle, Boolean(message.text));
+                }
+                dispatchFrameSelection(frame, {
+                    text: message.text,
+                    rect: message.rect,
+                    anchor: message.anchor ? { ...message.anchor, page: { partId } } : undefined,
+                    clear: handle?.clearSelection,
+                });
+            }
+            if (message?.kind === 'selection-escape') handleRef.current?.clearSelection();
+            if (message?.kind === 'mark-click') {
+                emitPageMarkClick({
+                    partId,
+                    markId: message.id,
+                    measure: () => frameRectInApp(frame, message.rect),
+                    portalTarget: frame.closest<HTMLElement>('[data-slot="dialog-content"]'),
+                });
+            }
         };
         window.addEventListener('message', handleMessage);
         return () => window.removeEventListener('message', handleMessage);
-    }, [onContentHeight]);
+    }, [onContentHeight, partId]);
 
     return (
         <iframe
-            ref={frameRef}
+            ref={setFrame}
             title={title}
             srcDoc={srcDoc}
             sandbox="allow-scripts allow-forms"
-            onLoad={postState}
+            onLoad={handleLoad}
+            onPointerEnter={() => postPointer(true)}
+            onPointerLeave={() => postPointer(false)}
             className={className}
-            // A frame whose color scheme differs from the page's own paints an
-            // opaque canvas; matching it keeps the page on the chat background.
-            style={{ ...style, colorScheme: theme.appearance }}
+            style={{ ...style, colorScheme: theme.appearance, opacity: shown ? undefined : 0 }}
         />
     );
 }
 
-/**
- * The page in the full-screen dialog: inset from the dialog's edges, and as
- * tall as it needs. The dialog grows with it up to the window and the page
- * scrolls inside past that, so a short page leaves no empty half-screen.
- */
-function FullscreenPage({ html, title, initialHeight, answerState, onSubmit }: {
+function FullscreenPage({ partId, messageId, html, title, initialHeight, answerState, onSubmit, onDecline, controls }: {
+    partId: string;
+    messageId: string;
     html: string;
     title: string;
     initialHeight: number;
     answerState: HtmlRenderAnswerState;
     onSubmit: (submission: HtmlRenderSubmission) => Promise<void>;
+    onDecline: () => Promise<boolean>;
+    controls: React.ReactNode;
 }) {
     const [height, setHeight] = React.useState(initialHeight);
     const handleContentHeight = React.useCallback((contentHeight: number) => setHeight(Math.ceil(contentHeight)), []);
     return (
-        <div className="flex min-h-0 flex-col px-5 pb-5">
+        <PageSelectionScope messageId={messageId} className="flex min-h-0 flex-col px-5 pb-5">
             <HtmlRenderDocument
+                partId={partId}
                 html={html}
                 title={title}
                 className="block min-h-0 w-full shrink border-0 bg-transparent"
@@ -184,18 +280,53 @@ function FullscreenPage({ html, title, initialHeight, answerState, onSubmit }: {
                 contained
                 answerState={answerState}
                 onSubmit={onSubmit}
+                onDecline={onDecline}
                 onContentHeight={handleContentHeight}
+            />
+            {controls ? <div className="shrink-0">{controls}</div> : null}
+        </PageSelectionScope>
+    );
+}
+
+function PageSelectionScope({
+    messageId,
+    className,
+    style,
+    partId,
+    children,
+}: {
+    messageId: string;
+    className?: string;
+    style?: React.CSSProperties;
+    partId?: string;
+    children: React.ReactNode;
+}) {
+    const scopeRef = React.useRef<HTMLDivElement>(null);
+    const chatSurfaceMode = useChatSurfaceMode();
+    const showMessageTTSButtons = useConfigStore((state) => state.showMessageTTSButtons);
+    return (
+        <div ref={scopeRef} className={className} style={style} data-html-render={partId}>
+            {children}
+            <TextSelectionMenu
+                containerRef={scopeRef}
+                readingKey={messageId}
+                canReadAloud={chatSurfaceMode !== 'mini-chat' && showMessageTTSButtons}
+                frameSelections
             />
         </div>
     );
 }
 
-/** The page an `openchamber_render` call showed, or nothing for any other part. */
 export function ShownPage({ part }: { part: ToolPart }) {
-    // Kept while the call's state is the same object, so the page is not sent
-    // its answer state again on every render.
+    const { t } = useI18n();
     const page = React.useMemo(() => renderedPage(part.tool, part.state), [part.tool, part.state]);
-    return page ? <HtmlRenderFrame part={part} html={page.html} title={page.title} ask={page.ask} /> : null;
+    const ask = usePageAsk(part, page?.ask);
+    if (!page || !ask) return null;
+    const plainPage = page.ui
+        ? <UiPageFrame part={part} source={page.ui} ask={ask} />
+        : page.html ? <HtmlRenderFrame part={part} html={page.html} title={page.title || t('chat.htmlRender.untitled')} ask={ask} /> : null;
+    if (page.share) return <SharedPageCard part={part} page={{ ...page, share: page.share }} plainPage={plainPage} />;
+    return plainPage;
 }
 
 interface HtmlRenderFrameProps {
@@ -205,17 +336,28 @@ interface HtmlRenderFrameProps {
     ask: RenderedPageAsk;
 }
 
-/**
- * A page an agent showed with `openchamber_render`, inline in the reply. The
- * frame takes the height the page reports, so the page scrolls with the chat;
- * full screen and download sit in the corner.
- */
 function HtmlRenderFrame({ part, html, title, ask }: HtmlRenderFrameProps) {
     const { t } = useI18n();
     const partId = part.id;
+    const messageId = part.messageID;
     const theme = useHtmlRenderTheme();
+    const loadedHtml = useRenderPageHtml(part, html);
+    const pageHtml = loadedHtml ?? html;
     const [height, setHeight] = React.useState(() => rememberedHeights.get(partId) ?? HTML_RENDER_MIN_HEIGHT);
     const [fullscreen, setFullscreen] = React.useState(false);
+
+    const frameRef = React.useRef<HTMLIFrameElement>(null);
+    const directory = useEffectiveDirectory() ?? '';
+    const describePage = React.useCallback((payload: BrowserAnnotationPayload): BrowserAnnotationPayload => (
+        { ...payload, pageUrl: '', pageTitle: title }
+    ), [title]);
+    const annotation = useFrameAnnotation({
+        frameRef,
+        directory,
+        pageKey: partId,
+        intro: t('chat.htmlRender.annotate.intro'),
+        describePage,
+    });
 
     const handleContentHeight = React.useCallback((contentHeight: number) => {
         const next = clampHtmlRenderHeight(contentHeight);
@@ -223,43 +365,42 @@ function HtmlRenderFrame({ part, html, title, ask }: HtmlRenderFrameProps) {
         setHeight(next);
     }, [partId]);
 
-    // On a phone the page is already as wide as the screen, so neither a
-    // bigger view nor a saved file helps there. VS Code has no save route for
-    // HTML, so it offers no download either.
     const isMobile = useUIStore((state) => state.isMobile);
     const canDownload = !isVSCodeRuntime();
     const handleDownload = React.useCallback(async () => {
         const fileName = htmlRenderFileName(title);
-        // The saved page carries the theme it was viewed in, so it opens the
-        // same way outside the app.
-        const file = new File([buildHtmlRenderDocument(html, theme)], fileName, { type: 'text/html' });
+        const file = new File([buildHtmlRenderDocument(pageHtml, theme)], fileName, { type: 'text/html' });
         try {
-            if (isCapacitorMobileApp()) {
-                await shareFileFromNativeApp(file);
-                return;
-            }
-            const url = URL.createObjectURL(file);
-            const link = document.createElement('a');
-            link.download = fileName;
-            link.href = url;
-            document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-            URL.revokeObjectURL(url);
+            await saveFile(file);
         } catch {
             toast.error(t('chat.htmlRender.downloadFailed'));
         }
-    }, [html, t, theme, title]);
+    }, [pageHtml, t, theme, title]);
 
-    // What this client sent, shown until the call completes with the answer
-    // OpenCode stores.
     const [sent, setSent] = React.useState<HtmlRenderSubmission | null>(null);
+    const [submitting, setSubmitting] = React.useState(false);
+    const [note, setNote] = React.useState('');
+    const [noteOpen, setNoteOpen] = React.useState(false);
+    const offline = useChatActionUnavailable();
+    const [scriptErrors, setScriptErrors] = React.useState<string[] | null>(null);
+    const [notDrawnReport, setNotDrawnReport] = React.useState<'idle' | 'sending' | 'sent' | 'failed'>('idle');
+    const notDrawnSent = notDrawnReport === 'sent';
+    const answeredSummary = ask.kind === 'answered' ? ask.summary : sent?.summary;
+    const pageOpen = ask.kind === 'waiting' && answeredSummary === undefined && !notDrawnSent;
+    const [decline, sendDecline, declineConfirmDialog] = usePageDecline(
+        part.sessionID,
+        part.callID,
+        pageOpen && !offline && !submitting && notDrawnReport !== 'sending',
+    );
+    const handleDecline = React.useCallback(() => sendDecline(note.trim().length > 0), [note, sendDecline]);
     const answerState = React.useMemo<HtmlRenderAnswerState>(() => {
         if (ask.kind === 'answered') return { waiting: false, answer: ask.data };
         if (sent) return { waiting: false, answer: sent.data };
-        return { waiting: ask.kind === 'waiting', answer: null };
-    }, [ask, sent]);
-    const handleSubmit = React.useCallback(async (submission: HtmlRenderSubmission) => {
+        return { waiting: ask.kind === 'waiting' && decline === 'idle', answer: null };
+    }, [ask, sent, decline]);
+    const deliverAnswer = React.useCallback(async (submission: HtmlRenderSubmission) => {
+        if (isChatActionUnavailable()) throw new Error(t('connection.unavailable.reconnectToSubmit'));
+        setSubmitting(true);
         try {
             await answerRenderedPage({ sessionId: part.sessionID, callId: part.callID, ...submission });
             setSent(submission);
@@ -267,71 +408,147 @@ function HtmlRenderFrame({ part, html, title, ask }: HtmlRenderFrameProps) {
             const message = error instanceof Error ? error.message : String(error);
             toast.error(t('chat.htmlRender.answerFailed'), { description: message });
             throw error;
+        } finally {
+            setSubmitting(false);
         }
     }, [part.callID, part.sessionID, t]);
-    const answeredSummary = ask.kind === 'answered' ? ask.summary : sent?.summary;
-    const status = answeredSummary !== undefined
-        ? t('chat.htmlRender.answered', { summary: answeredSummary })
-        : ask.kind === 'waiting'
-            ? t('chat.htmlRender.waiting')
-            : ask.kind === 'answered-in-chat'
-                ? t('chat.htmlRender.answeredInChat')
-                : ask.kind === 'unanswered' ? t('chat.htmlRender.unanswered') : null;
+    const handleSubmit = React.useCallback(
+        (submission: HtmlRenderSubmission) => deliverAnswer(withPageNote(submission, note, t('chat.uiBlock.note.label'))),
+        [deliverAnswer, note, t],
+    );
+    const answerWithNoteOnly = React.useCallback(() => {
+        const trimmed = note.trim();
+        if (!trimmed) return;
+        deliverAnswer({ summary: pageAnswerSummary(`${t('chat.uiBlock.note.label')}: ${trimmed}`), data: { note: trimmed } }).catch(() => {});
+    }, [deliverAnswer, note, t]);
+    const waiting = pageOpen && decline !== 'declined';
+    const notDrawn = scriptErrors !== null && (waiting || notDrawnSent || ask.kind === 'not-drawn');
+    const handleScriptError = React.useCallback((errors: string[]) => {
+        setScriptErrors(errors);
+        if (isChatActionUnavailable() || !waiting || decline !== 'idle' || notDrawnReport !== 'idle') return;
+        setNotDrawnReport('sending');
+        answerRenderedPage({ sessionId: part.sessionID, callId: part.callID, notDrawn: errors })
+            .then(() => setNotDrawnReport('sent'), () => setNotDrawnReport('failed'));
+    }, [decline, notDrawnReport, part.callID, part.sessionID, waiting]);
+    const canAnnotate = !isVSCodeRuntime() && loadedHtml !== null && !notDrawn;
+    const blocking = waiting && pageBlocksTurn(ask);
+    const [declineInPage, setDeclineInPage] = React.useState<boolean | null>(null);
+    const declineButton = waiting && declineInPage === false
+        ? <DeclinePageButton onDecline={() => { void handleDecline(); }} disabled={offline || submitting || decline === 'sending' || notDrawnReport === 'sending'} />
+        : null;
+    const noteShown = waiting && !notDrawn && loadedHtml !== null;
+    const answerControls = noteShown || declineButton ? (
+        <>
+            {noteShown ? (
+                <div className="mt-2 flex flex-col gap-2" data-html-render-note="">
+                    {noteOpen ? (
+                        <ShortTextarea
+                            value={note}
+                            placeholder={t('chat.uiBlock.note.placeholder')}
+                            aria-label={t('chat.uiBlock.note.label')}
+                            disabled={submitting}
+                            onChange={(event) => setNote(event.target.value)}
+                            rows={2}
+                            autoFocus
+                        />
+                    ) : <NoteToggle onOpen={() => setNoteOpen(true)} />}
+                </div>
+            ) : null}
+            {declineButton || (noteShown && noteOpen) ? (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                    {noteShown && noteOpen ? (
+                        <NoteOnlyButton
+                            outline
+                            note={note}
+                            disabled={offline || submitting || decline !== 'idle' || notDrawnReport === 'sending'}
+                            onAnswer={answerWithNoteOnly}
+                        />
+                    ) : null}
+                    {declineButton}
+                </div>
+            ) : null}
+        </>
+    ) : null;
+    const blockRef = React.useRef<HTMLDivElement>(null);
+    React.useEffect(() => {
+        if (blocking) dispatchPageWaiting(blockRef.current);
+    }, [height, blocking]);
 
     return (
-        <div className="my-2">
-        <div className="group/html-render relative" style={{ height }} data-html-render={partId}>
-            <HtmlRenderDocument
-                html={html}
-                title={title}
-                className="block size-full border-0 bg-transparent"
-                answerState={answerState}
-                onSubmit={handleSubmit}
-                onContentHeight={handleContentHeight}
-            />
+        <div ref={blockRef} className="group/html-render my-2" data-waiting-page={blocking ? partId : undefined}>
+        {waiting && offline ? <p className="typography-meta text-muted-foreground">{t('connection.unavailable.reconnectToSubmit')}</p> : null}
+        {isMobile ? null : (
+            <div className={cn(
+                'flex h-6 items-center justify-end gap-0.5 opacity-0 transition-opacity duration-150 has-[:focus-visible]:opacity-100 group-hover/html-render:opacity-100 pointer-coarse:opacity-100',
+                annotation.isAnnotating && 'opacity-100',
+            )}>
+                {canAnnotate ? (
+                    <ToolbarTooltipButton
+                        label={t('contextPanel.browser.annotate.toggle')}
+                        icon="markup"
+                        pressed={annotation.isAnnotating}
+                        onClick={annotation.toggle}
+                    />
+                ) : null}
+                {notDrawn || loadedHtml === null ? null : (
+                    <ToolbarTooltipButton label={t('chat.htmlRender.fullscreen')} icon="fullscreen" onClick={() => setFullscreen(true)} />
+                )}
+                {canDownload ? (
+                    <ToolbarTooltipButton label={t('chat.htmlRender.download')} icon="download" onClick={() => { void handleDownload(); }} />
+                ) : null}
+            </div>
+        )}
+        <PageSelectionScope messageId={messageId} partId={partId} className={cn('relative', notDrawn && 'hidden')} style={{ height }}>
+            {loadedHtml === null ? (
+                <div className="flex items-center gap-1 typography-meta text-muted-foreground" data-html-render-loading="">
+                    <Spinner className="size-3.5" aria-hidden />
+                    {t('chat.htmlRender.loadingImages')}
+                </div>
+            ) : (
+                <HtmlRenderDocument
+                    partId={partId}
+                    html={loadedHtml}
+                    title={title}
+                    className="block size-full border-0 bg-transparent"
+                    answerState={answerState}
+                    onSubmit={handleSubmit}
+                    onDecline={handleDecline}
+                    onDeclinePlaced={setDeclineInPage}
+                    onScriptError={handleScriptError}
+                    onContentHeight={handleContentHeight}
+                    frameRef={frameRef}
+                />
+            )}
             {isMobile ? null : (
                 <>
-                    <div className="absolute end-1 top-1 flex gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 pointer-coarse:opacity-100">
-                        <Button
-                            variant="outline"
-                            size="icon"
-                            aria-label={t('chat.htmlRender.fullscreen')}
-                            title={t('chat.htmlRender.fullscreen')}
-                            onClick={() => setFullscreen(true)}
-                        >
-                            <Icon name="fullscreen" />
-                        </Button>
-                        {canDownload ? (
-                            <Button
-                                variant="outline"
-                                size="icon"
-                                aria-label={t('chat.htmlRender.download')}
-                                title={t('chat.htmlRender.download')}
-                                onClick={() => { void handleDownload(); }}
-                            >
-                                <Icon name="download" />
-                            </Button>
-                        ) : null}
-                    </div>
                     <Dialog open={fullscreen} onOpenChange={setFullscreen}>
                         <DialogContent className="max-w-[min(72rem,100%)] gap-0 overflow-hidden bg-background p-0">
                             <DialogTitle className="truncate px-5 py-4 pe-12">{title}</DialogTitle>
                             {fullscreen ? (
-                                <FullscreenPage html={html} title={title} initialHeight={height} answerState={answerState} onSubmit={handleSubmit} />
+                                <FullscreenPage
+                                    partId={partId}
+                                    messageId={messageId}
+                                    html={pageHtml}
+                                    title={title}
+                                    initialHeight={height}
+                                    answerState={answerState}
+                                    onSubmit={handleSubmit}
+                                    onDecline={handleDecline}
+                                    controls={answerControls}
+                                />
                             ) : null}
                         </DialogContent>
                     </Dialog>
                 </>
             )}
-        </div>
-        {status ? (
-            <div className="mt-1 flex items-center gap-1.5 typography-meta text-muted-foreground" data-html-render-status={ask.kind}>
-                {ask.kind === 'waiting' && answeredSummary === undefined ? (
-                    <span aria-hidden="true" className="size-1.5 shrink-0 animate-pulse rounded-full bg-[var(--primary-base)]" />
-                ) : null}
-                <span className="min-w-0 truncate" title={status}>{status}</span>
-            </div>
-        ) : null}
+        </PageSelectionScope>
+        {notDrawn ? <div className="typography-meta text-[var(--status-error)]" data-html-render-not-drawn="">{t('chat.htmlRender.pageNotDrawn')}</div> : null}
+        {answerControls}
+        {declineConfirmDialog}
+        <PageAskStatus
+            ask={notDrawnSent && ask.kind !== 'not-drawn' ? { kind: 'not-drawn' } : decline === 'declined' && ask.kind === 'waiting' ? { kind: 'declined' } : ask}
+            answeredSummary={answeredSummary}
+        />
         </div>
     );
 }

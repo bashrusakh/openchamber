@@ -6,8 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
 
+import { createLocalPlace, createTestHost, makeBait, removeTestHosts } from './code-in-bait.js';
 import { SpaceError } from './errors.js';
 import { createSpaceJourney } from './journey.js';
 import { createLoginKeeper } from './login-keeper.js';
@@ -33,9 +34,10 @@ const until = async (check, timeoutMs = 3_000) => {
 afterEach(() => {
   for (const folder of folders.splice(0)) fs.rmSync(folder, { recursive: true, force: true });
 });
+afterAll(removeTestHosts);
 
 /** A journey on fresh stand-ins. `failAt` names a stand-in step that rejects. */
-const journeyWith = ({ readHostLogin = null, hostProviders = undefined, failAt = null, place = createMemoryPlace(), morePlaces = [], projects = [PROJECT], historyStatus = 'sent', holdCodeIn = false, holdCodeOut = false, holdIdleSave = false, holdReady = false, holdLoginRow = false, hostEnvironment = {}, hostLogin = null, dataDir = null, archiveChats = null, logger = quiet, resolveDirectory = undefined } = {}) => {
+const journeyWith = ({ readHostLogin = null, hostProviders = undefined, hostCatalog = undefined, failAt = null, place = createMemoryPlace(), morePlaces = [], projects = [PROJECT], historyStatus = 'sent', holdCodeIn = false, holdCodeOut = false, holdIdleSave = false, holdReady = false, holdLoginRow = false, hostEnvironment = {}, hostLogin = null, dataDir = null, archiveChats = null, logger = quiet, resolveDirectory = undefined, realCodeIn = null } = {}) => {
   // With `holdCodeIn`, code in waits until the test lets it go, so a creation stays under way;
   // `holdCodeOut` does the same for the fetch of an apply.
   let releaseCodeIn = () => {};
@@ -63,6 +65,9 @@ const journeyWith = ({ readHostLogin = null, hostProviders = undefined, failAt =
   // `calls` so the order of the other steps reads as it did before 5d-3.
   const idle = { saved: null, writes: [], release: () => {} };
   const idleSaveHeld = new Promise((resolve) => { idle.release = resolve; });
+  // The permission mode a new chat starts in, as the host's settings hold it, and each one said to a server inside.
+  const defaultMode = { saved: 'auto', writes: [] };
+  const userTaskTitles = [];
   // With `holdReady`, the server inside reports ready only when the test lets it, so the login
   // row's repair after a start waits where a real server inside would still be starting.
   let releaseReady = () => {};
@@ -70,6 +75,8 @@ const journeyWith = ({ readHostLogin = null, hostProviders = undefined, failAt =
   const serverInside = {
     writeToken: async (spaceId, token) => { calls.push(['writeToken', spaceId, token]); fail('writeToken'); },
     writeIdleStop: async (spaceId, setting) => { fail('writeIdleStop'); idle.writes.push([spaceId, setting]); },
+    writePermissionDefault: async (spaceId, setting) => { fail('writePermissionDefault'); defaultMode.writes.push([spaceId, setting]); },
+    writeUserTaskTitle: async (spaceId, setting) => { fail('writeUserTaskTitle'); userTaskTitles.push([spaceId, setting]); },
     waitUntilReady: async (spaceId) => { fail('waitUntilReady'); if (holdReady) await readyHeld; calls.push(['waitUntilReady', spaceId]); },
   };
   const restartOpenCodeInside = async (spaceId) => { calls.push(['restartOpenCodeInside', spaceId]); fail('restartOpenCodeInside'); };
@@ -79,11 +86,11 @@ const journeyWith = ({ readHostLogin = null, hostProviders = undefined, failAt =
   const loginRowHeld = new Promise((resolve) => { releaseLoginRow = resolve; });
   const spaceOpenCode = {
     // The host's custom provider definitions travel as a fourth element only when there are any, so the older expectations read as before.
-    writeProviderConfig: async (spaceId, grants, customProviders) => { calls.push(['writeProviderConfig', spaceId, grants, ...(customProviders?.size > 0 ? [customProviders] : [])]); fail('writeProviderConfig'); },
+    writeProviderConfig: async (spaceId, grants, customProviders, catalogProviders) => { calls.push(['writeProviderConfig', spaceId, grants, ...(customProviders?.size > 0 || catalogProviders?.size > 0 ? [customProviders] : []), ...(catalogProviders?.size > 0 ? [catalogProviders] : [])]); fail('writeProviderConfig'); },
     writeLogin: async (spaceId, provider, login) => { calls.push(['writeLogin', spaceId, provider, login]); if (holdLoginRow) await loginRowHeld; fail('writeLogin'); },
     removeLogin: async (spaceId, provider) => { calls.push(['removeLogin', spaceId, provider]); if (holdLoginRow) await loginRowHeld; fail('removeLogin'); },
   };
-  const codeIn = {
+  const codeIn = realCodeIn ?? {
     bringCodeIn: async (request) => {
       calls.push(['bringCodeIn', request]);
       if (holdCodeIn) await codeInHeld;
@@ -120,20 +127,56 @@ const journeyWith = ({ readHostLogin = null, hostProviders = undefined, failAt =
     readHostSecret: (name) => hostEnvironment[name],
     readHostLogin: readHostLogin ?? (async (provider) => (hostLogin && provider === 'openai' ? hostLogin : null)),
     hostProviders,
+    hostCatalog,
     folderExists: async () => true,
     resolveDirectory,
     readIdleStop: async () => idle.saved ?? { enabled: true, hours: 4 },
     saveIdleStop: async (setting) => { if (holdIdleSave) await idleSaveHeld; fail('saveIdleStop'); idle.saved = setting; },
+    readPermissionDefault: async () => ({ mode: defaultMode.saved }),
     announce: (spaceId, payload) => { events.push({ spaceId, ...payload.properties }); },
     onSpacesChanged: () => { changes.count += 1; },
     logger,
     now: () => new Date(clock.time),
   });
-  return { journey, place, records, calls, events, changes, manager, releaseCodeIn, releaseCodeOut, releaseReady, releaseLoginRow, gatekeeper, dataDir, idle, clock };
+  return { journey, place, records, calls, events, changes, manager, releaseCodeIn, releaseCodeOut, releaseReady, releaseLoginRow, gatekeeper, dataDir, idle, defaultMode, userTaskTitles, clock };
 };
 
 const REQUEST = { projectDirectory: PROJECT, name: ' Fix login ', start: 'uncommitted', network: NETWORK };
 const steps = (events, spaceId) => events.filter((event) => event.spaceId === spaceId).map((event) => event.step);
+
+describe('the journey: task naming', () => {
+  const ready = async (options) => {
+    const state = journeyWith(options);
+    const { id } = await state.journey.createSpace(REQUEST);
+    expect(await until(() => steps(state.events, id).includes('ready'))).toBe(true);
+    return { ...state, id };
+  };
+
+  it('persists a user name and delivers it on rename, start and both restarts', async () => {
+    const { journey, id, records, userTaskTitles, events } = await ready();
+    expect(userTaskTitles).toEqual([[id, { title: '' }]]);
+    userTaskTitles.length = 0;
+    expect(await journey.setTaskTitle(id, 'Mine')).toEqual({ applied: true, taskTitle: { title: 'Mine', by: 'user' } });
+    expect(records.read(id).record.taskTitle).toEqual({ title: 'Mine', by: 'user' });
+    expect(events.at(-1)).toMatchObject({ spaceId: id, taskTitle: { title: 'Mine', by: 'user' } });
+    expect(userTaskTitles).toEqual([[id, { title: 'Mine' }]]);
+    await journey.stopSpace(id);
+    expect((await journey.listSpaces()).find((entry) => entry.id === id).taskTitle).toEqual({ title: 'Mine', by: 'user' });
+    await journey.startSpace(id);
+    await journey.restartOpenCode(id);
+    await journey.restartSpace(id);
+    expect(userTaskTitles).toHaveLength(4);
+    expect(userTaskTitles.every(([, setting]) => setting.title === 'Mine')).toBe(true);
+  });
+
+  it('keeps and announces the host name when delivery inside fails', async () => {
+    const logs = [];
+    const { journey, id, records } = await ready({ failAt: 'writeUserTaskTitle', logger: { warn: (line) => logs.push(line) } });
+    await journey.setTaskTitle(id, 'Still mine');
+    expect(records.read(id).record.taskTitle).toEqual({ title: 'Still mine', by: 'user' });
+    expect(logs.join(' ')).toContain('writeUserTaskTitle_failed');
+  });
+});
 
 describe('the journey: create', () => {
   it('answers at once, then makes the space, sets its network, brings the code in and sends the history behind it', async () => {
@@ -214,7 +257,41 @@ describe('the journey: create', () => {
     expect(space.projectDirectory).toBe(registered);
     expect(await until(() => steps(events, space.id).includes('ready'))).toBe(true);
     expect(records.read(space.id).record.repository).toBe(registered);
+    // The drive letter in either case names the same drive.
+    const lowerDrive = await journey.createSpace({ ...REQUEST, projectDirectory: 'c:/Users/me/project' });
+    expect(lowerDrive.projectDirectory).toBe(registered);
     await expect(journey.createSpace({ ...REQUEST, projectDirectory: 'C:/Users/me/other' })).rejects.toMatchObject({ code: 'project_not_registered' });
+  });
+
+  it('takes a project the settings keep with a lower-case drive letter in either case', async () => {
+    const registered = 'c:\\Users\\me\\project';
+    const { journey } = journeyWith({ projects: [registered], resolveDirectory: path.win32.resolve });
+    expect((await journey.createSpace({ ...REQUEST, projectDirectory: 'C:/Users/me/project' })).projectDirectory).toBe(registered);
+    expect((await journey.createSpace({ ...REQUEST, projectDirectory: 'c:/Users/me/project' })).projectDirectory).toBe(registered);
+  });
+
+  it.skipIf(process.platform === 'win32')('names the folder code in made for a project in a subfolder of its repository', async () => {
+    const host = createTestHost();
+    const { repo } = makeBait(host, { name: 'mono' });
+    const project = path.join(repo, 'packages', 'app');
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, 'index.js'), 'app\n');
+    // Code in runs for real, into a folder of this machine that stands in for the space.
+    let local = null;
+    const transferPlace = {
+      execArgv: async (spaceId) => { local ??= createLocalPlace(host, 'receive', spaceId); return local.place.execArgv(spaceId); },
+      exec: (...args) => local.place.exec(...args),
+    };
+    const { journey, events, records } = journeyWith({ projects: [project], realCodeIn: host.codeIn(transferPlace) });
+    const { id } = await journey.createSpace({ ...REQUEST, projectDirectory: project });
+    expect(await until(() => steps(events, id).includes('ready'), 30_000)).toBe(true);
+    expect(await until(() => records.read(id).record?.history !== 'pending', 30_000)).toBe(true);
+
+    const inside = `/spaces/${id}/mono/packages/app`;
+    expect((await journey.listSpaces())[0]).toMatchObject({ id, projectDirectory: project, directory: inside });
+    // The waiting first message goes where the ready event says.
+    expect(events.find((event) => event.spaceId === id && event.step === 'ready')).toMatchObject({ directory: inside });
+    expect(fs.readFileSync(local.local(`${inside}/index.js`), 'utf8')).toBe('app\n');
   });
 
   it('refuses a bad request before anything runs', async () => {
@@ -436,12 +513,14 @@ describe('the journey: start, stop, remove', () => {
   it('lists a space whose code never arrived as a failed creation, which Remove takes away', async () => {
     // A host that quit in the middle of bringing the code in leaves the containers running and
     // the record without a space path. The next host must not list that as a healthy space.
-    const { journey, records, place, id } = await ready();
+    const { journey, records, place, events, id } = await ready();
     records.update(id, { spacePath: null, base: null });
     expect((await journey.listSpaces())[0]).toMatchObject({ id, state: 'failed', step: 'failed', failure: { code: 'space_code_never_arrived', message: expect.stringContaining('closed before the code arrived'), details: null } });
     expect(await journey.removeSpace(id)).toMatchObject({ id, removed: true, refsRemoved: true, failures: [] });
     expect(await place.list()).toEqual([]);
     expect(records.read(id)).toEqual({ status: 'missing', record: null });
+    // Every client learns of the removal, whatever it last saw of the space.
+    expect(steps(events, id).at(-1)).toBe('removed');
   });
 
   it('removes the space, the refs in the user\'s repository and the record', async () => {
@@ -750,8 +829,8 @@ describe('the journey: grants', () => {
       await expect(journey.grantAccess(id, bad), JSON.stringify(bad)).rejects.toMatchObject({ code: 'invalid_grant_request' });
     }
     await expect(journey.grantAccess(id, openai)).rejects.toMatchObject({ code: 'secret_source_missing', message: expect.stringContaining('OPENAI_API_KEY') });
-    // A provider that reads its key another way is refused, never accepted to fail every turn.
-    await expect(journey.grantAccess(id, { ...anthropic, provider: 'azure' })).rejects.toMatchObject({ code: 'provider_not_supported' });
+    // A provider the host's OpenCode does not offer is refused, never accepted to fail every turn.
+    await expect(journey.grantAccess(id, { ...anthropic, provider: 'azure' })).rejects.toMatchObject({ code: 'provider_not_offered' });
     expect(calls).toEqual([]);
     expect(records.read(id).record.grants).toEqual([]);
 
@@ -780,6 +859,21 @@ describe('the journey: grants', () => {
     // A later grant for the provider takes its failure off the list.
     await journey.grantAccess(id, { ...openai, secret: { kind: 'typed', value: 'sk-live-later' } });
     expect((await journey.listSpaces()).find((space) => space.id === id).accessFailures).toEqual([]);
+  });
+
+  it('refuses inherited environment members both when granting and when restoring access', async () => {
+    const hostEnvironment = {};
+    const { journey, calls, id } = await ready({ hostEnvironment });
+    const request = { ...openai, secret: { kind: 'env', name: 'constructor' } };
+    await expect(journey.grantAccess(id, request)).rejects.toMatchObject({ code: 'secret_source_missing' });
+    expect(calls).toEqual([]);
+    hostEnvironment.constructor = ENV_KEY;
+    await journey.grantAccess(id, request);
+    await journey.stopSpace(id);
+    delete hostEnvironment.constructor;
+    calls.splice(0);
+    expect(await journey.startSpace(id)).toMatchObject({ grantsRestored: [], needsAccess: ['openai'] });
+    expect(calls.filter(([name]) => name === 'addGrant')).toEqual([]);
   });
 
   it('refuses a creation whose access is not model access', async () => {
@@ -1235,6 +1329,25 @@ describe('the journey: a provider of the user\'s own', () => {
     expect(JSON.stringify(await journey.listSpaces({ access: true }))).not.toContain('sk-lighthouse');
   });
 
+  it('gives OpenCode inside the window address of each custom provider chosen at creation at its start, so a project\'s own definition cannot win', async () => {
+    const memory = createMemoryPlace();
+    const startConfigs = [];
+    const place = { ...memory, create: async (spec, options) => { startConfigs.push(options.startConfig); return memory.create(spec, options); } };
+    const { journey, events } = journeyWith({ place, hostProviders: hostProvidersOf({ 'ollama-local': OLLAMA }) });
+    // A provider the host no longer defines is left out; the grant itself fails as it would later.
+    const { id } = await journey.createSpace({ ...REQUEST, grants: [{ kind: 'custom', provider: 'ollama-local' }, { kind: 'custom', provider: 'nowhere' }] });
+    expect(await until(() => steps(events, id).includes('ready'))).toBe(true);
+    expect(startConfigs).toHaveLength(1);
+    expect(JSON.parse(startConfigs[0])).toEqual({
+      providers: { 'ollama-local': { settings: { baseURL: 'http://gatekeeper:8080/model/ollama-local', apiKey: 'space-window' } } },
+    });
+
+    const { journey: plain, events: plainEvents } = journeyWith({ place: { ...memory, create: async (spec, options) => { startConfigs.push(options.startConfig); return memory.create(spec, options); } } });
+    const { id: plainId } = await plain.createSpace(REQUEST);
+    expect(await until(() => steps(plainEvents, plainId).includes('ready'))).toBe(true);
+    expect(startConfigs[1]).toBeNull();
+  });
+
   it('refuses a provider the host does not define, one whose SDK the window cannot serve, and one without an address', async () => {
     const bedrock = { ...LIGHTHOUSE, package: 'aisdk:@ai-sdk/amazon-bedrock' };
     const noAddress = { ...LIGHTHOUSE, baseURL: null };
@@ -1273,6 +1386,99 @@ describe('the journey: a provider of the user\'s own', () => {
   it('lists the host\'s own providers for the dialogs and leaves the catalog\'s providers to their own rows', async () => {
     const { journey } = await ready({ hostProviders: hostProvidersOf({ 'ollama-local': OLLAMA, openai: LIGHTHOUSE, 'github-copilot': LIGHTHOUSE }) });
     expect(await journey.readHostCustomProviders(PROJECT)).toEqual({ providers: [{ id: 'ollama-local', name: 'Ollama (local)', hasKey: false }] });
+  });
+});
+
+describe('the journey: a provider of the host\'s catalog', () => {
+  const GO_MODELS = [{ id: 'deepseek-v4.1-flash', baseURL: 'https://opencode.ai/inference/go/openai/v1' }, { id: 'minimax-m3', baseURL: 'https://opencode.ai/inference/go/anthropic/v1' }];
+  const GO = { id: 'opencode-go', name: 'OpenCode Go', integration: 'opencode', baseURL: 'https://opencode.ai/inference/go/openai/v1', headers: { 'x-opencode-org-id': 'wrk_1' }, models: GO_MODELS, window: { upstream: 'https://opencode.ai/inference/go/', header: 'authorization' } };
+  const hostCatalogOf = (definitions, keys, logins = new Set()) => ({
+    read: async (providerId) => definitions[providerId] ?? null,
+    list: async () => Object.values(definitions).map((definition) => ({ id: definition.id, name: definition.name, supported: definition.window !== null, storedKey: keys.has(definition.integration), storedLogin: !keys.has(definition.integration) && logins.has(definition.integration) })),
+    readStoredKey: async (integration) => keys.get(integration) ?? null,
+    hasStoredLogin: async (integration) => logins.has(integration),
+  });
+  const ready = async (options) => {
+    const made = journeyWith(options);
+    const { id } = await made.journey.createSpace(REQUEST);
+    await until(() => steps(made.events, id).includes('ready'));
+    await until(() => made.records.read(id).record?.history !== 'pending');
+    made.calls.splice(0);
+    return { ...made, id };
+  };
+
+  it('gives a catalog provider by the key the host stores, through one window above every address of its models', async () => {
+    const keys = new Map([['opencode', 'sk-go']]);
+    const { journey, records, calls, id } = await ready({ hostCatalog: hostCatalogOf({ 'opencode-go': GO }, keys) });
+    const { grant } = await journey.grantAccess(id, { kind: 'model', provider: 'opencode-go', secret: { kind: 'stored' } });
+    expect(grant).toMatchObject({ kind: 'model', id: 'opencode-go', upstream: 'https://opencode.ai/inference/go/', header: 'authorization', source: { kind: 'stored', integration: 'opencode' } });
+    expect(calls).toEqual([
+      ['addGrant', id, { id: 'opencode-go', upstream: 'https://opencode.ai/inference/go/', header: 'authorization', secret: 'sk-go', headers: { 'x-opencode-org-id': 'wrk_1' } }],
+      ['writeProviderConfig', id, [expect.objectContaining({ id: 'opencode-go' })], new Map(), new Map([['opencode-go', { baseURL: GO.baseURL, models: GO_MODELS }]])],
+    ]);
+    // The record names where the key comes from, never the key.
+    expect(JSON.stringify(records.read(id).record)).not.toContain('sk-go');
+  });
+
+  it('says the stored key again after a start, read then, and leaves the grant needing access once the key is gone', async () => {
+    const keys = new Map([['opencode', 'sk-go']]);
+    const { journey, calls, gatekeeper, id } = await ready({ hostCatalog: hostCatalogOf({ 'opencode-go': GO }, keys) });
+    await journey.grantAccess(id, { kind: 'model', provider: 'opencode-go', secret: { kind: 'stored' } });
+    await journey.stopSpace(id);
+    gatekeeper.forget(id);
+    keys.set('opencode', 'sk-go-2');
+    calls.splice(0);
+    expect(await journey.startSpace(id)).toMatchObject({ grantsRestored: ['opencode-go'], needsAccess: [] });
+    expect(calls.filter(([name]) => name === 'addGrant')).toEqual([['addGrant', id, expect.objectContaining({ secret: 'sk-go-2' })]]);
+
+    await journey.stopSpace(id);
+    gatekeeper.forget(id);
+    keys.delete('opencode');
+    expect(await journey.startSpace(id)).toMatchObject({ grantsRestored: [], needsAccess: ['opencode-go'] });
+  });
+
+  it('refuses a stored key the host does not have, a provider the window cannot serve, and a catalog it cannot read', async () => {
+    const keys = new Map();
+    const { journey, records, id } = await ready({ hostCatalog: hostCatalogOf({ 'opencode-go': GO, mixed: { ...GO, id: 'mixed', window: null } }, keys) });
+    await expect(journey.grantAccess(id, { kind: 'model', provider: 'opencode-go', secret: { kind: 'stored' } })).rejects.toMatchObject({ code: 'stored_key_missing' });
+    await expect(journey.grantAccess(id, { kind: 'model', provider: 'mixed', secret: { kind: 'typed', value: 'sk' } })).rejects.toMatchObject({ code: 'provider_not_supported' });
+    await expect(journey.grantAccess(id, { kind: 'model', provider: 'anthropic', secret: { kind: 'typed', value: 'sk' } })).rejects.toMatchObject({ code: 'invalid_grant_request' });
+    expect(records.read(id).record.grants).toEqual([]);
+
+    // A host whose OpenCode does not offer the provider at all, Go without an OpenCode Console connection.
+    const nothing = await ready({ hostCatalog: hostCatalogOf({}, keys) });
+    for (const secret of [{ kind: 'stored' }, { kind: 'typed', value: 'sk' }]) {
+      await expect(nothing.journey.grantAccess(nothing.id, { kind: 'model', provider: 'opencode-go', secret })).rejects.toMatchObject({ code: 'provider_not_offered' });
+    }
+    // A host connected to the Console by a sign-in has Go and no key to give.
+    const signedIn = await ready({ hostCatalog: hostCatalogOf({ 'opencode-go': GO }, keys, new Set(['opencode'])) });
+    await expect(signedIn.journey.grantAccess(signedIn.id, { kind: 'model', provider: 'opencode-go', secret: { kind: 'stored' } })).rejects.toMatchObject({ code: 'stored_key_is_login' });
+    // A provider known by name goes to its own API, so even where the Console serves it its stored key is its own, never the Console's.
+    const consoleKeys = new Map([['opencode', 'sk-go']]);
+    const viaConsole = await ready({ hostCatalog: hostCatalogOf({ anthropic: { ...GO, id: 'anthropic', name: 'Anthropic' } }, consoleKeys) });
+    const anthropicStored = { kind: 'model', provider: 'anthropic', upstream: 'https://api.anthropic.com/v1', secret: { kind: 'stored' } };
+    expect((await viaConsole.journey.readHostCatalogProviders(PROJECT)).providers).toEqual([{ id: 'anthropic', name: 'Anthropic', supported: true, storedKey: false, storedLogin: false }]);
+    await expect(viaConsole.journey.grantAccess(viaConsole.id, anthropicStored)).rejects.toMatchObject({ code: 'stored_key_missing' });
+    consoleKeys.set('anthropic', 'sk-ant');
+    expect((await viaConsole.journey.grantAccess(viaConsole.id, anthropicStored)).grant).toMatchObject({ source: { kind: 'stored', integration: 'anthropic' } });
+    expect(viaConsole.calls.filter(([name]) => name === 'addGrant')).toEqual([['addGrant', viaConsole.id, expect.objectContaining({ upstream: 'https://api.anthropic.com/v1', secret: 'sk-ant' })]]);
+
+    const broken = await ready({ hostCatalog: { ...hostCatalogOf({}, keys), read: async () => { throw new Error('down'); } } });
+    // A catalog grant the host cannot read now fails a later grant's configuration out loud, never a silent success.
+    const flaky = { 'opencode-go': GO };
+    const held = await ready({ hostCatalog: hostCatalogOf(flaky, new Map([['opencode', 'sk-go']])), hostEnvironment: { ANTHROPIC_API_KEY: 'sk-ant' } });
+    await held.journey.grantAccess(held.id, { kind: 'model', provider: 'opencode-go', secret: { kind: 'stored' } });
+    delete flaky['opencode-go'];
+    await expect(held.journey.grantAccess(held.id, { kind: 'model', provider: 'anthropic', upstream: 'https://api.anthropic.com/v1', secret: { kind: 'env', name: 'ANTHROPIC_API_KEY' } })).rejects.toMatchObject({ code: 'host_catalog_unreadable' });
+    await expect(broken.journey.grantAccess(broken.id, { kind: 'model', provider: 'opencode-go', secret: { kind: 'typed', value: 'sk' } })).rejects.toMatchObject({ code: 'host_catalog_unreadable' });
+  });
+
+  it('lists the catalog for the dialogs, a provider known by name as served whatever the catalog says of its address', async () => {
+    const { journey } = await ready({ hostCatalog: hostCatalogOf({ 'opencode-go': GO, anthropic: { ...GO, id: 'anthropic', name: 'Anthropic', integration: 'anthropic', window: null } }, new Map([['opencode', 'sk-go']])) });
+    expect(await journey.readHostCatalogProviders(PROJECT)).toEqual({ providers: [
+      { id: 'opencode-go', name: 'OpenCode Go', supported: true, storedKey: true, storedLogin: false },
+      { id: 'anthropic', name: 'Anthropic', supported: true, storedKey: false, storedLogin: false },
+    ] });
   });
 });
 
@@ -1418,6 +1624,60 @@ describe('the journey: the project folder of a space', () => {
     const { journey } = journeyWith({ holdCodeIn: true });
     const { id } = await journey.createSpace(REQUEST);
     expect((await journey.listSpaces()).find((space) => space.id === id)).toMatchObject({ projectFolder: { path: PROJECT, found: null } });
+  });
+});
+
+describe('the journey: the default permission mode', () => {
+  const ready = async (options) => {
+    const made = journeyWith(options);
+    const { id } = await made.journey.createSpace(REQUEST);
+    await until(() => steps(made.events, id).includes('ready'));
+    return { ...made, id };
+  };
+
+  it('tells the server inside the mode when the space is made and at every start and restart', async () => {
+    const { journey, id, defaultMode } = await ready();
+    expect(defaultMode.writes).toEqual([[id, { mode: 'auto' }]]);
+    defaultMode.saved = 'safety';
+    await journey.stopSpace(id);
+    await journey.startSpace(id);
+    await journey.restartSpace(id);
+    expect(defaultMode.writes.slice(1)).toEqual([[id, { mode: 'safety' }], [id, { mode: 'safety' }]]);
+  });
+
+  it('tells every running space a changed mode, and only the running ones', async () => {
+    const { journey, id, defaultMode } = await ready();
+    const { id: other } = await journey.createSpace(REQUEST);
+    await until(() => defaultMode.writes.some(([spaceId]) => spaceId === other));
+    await journey.stopSpace(other);
+    defaultMode.writes.splice(0);
+
+    await journey.changePermissionDefault('ask');
+    expect(defaultMode.writes).toEqual([[id, { mode: 'ask' }]]);
+  });
+
+  it('says ask for a value that is no mode, so a damaged setting never answers for the user', async () => {
+    const { journey, id, defaultMode } = await ready();
+    defaultMode.writes.splice(0);
+    for (const value of [undefined, null, 'yes', true]) await journey.changePermissionDefault(value);
+    expect(defaultMode.writes).toEqual([undefined, null, 'yes', true].map(() => [id, { mode: 'ask' }]));
+  });
+
+  it('applies changes one after the other, so a space ends with the last one', async () => {
+    const { journey, id, defaultMode } = await ready();
+    defaultMode.writes.splice(0);
+    await Promise.all(['safety', 'ask', 'auto'].map((mode) => journey.changePermissionDefault(mode)));
+    expect(defaultMode.writes).toEqual(['safety', 'ask', 'auto'].map((mode) => [id, { mode }]));
+  });
+
+  it('makes and starts a space whose mode could not be written; its chats then start in ask', async () => {
+    const { journey, id, defaultMode, idle } = await ready({ failAt: 'writePermissionDefault' });
+    expect((await journey.listSpaces())[0]).toMatchObject({ id, state: 'running' });
+    await journey.stopSpace(id);
+    expect(await journey.startSpace(id)).toMatchObject({ id, state: 'running' });
+    await expect(journey.changePermissionDefault('auto')).resolves.toBeUndefined();
+    expect(defaultMode.writes).toEqual([]);
+    expect(idle.writes.map(([spaceId]) => spaceId)).toEqual([id, id]);
   });
 });
 

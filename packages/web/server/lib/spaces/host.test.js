@@ -48,6 +48,39 @@ describe('readOrCreateOwner', () => {
   });
 });
 
+describe.skipIf(process.platform === 'win32')('the SSH connection of the place on another machine', () => {
+  it('opens with the first request, carries the docker commands, and ends when the host closes', async () => {
+    const folder = fs.mkdtempSync('/tmp/oc-host-');
+    folders.push(folder);
+    const pidFile = path.join(folder, 'pid');
+    fs.writeFileSync(path.join(folder, 'ssh'), `#!/bin/sh\necho $$ >> ${pidFile}\nexec cat\n`, { mode: 0o755 });
+    vi.stubEnv('PATH', `${folder}:${process.env.PATH}`);
+    try {
+      const paths = [];
+      const host = createSpacesHost({
+        dataDir: folder,
+        sshDockerHost: 'ssh://box',
+        runCommand: async (file, args, options) => { if (args[0] === '--host') paths.push(options.env?.PATH); return { code: 0, stdout: '', stderr: '' }; },
+        logger: { warn: () => {} },
+      });
+      hosts.push(host);
+      expect(fs.existsSync(pidFile)).toBe(false);
+      const place = host.places().find((candidate) => candidate.id === 'docker-ssh');
+      await place.list();
+      expect(paths.every((value) => value === undefined)).toBe(true);
+      await vi.waitFor(async () => { await place.list(); expect(paths.at(-1)).toBeDefined(); }, { timeout: 8_000 });
+      const [pid, ...more] = fs.readFileSync(pidFile, 'utf8').trim().split('\n').map(Number);
+      expect(more).toEqual([]);
+      expect(paths.length).toBeGreaterThan(0);
+      for (const value of paths.filter(Boolean)) expect(value.startsWith(path.join(fs.realpathSync(folder), 'spaces', 'ssh'))).toBe(true);
+      host.close();
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 4_000 });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
 describe('restartOpenCodeInside', () => {
   // The server inside, as the dispatcher hands back its answer: a status and a body to read.
   const answering = (statusCode, body) => {
@@ -82,10 +115,13 @@ describe('restartOpenCodeInside', () => {
 describe('createSpacesHost', () => {
   it('starts no process of its own when it is made, and answers through the place it was given', async () => {
     let started = 0;
+    let time = 1_000_000;
     const place = createMemoryPlace();
+    const dataDir = temporary();
     const host = createSpacesHost({
-      dataDir: temporary(),
+      dataDir,
       place,
+      now: () => time,
       runCommand: async () => { started += 1; throw new Error('no process here'); },
       openCommandStream: () => { started += 1; throw new Error('no process here'); },
       logger: { warn: () => {} },
@@ -108,12 +144,22 @@ describe('createSpacesHost', () => {
     expect(await forwarded.json()).toMatchObject({ code: 'space_setup_failed' });
     const unknown = await fetch(url('/api/spaces/0f0f0f0f0f0f/health'));
     expect(unknown.status).toBe(404);
-    const guarded = await fetch(url(`/api/host?directory=/spaces/${id}/repo`));
-    expect(guarded.status).toBe(400);
+    // A request that names the space's directory takes the same way, and never reaches the host route.
+    const byDirectory = await fetch(url(`/api/host?directory=/spaces/${id}/repo`));
+    expect(byDirectory.status).toBe(502);
+    expect(await byDirectory.json()).toMatchObject({ code: 'space_setup_failed' });
     expect((await fetch(url('/api/host?directory=/home/me'))).status).toBe(200);
 
-    expect(host.skipsBodyParsing({ path: `/api/spaces/${id}/fs/raw` })).toBe(true);
-    expect(host.skipsBodyParsing({ path: '/api/fs/raw' })).toBe(false);
+    // One listing answers both questions of a request: whether the space is known, and whether its place answers.
+    createSpaceRecords({ dataDir }).write(id, { placeId: 'memory', network: { mode: 'allowlist', domains: [] } });
+    const list = vi.spyOn(place, 'list');
+    time += 60_000;
+    await fetch(url(`/api/spaces/${id}/health`));
+    expect(list).toHaveBeenCalledTimes(1);
+
+    expect(host.skipsBodyParsing({ url: `/api/spaces/${id}/fs/raw`, headers: {} })).toBe(true);
+    expect(host.skipsBodyParsing({ url: '/api/fs/raw', headers: { 'x-opencode-directory': `/spaces/${id}/repo` } })).toBe(true);
+    expect(host.skipsBodyParsing({ url: '/api/fs/raw?directory=/home/me', headers: {} })).toBe(false);
     expect(host.refuseDirectory(`/spaces/${id}/repo`)).toMatch(/isolated space/);
     expect(host.refuseDirectory('/home/me/spaces')).toBeNull();
     expect(started).toBe(0);
@@ -146,6 +192,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { createGlobalMessageStreamHub } from '../event-stream/global-hub.js';
 import { SpaceError } from './errors.js';
 import { IMAGE_CAT } from './layout.js';
+import { createSpaceRecords } from './space-records.js';
 
 const TOKEN = 'tok_' + 'a'.repeat(40);
 const ID = 'a1b2c3d4e5f6';
@@ -162,7 +209,7 @@ const startSpaceServer = async ({ sessions, status = {} }) => {
   const { createUiAuth } = await import('../ui-auth/ui-auth.js');
   const auth = createUiAuth({ password: TOKEN, readSettingsFromDiskMigrated: async () => ({}) });
   // `heldLists`, when set, holds every first-page list request until the test releases it with 'ok' or 'fail'.
-  const state = { eventStreams: [], sessions, listRequests: 0, heldLists: null };
+  const state = { eventStreams: [], controlStreams: [], taskTitle: '', sessions, listRequests: 0, heldLists: null };
   const app = express();
   app.post('/auth/session', express.json(), auth.handleSessionCreate);
   app.use('/api', auth.requireAuth);
@@ -177,6 +224,14 @@ const startSpaceServer = async ({ sessions, status = {} }) => {
     res.json({ data: page, cursor: { next: start + 2 < state.sessions.length ? String(start + 2) : undefined } });
   });
   app.get('/api/sessions/status', (_req, res) => res.json({ sessions: status }));
+  app.get('/api/openchamber/space-task-title', (_req, res) => res.json({ title: state.taskTitle, by: 'user' }));
+  app.get('/api/openchamber/events', (req, res) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.flushHeaders();
+    res.write(':ready\n\n');
+    state.controlStreams.push(res);
+    req.on('close', () => { state.controlStreams.splice(state.controlStreams.indexOf(res), 1); });
+  });
   app.get('/api/event', (req, res) => {
     res.setHeader('content-type', 'text/event-stream');
     res.flushHeaders();
@@ -222,6 +277,51 @@ describe('createSpacesHost: sessions and events', () => {
   const logger = { warn: (line) => logs.push(line) };
   afterEach(() => { logs.length = 0; });
 
+  it('owns task-title updates from an authenticated space stream and keeps user ownership on the host', async () => {
+    const space = await startSpaceServer({ sessions: [] });
+    space.state.taskTitle = 'Seed';
+    const spaces = new Map([[ID, { port: space.port, running: true, project: hashProjectDirectory('/home/me/project') }]]);
+    const dataDir = temporary();
+    const records = createSpaceRecords({ dataDir });
+    records.write(ID, { placeId: 'fake', name: 'Space', network: { mode: 'open' }, repository: '/home/me/project', spacePath: `/spaces/${ID}/project` });
+    const host = createSpacesHost({ dataDir, place: fakePlace(spaces), logger, setTimer: () => null, clearTimer: () => {}, listProjectDirectories: async () => ['/home/me/project'] });
+    hosts.push(host);
+    const hub = createGlobalMessageStreamHub({ buildOpenCodeUrl: (p) => `http://127.0.0.1:1${p}`, getOpenCodeAuthHeaders: () => ({}), deltaCoalesceWindowMs: 0, fetchImpl: async () => { throw new Error('no host upstream'); } });
+    const received = [];
+    hub.subscribeEvent((event) => received.push(event), { spaces: true });
+    await host.startEvents(hub, { broadcastUiEvent: () => {} });
+    expect(await until(() => records.read(ID).record.taskTitle?.title === 'Seed')).toBe(true);
+    const emit = (spaceId, title) => space.state.controlStreams[0].write(`data: ${JSON.stringify({ type: 'openchamber:space-task-title.updated', properties: { spaceId, title, by: 'user' } })}\n\n`);
+    emit(OTHER, 'Spoofed space');
+    emit(ID, `\u001b\u202e${'x'.repeat(130)}\nSecond line`);
+    expect(await until(() => records.read(ID).record.taskTitle?.title === 'x'.repeat(120))).toBe(true);
+    expect(records.read(ID).record.taskTitle.by).toBe('agent');
+    expect(received.filter((event) => event.payload.type === 'openchamber:space-task-title.updated').map((event) => event.payload.properties.taskTitle.title)).toEqual(['Seed', 'x'.repeat(120)]);
+    await host.journey.setTaskTitle(ID, 'User owns this');
+    emit(ID, 'Agent replacement');
+    space.state.controlStreams[0].end();
+    expect((await host.mergeSessionList({ data: [], cursor: {} })).spaces[0].taskTitle).toEqual({ title: 'User owns this', by: 'user' });
+    spaces.get(ID).running = false;
+    expect((await host.journey.listSpaces())[0].taskTitle).toEqual({ title: 'User owns this', by: 'user' });
+  });
+
+  it('marks a space of a project in a subfolder of its repository with the folder code in made for it', async () => {
+    const space = await startSpaceServer({ sessions: [] });
+    const project = '/home/me/mono/packages/app';
+    const spaces = new Map([[ID, { port: space.port, running: true, project: hashProjectDirectory(project) }], [OTHER, { port: space.port, running: true, project: hashProjectDirectory(project) }]]);
+    const dataDir = temporary();
+    const records = createSpaceRecords({ dataDir });
+    records.write(ID, { placeId: 'fake', network: { mode: 'open' }, repository: project, spacePath: `/spaces/${ID}/mono`, projectPath: `/spaces/${ID}/mono/packages/app` });
+    // A record from before code in's project path was kept names the repository's folder.
+    records.write(OTHER, { placeId: 'fake', network: { mode: 'open' }, repository: project, spacePath: `/spaces/${OTHER}/mono` });
+    const host = createSpacesHost({ dataDir, place: fakePlace(spaces), logger, setTimer: () => null, clearTimer: () => {}, listProjectDirectories: async () => [project] });
+    hosts.push(host);
+    expect((await host.mergeSessionList({ data: [], cursor: {} })).spaces).toEqual([
+      expect.objectContaining({ id: ID, projectDirectory: project, directory: `/spaces/${ID}/mono/packages/app` }),
+      expect.objectContaining({ id: OTHER, projectDirectory: project, directory: `/spaces/${OTHER}/mono` }),
+    ]);
+  });
+
   it('merges every reachable space\'s sessions after the host\'s, drops what a space may not claim, and keeps a stopped space\'s last list as stale', async () => {
     const first = await startSpaceServer({ sessions: [
       { id: 'a1', location: { directory: `/spaces/${ID}/repo` }, title: 'one', permissions: { x: 1 } },
@@ -238,8 +338,8 @@ describe('createSpacesHost: sessions and events', () => {
     const host = createSpacesHost({ dataDir: temporary(), place: fakePlace(spaces), logger, setTimer: () => null, clearTimer: () => {}, listProjectDirectories: async () => ['/home/me/project', '/home/me/other'] });
     hosts.push(host);
     const hostList = { data: [{ id: 'host-1', location: { directory: '/home/me' } }], cursor: {} };
-    const first_mark = { id: ID, name: ID, state: 'complete', sessions: 3, projectDirectory: '/home/me/project', directory: `/spaces/${ID}/project` };
-    const other_mark = (state, sessions) => ({ id: OTHER, name: OTHER, state, sessions, projectDirectory: null, directory: null });
+    const first_mark = { id: ID, name: ID, taskTitle: null, state: 'complete', sessions: 3, projectDirectory: '/home/me/project', directory: `/spaces/${ID}/project` };
+    const other_mark = (state, sessions) => ({ id: OTHER, name: OTHER, taskTitle: null, state, sessions, projectDirectory: null, directory: null });
 
     const merged = await host.mergeSessionList(hostList);
     expect(merged.data.map((item) => item.id)).toEqual(['host-1', 'a1', 'a2', 'a3', 'b1']);
@@ -370,7 +470,7 @@ describe('createSpacesHost: a place that cannot be asked', () => {
     expect((await host.journey.listSpaces())[0]).toMatchObject({ id: ID, name: 'On the box', state: 'unreachable', placeId: 'fake', projectDirectory: '/home/me/project' });
     const stale = await host.mergeSessionList(hostList);
     expect(stale.data.map((item) => item.id)).toEqual(['a1']);
-    expect(stale.spaces).toEqual([{ id: ID, name: 'On the box', state: 'stale', sessions: 1, projectDirectory: '/home/me/project', directory: `/spaces/${ID}/project` }]);
+    expect(stale.spaces).toEqual([{ id: ID, name: 'On the box', taskTitle: null, state: 'stale', sessions: 1, projectDirectory: '/home/me/project', directory: `/spaces/${ID}/project` }]);
     // The event connection is let go and not made again while the place is away.
     space.server.closeAllConnections();
     await host.startEvents(hub);
