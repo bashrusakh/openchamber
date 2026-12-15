@@ -1,0 +1,17 @@
+name: Validate CI workflow lint
+on:
+  push:
+    branches: [test/ci-reuse-lint]
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate workflow syntax
+        run: |
+          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -ignore 'label "blacksmith-' .github/workflows/build-shared-web.yml .github/workflows/release.yml .github/workflows/canary.yml .github/workflows/mobile-release.yml
+          node --check packages/electron/scripts/build-web-assets.mjs
